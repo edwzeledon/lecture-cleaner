@@ -34,3 +34,27 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+## MVP: Local WhisperX + LLM workflow
+
+This repository includes a minimal local WhisperX + LLM MVP integrated into the main UI.
+
+Requirements (local):
+- Python 3.8+
+- `whisperx` CLI or `whisper` Python package
+- Optionally an LLM environment (OpenAI key) — the scripts fall back to a heuristic extractor if none available.
+
+# Quick run (after installing Python deps):
+
+```bash
+# Start dev server
+npm run dev
+
+# Open http://localhost:3000
+```
+
+Python scripts are in `scripts/`:
+- `whisperx_infer.py` — runs WhisperX or whisper to produce a JSON transcript
+- `llm_extract.py` — runs an LLM extractor (or heuristic fallback)
+
+Set `PYTHON` env var to the python executable if needed.
