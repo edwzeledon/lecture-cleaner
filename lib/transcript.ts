@@ -7,6 +7,7 @@ import { TranscriptSegment, ZoomTranscriptEntry } from './types';
 /**
  * Parse raw transcript to normalized format
  * Auto-detects format: JSON, VTT, or SRT
+ * Handles both Whisper output (nested segments) and flat arrays
  */
 export function parseZoomTranscript(rawContent: string): TranscriptSegment[] {
   // Trim content to check format
@@ -16,6 +17,13 @@ export function parseZoomTranscript(rawContent: string): TranscriptSegment[] {
   if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
     try {
       const json = JSON.parse(rawContent);
+      
+      // Handle Whisper/WhisperX output: { segments: [...] }
+      if (json.segments && Array.isArray(json.segments)) {
+        return normalizeJsonTranscript(json.segments);
+      }
+      
+      // Handle flat array of segments
       if (Array.isArray(json)) {
         return normalizeJsonTranscript(json);
       }

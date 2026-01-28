@@ -40,5 +40,10 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-QUICK_START.md
+# LectureCleaner specific
+/public/uploads
+/public/outputs
+/tmp
+/data
 /videos
+QUICK_START.md
