@@ -208,7 +208,7 @@ function mergeOverlappingSegments(segments: TranscriptSegment[]): TranscriptSegm
 
   for (let i = 1; i < segments.length; i++) {
     const s = segments[i];
-    if (s.start <= cur.end) {
+    if (s.start < cur.end) {
       // overlap -> extend end and append text
       cur.end = Math.max(cur.end, s.end);
       // preserve speaker as the first cue's speaker; append text
