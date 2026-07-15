@@ -21,12 +21,10 @@ function fakeGemini(coverageMissing: object[], extraScenes: object[] = []): Json
     calls,
     async generateJson(prompt: string) {
       calls.push(prompt);
-      if (prompt.includes('missingTopics')) {
-        // both the coverage audit and the additional-scenes prompt mention the schema —
-        // disambiguate: the additional-scenes prompt starts with "A condensed lecture script missed"
-        if (prompt.startsWith('A condensed lecture script missed')) return { scenes: extraScenes };
-        return { missingTopics: coverageMissing };
-      }
+      // the additional-scenes prompt is identified by its opening sentence;
+      // the coverage-audit prompt by its "missingTopics" response schema key
+      if (prompt.startsWith('A condensed lecture script missed')) return { scenes: extraScenes };
+      if (prompt.includes('missingTopics')) return { missingTopics: coverageMissing };
       return BASE_SCRIPT;
     },
   };
