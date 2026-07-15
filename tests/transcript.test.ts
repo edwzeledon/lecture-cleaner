@@ -9,12 +9,12 @@ const fixture = (name: string) =>
 describe('parseZoomTranscript', () => {
   it('parses a VTT transcript into ordered segments', () => {
     const segments = parseZoomTranscript(fixture('sample.vtt'));
-    expect(segments).toHaveLength(1);
+    expect(segments).toHaveLength(4);
     expect(segments[0].start).toBe(0);
-    expect(segments[0].end).toBe(24);
+    expect(segments[0].end).toBe(5);
     expect(segments[0].text).toContain('Welcome to today');
-    expect(segments[0].text).toContain('bubble sort');
     expect(segments[0].speaker).toBe('Professor');
+    expect(segments[2].speaker).toBe('Student');
     // sorted by start time
     const starts = segments.map((s) => s.start);
     expect(starts).toEqual([...starts].sort((a, b) => a - b));
