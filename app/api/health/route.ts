@@ -5,7 +5,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { databaseExists } from '@/lib/db';
 import { isGeminiConfigured, createGeminiClient } from '@/lib/gemini';
 import { checkFFmpegInstalled } from '@/lib/ffmpeg';
-import { isWhisperAvailable } from '@/lib/processing';
 
 // Local response shape (removed from shared types in the v3 pivot; this route is
 // rewritten in Task 10).
@@ -46,13 +45,6 @@ export async function GET(request: NextRequest) {
       services.ffmpeg = false;
     }
 
-    // Check WhisperX/Whisper
-    try {
-      services.whisperx = await isWhisperAvailable();
-    } catch {
-      services.whisperx = false;
-    }
-
     // Check Gemini
     if (isGeminiConfigured()) {
       try {
@@ -73,7 +65,7 @@ export async function GET(request: NextRequest) {
       status = 'unhealthy';
     }
     // Optional but important services
-    else if (!services.whisperx || !services.gemini) {
+    else if (!services.gemini) {
       status = 'degraded';
     }
 
