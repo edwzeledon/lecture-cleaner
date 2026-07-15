@@ -30,7 +30,7 @@ function rowToArtifact(row: ArtifactRow): Artifact {
     filePath: row.file_path,
     stage: row.stage as JobStage,
     checksum: row.checksum || undefined,
-    createdAt: new Date(row.created_at),
+    createdAt: row.created_at,
   };
 }
 
@@ -72,7 +72,7 @@ export function saveArtifact(
     filePath,
     stage,
     checksum: checksum || undefined,
-    createdAt: new Date(),
+    createdAt: new Date().toISOString(),
   };
 }
 

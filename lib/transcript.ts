@@ -2,7 +2,7 @@
 // Transcript parsing and normalization utilities
 // Now supports JSON, VTT, and SRT formats
 
-import { TranscriptSegment, ZoomTranscriptEntry } from './types';
+import { TranscriptSegment } from './types';
 
 /**
  * Parse raw transcript to normalized format

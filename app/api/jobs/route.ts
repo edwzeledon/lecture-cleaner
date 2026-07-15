@@ -3,7 +3,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getOrchestrator } from '@/lib/processing';
-import { getAllJobs, createJob } from '@/lib/db';
+import { getAllJobs } from '@/lib/db';
 import { JobStage } from '@/lib/types';
 
 /**
@@ -24,9 +24,9 @@ export async function GET(request: NextRequest) {
         currentStep: job.currentStep,
         originalFilename: job.originalFilename,
         originalDuration: job.originalDuration,
-        createdAt: job.createdAt.toISOString(),
-        updatedAt: job.updatedAt.toISOString(),
-        completedAt: job.completedAt?.toISOString(),
+        createdAt: job.createdAt,
+        updatedAt: job.updatedAt,
+        completedAt: job.completedAt,
         errorMessage: job.errorMessage,
       })),
     });
