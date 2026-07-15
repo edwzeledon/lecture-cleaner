@@ -47,3 +47,6 @@ next-env.d.ts
 /data
 /videos
 QUICK_START.md
+
+# test artifacts
+/.test-artifacts
