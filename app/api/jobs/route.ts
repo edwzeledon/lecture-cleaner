@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAllJobs } from '@/lib/db';
+import { getAllJobs, toPublicJob } from '@/lib/db';
 import { getOrchestrator } from '@/lib/processing';
 import { AudienceLevel, JobStage } from '@/lib/types';
 
 export async function GET(request: NextRequest) {
   try {
     const status = request.nextUrl.searchParams.get('status') as JobStage | null;
-    return NextResponse.json({ jobs: getAllJobs(status ?? undefined) });
+    return NextResponse.json({ jobs: getAllJobs(status ?? undefined).map(toPublicJob) });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Failed to list jobs' },
