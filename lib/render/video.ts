@@ -1,0 +1,75 @@
+import { spawn } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import { getVideoDuration } from '@/lib/ffmpeg';
+
+function runFFmpeg(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('ffmpeg', args);
+    let stderr = '';
+    proc.stderr.on('data', (d) => (stderr += d.toString()));
+    proc.on('error', reject);
+    proc.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-500)}`));
+    });
+  });
+}
+
+/**
+ * Compose one scene: a still slide image shown for the duration of its narration audio.
+ * All scenes use identical encoding parameters so concatScenes can stream-copy.
+ */
+export async function renderScene(imagePath: string, audioPath: string, outputPath: string): Promise<void> {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  await runFFmpeg([
+    '-loop', '1', '-i', imagePath,
+    '-i', audioPath,
+    '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'fast',
+    '-c:a', 'aac', '-b:a', '160k', '-ar', '44100',
+    '-pix_fmt', 'yuv420p', '-r', '30',
+    '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:white',
+    '-shortest',
+    '-y', outputPath,
+  ]);
+}
+
+/** Concatenate identically-encoded scene files losslessly via the concat demuxer. */
+export async function concatScenes(sceneFiles: string[], outputPath: string, workDir: string): Promise<void> {
+  const listPath = path.join(workDir, 'concat_list.txt');
+  fs.writeFileSync(listPath, sceneFiles.map((f) => `file '${path.resolve(f)}'`).join('\n'));
+  await runFFmpeg(['-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', '-y', outputPath]);
+}
+
+function escapeMetadata(value: string): string {
+  return value.replace(/([=;#\\&])/g, '\\$1').replace(/\n/g, ' ');
+}
+
+export function buildChapterMetadata(chapters: { title: string; start: number; end: number }[]): string {
+  const blocks = chapters.map(
+    (c) =>
+      `[CHAPTER]\nTIMEBASE=1/1000\nSTART=${Math.round(c.start * 1000)}\nEND=${Math.round(
+        c.end * 1000
+      )}\ntitle=${escapeMetadata(c.title)}`
+  );
+  return `;FFMETADATA1\n${blocks.join('\n')}\n`;
+}
+
+export async function addChapters(inputPath: string, metadataPath: string, outputPath: string): Promise<void> {
+  await runFFmpeg([
+    '-i', inputPath, '-i', metadataPath,
+    '-map_metadata', '1', '-codec', 'copy',
+    '-y', outputPath,
+  ]);
+}
+
+/** Sanity-check the final render: duration must match the sum of scene audio durations. */
+export async function validateRender(outputPath: string, expectedDuration: number, toleranceSec = 2): Promise<void> {
+  if (!fs.existsSync(outputPath)) throw new Error(`Render output missing: ${outputPath}`);
+  const actual = await getVideoDuration(outputPath);
+  if (Math.abs(actual - expectedDuration) > toleranceSec) {
+    throw new Error(
+      `Render duration mismatch: expected ~${expectedDuration.toFixed(1)}s, got ${actual.toFixed(1)}s`
+    );
+  }
+}
