@@ -1,0 +1,13 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:05.000
+Professor: Welcome to today's lecture on sorting algorithms.
+
+00:00:05.000 --> 00:00:12.000
+Professor: Let's start with bubble sort, the simplest comparison sort.
+
+00:00:12.000 --> 00:00:16.000
+Student: Is bubble sort ever used in practice?
+
+00:00:16.000 --> 00:00:24.000
+Professor: Great question. Rarely, but it is a useful teaching tool.
