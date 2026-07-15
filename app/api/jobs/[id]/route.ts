@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { getJob, deleteJob } from '@/lib/db';
+import { getJob, deleteJob, toPublicJob } from '@/lib/db';
 import { getOrchestrator } from '@/lib/processing';
 
 function jobResponse(id: string) {
@@ -9,7 +9,7 @@ function jobResponse(id: string) {
   if (!job) return null;
   const done = job.status === 'COMPLETED';
   return {
-    job,
+    job: toPublicJob(job),
     outputUrl: done && job.outputPath ? `/outputs/${job.id}/condensed_lecture.mp4` : null,
     qaDigestUrl: done && job.qaDigestPath ? `/outputs/${job.id}/qa_digest.md` : null,
   };
