@@ -1,96 +1,27 @@
-// app/api/health/route.ts
-// System health check endpoint
-
-import { NextRequest, NextResponse } from 'next/server';
-import { databaseExists } from '@/lib/db';
-import { isGeminiConfigured, createGeminiClient } from '@/lib/gemini';
+import { NextResponse } from 'next/server';
+import { getDatabase } from '@/lib/db';
 import { checkFFmpegInstalled } from '@/lib/ffmpeg';
+import { checkPopplerInstalled } from '@/lib/slides/pdf';
+import { checkEdgeTtsInstalled } from '@/lib/tts/edgeTts';
+import { isGeminiConfigured } from '@/lib/gemini';
 
-// Local response shape (removed from shared types in the v3 pivot; this route is
-// rewritten in Task 10).
-interface HealthResponse {
-  status: 'healthy' | 'degraded' | 'unhealthy';
-  services: {
-    database: boolean;
-    ffmpeg: boolean;
-    whisperx: boolean;
-    gemini: boolean;
+export async function GET() {
+  const services = {
+    database: false,
+    ffmpeg: false,
+    poppler: false,
+    edgeTts: false,
+    gemini: isGeminiConfigured(),
   };
-  version: string;
-}
-
-/**
- * GET /api/health - System health check
- */
-export async function GET(request: NextRequest) {
   try {
-    const services = {
-      database: false,
-      ffmpeg: false,
-      whisperx: false,
-      gemini: false,
-    };
+    getDatabase();
+    services.database = true;
+  } catch { /* leave false */ }
+  try { services.ffmpeg = await checkFFmpegInstalled(); } catch { /* leave false */ }
+  try { services.poppler = await checkPopplerInstalled(); } catch { /* leave false */ }
+  try { services.edgeTts = await checkEdgeTtsInstalled(); } catch { /* leave false */ }
 
-    // Check database
-    try {
-      services.database = databaseExists();
-    } catch {
-      services.database = false;
-    }
-
-    // Check FFmpeg
-    try {
-      services.ffmpeg = await checkFFmpegInstalled();
-    } catch {
-      services.ffmpeg = false;
-    }
-
-    // Check Gemini
-    if (isGeminiConfigured()) {
-      try {
-        const client = createGeminiClient();
-        if (client) {
-          services.gemini = await client.healthCheck();
-        }
-      } catch {
-        services.gemini = false;
-      }
-    }
-
-    // Determine overall status
-    let status: HealthResponse['status'] = 'healthy';
-
-    // Critical services
-    if (!services.database || !services.ffmpeg) {
-      status = 'unhealthy';
-    }
-    // Optional but important services
-    else if (!services.gemini) {
-      status = 'degraded';
-    }
-
-    const response: HealthResponse = {
-      status,
-      services,
-      version: '2.0.0',
-    };
-
-    const httpStatus = status === 'unhealthy' ? 503 : 200;
-    return NextResponse.json(response, { status: httpStatus });
-  } catch (error: any) {
-    return NextResponse.json(
-      {
-        status: 'unhealthy',
-        services: {
-          database: false,
-          ffmpeg: false,
-          whisperx: false,
-          gemini: false,
-        },
-        version: '2.0.0',
-        error: error.message,
-      },
-      { status: 503 }
-    );
-  }
+  const critical = services.database && services.ffmpeg && services.poppler && services.edgeTts;
+  const status = !critical ? 'unhealthy' : services.gemini ? 'healthy' : 'degraded';
+  return NextResponse.json({ status, services }, { status: status === 'unhealthy' ? 503 : 200 });
 }
