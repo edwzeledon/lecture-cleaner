@@ -26,7 +26,7 @@ export async function renderScene(imagePath: string, audioPath: string, outputPa
     '-loop', '1', '-i', imagePath,
     '-i', audioPath,
     '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'fast',
-    '-c:a', 'aac', '-b:a', '160k', '-ar', '44100',
+    '-c:a', 'aac', '-b:a', '160k', '-ar', '44100', '-ac', '2',
     '-pix_fmt', 'yuv420p', '-r', '30',
     '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:white',
     '-shortest',
@@ -37,7 +37,15 @@ export async function renderScene(imagePath: string, audioPath: string, outputPa
 /** Concatenate identically-encoded scene files losslessly via the concat demuxer. */
 export async function concatScenes(sceneFiles: string[], outputPath: string, workDir: string): Promise<void> {
   const listPath = path.join(workDir, 'concat_list.txt');
-  fs.writeFileSync(listPath, sceneFiles.map((f) => `file '${path.resolve(f)}'`).join('\n'));
+  fs.writeFileSync(
+    listPath,
+    sceneFiles
+      .map((f) => {
+        const p = path.resolve(f).replace(/'/g, "'\\''");
+        return `file '${p}'`;
+      })
+      .join('\n')
+  );
   await runFFmpeg(['-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', '-y', outputPath]);
 }
 
