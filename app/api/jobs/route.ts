@@ -67,7 +67,7 @@ export async function POST(request: NextRequest) {
     }
 
     const orchestrator = getOrchestrator();
-    const job = await orchestrator.startJob(
+    const jobId = await orchestrator.startJob(
       videoFile,
       {
         courseName: courseName || undefined,
@@ -78,9 +78,8 @@ export async function POST(request: NextRequest) {
     );
 
     return NextResponse.json({
-      jobId: job.id,
+      jobId,
       message: 'Processing started',
-      status: job.status,
     });
   } catch (error: any) {
     console.error('Error creating job:', error);
