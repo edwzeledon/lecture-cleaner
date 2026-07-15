@@ -66,16 +66,19 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const transcriptSource = transcriptFile || videoFile;
     const orchestrator = getOrchestrator();
-    const jobId = await orchestrator.startJob(
-      videoFile,
-      {
+    const jobId = await orchestrator.startJob({
+      transcript: {
+        name: transcriptSource.name,
+        content: Buffer.from(await transcriptSource.arrayBuffer()),
+      },
+      lectureContext: {
         courseName: courseName || undefined,
         lectureTopic: lectureTopic || undefined,
         audienceLevel: (audienceLevel as any) || 'undergraduate',
       },
-      transcriptFile || undefined
-    );
+    });
 
     return NextResponse.json({
       jobId,
