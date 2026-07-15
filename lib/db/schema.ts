@@ -1,165 +1,96 @@
-// lib/db/schema.ts
-// SQLite database schema and initialization
-
 import Database from 'better-sqlite3';
-import path from 'path';
 import fs from 'fs';
+import path from 'path';
 
-const DB_PATH = path.join(process.cwd(), 'data', 'lecture-cleaner.db');
+const SCHEMA_VERSION = 3;
 
-/**
- * Initialize the database with all required tables
- */
+export function getDatabasePath(): string {
+  return process.env.DB_PATH || path.join(process.cwd(), 'data', 'lecture-cleaner.db');
+}
+
+export function databaseExists(): boolean {
+  return fs.existsSync(getDatabasePath());
+}
+
+export function deleteDatabase(): void {
+  const p = getDatabasePath();
+  if (fs.existsSync(p)) fs.unlinkSync(p);
+}
+
 export function initializeDatabase(): Database.Database {
-  // Ensure data directory exists
-  const dataDir = path.dirname(DB_PATH);
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-  }
-
-  const db = new Database(DB_PATH);
-
-  // Enable foreign keys
+  const dbPath = getDatabasePath();
+  const existed = fs.existsSync(dbPath);
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new Database(dbPath);
   db.pragma('foreign_keys = ON');
 
-  // Create jobs table
+  const version = db.pragma('user_version', { simple: true }) as number;
+  if (existed && version !== SCHEMA_VERSION) {
+    db.close();
+    throw new Error(
+      `Database schema is v${version}, expected v${SCHEMA_VERSION}. ` +
+        `This is a v3 breaking change — run: npm run db:reset`
+    );
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS jobs (
       id TEXT PRIMARY KEY,
       status TEXT NOT NULL DEFAULT 'UPLOADED',
-      progress INTEGER DEFAULT 0,
-      current_step TEXT DEFAULT 'Initializing',
-      
-      -- Metadata
-      original_filename TEXT,
+      progress INTEGER NOT NULL DEFAULT 0,
+      current_step TEXT NOT NULL DEFAULT 'Initializing',
+      original_filename TEXT NOT NULL,
       original_duration REAL,
-      
-      -- Lecture context (for Gemini)
       course_name TEXT,
       lecture_topic TEXT,
-      audience_level TEXT DEFAULT 'undergraduate',
-      
-      -- Results
-      clean_duration REAL,
-      questions_duration REAL,
-      removed_duration REAL,
-      
-      -- Paths
-      video_path TEXT,
+      audience_level TEXT NOT NULL DEFAULT 'undergraduate',
       transcript_path TEXT,
-      clean_lecture_path TEXT,
-      questions_path TEXT,
-      
-      -- Error handling
+      slides_path TEXT,
+      notes_path TEXT,
+      script_path TEXT,
+      output_path TEXT,
+      qa_digest_path TEXT,
+      output_duration REAL,
       error_message TEXT,
       error_stage TEXT,
-      retry_count INTEGER DEFAULT 0,
-      
-      -- Timestamps
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       completed_at DATETIME
-    )
-  `);
+    );
+    CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+    CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
 
-  // Create segments table
-  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS update_jobs_timestamp
+    AFTER UPDATE ON jobs
+    BEGIN
+      UPDATE jobs SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
+    END;
+
     CREATE TABLE IF NOT EXISTS segments (
       id TEXT PRIMARY KEY,
-      job_id TEXT NOT NULL,
-      
-      -- Timing
+      job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
       start_time REAL NOT NULL,
       end_time REAL NOT NULL,
-      
-      -- Content
       speaker TEXT,
       text TEXT NOT NULL,
-      
-      -- Classification
-      classification TEXT,
-      confidence REAL,
-      reason TEXT,
-      
-      -- Review state
-      flagged_for_review INTEGER DEFAULT 0,
-      user_override TEXT,
-      included_in_output INTEGER DEFAULT 1,
-      
-      -- Ordering
-      sequence_number INTEGER,
-      
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      
-      FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-    )
-  `);
+      sequence_number INTEGER NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_segments_job_id ON segments(job_id);
 
-  // Create artifacts table for tracking intermediate files
-  db.exec(`
     CREATE TABLE IF NOT EXISTS artifacts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      job_id TEXT NOT NULL,
+      job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
       artifact_type TEXT NOT NULL,
       file_path TEXT NOT NULL,
       stage TEXT NOT NULL,
       checksum TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      
-      FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-    )
-  `);
-
-  // Create indexes for common queries
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
-    CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
-    CREATE INDEX IF NOT EXISTS idx_segments_job_id ON segments(job_id);
-    CREATE INDEX IF NOT EXISTS idx_segments_classification ON segments(classification);
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
     CREATE INDEX IF NOT EXISTS idx_artifacts_job_id ON artifacts(job_id);
   `);
 
-  // Create trigger to update updated_at on jobs
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS update_jobs_timestamp 
-    AFTER UPDATE ON jobs
-    BEGIN
-      UPDATE jobs SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
-    END
-  `);
-
-  // Create trigger to update updated_at on segments
-  db.exec(`
-    CREATE TRIGGER IF NOT EXISTS update_segments_timestamp 
-    AFTER UPDATE ON segments
-    BEGIN
-      UPDATE segments SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;
-    END
-  `);
-
+  db.pragma(`user_version = ${SCHEMA_VERSION}`);
   return db;
-}
-
-/**
- * Get database path
- */
-export function getDatabasePath(): string {
-  return DB_PATH;
-}
-
-/**
- * Check if database exists
- */
-export function databaseExists(): boolean {
-  return fs.existsSync(DB_PATH);
-}
-
-/**
- * Delete database (for testing)
- */
-export function deleteDatabase(): void {
-  if (fs.existsSync(DB_PATH)) {
-    fs.unlinkSync(DB_PATH);
-  }
 }

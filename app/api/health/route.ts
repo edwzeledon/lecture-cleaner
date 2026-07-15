@@ -6,7 +6,19 @@ import { databaseExists } from '@/lib/db';
 import { isGeminiConfigured, createGeminiClient } from '@/lib/gemini';
 import { checkFFmpegInstalled } from '@/lib/ffmpeg';
 import { isWhisperAvailable } from '@/lib/processing';
-import { HealthResponse } from '@/lib/types';
+
+// Local response shape (removed from shared types in the v3 pivot; this route is
+// rewritten in Task 10).
+interface HealthResponse {
+  status: 'healthy' | 'degraded' | 'unhealthy';
+  services: {
+    database: boolean;
+    ffmpeg: boolean;
+    whisperx: boolean;
+    gemini: boolean;
+  };
+  version: string;
+}
 
 /**
  * GET /api/health - System health check

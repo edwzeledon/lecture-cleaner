@@ -1,149 +1,50 @@
-// app/api/jobs/[id]/route.ts
-// Single job operations
-
 import { NextRequest, NextResponse } from 'next/server';
-import {
-  getJob,
-  deleteJob,
-  getSegments,
-  getJobStats,
-  updateJobLectureContext,
-} from '@/lib/db';
+import fs from 'fs';
+import path from 'path';
+import { getJob, deleteJob } from '@/lib/db';
 import { getOrchestrator } from '@/lib/processing';
 
-/**
- * GET /api/jobs/[id] - Get job details
- */
-export async function GET(
-  request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
+function jobResponse(id: string) {
+  const job = getJob(id);
+  if (!job) return null;
+  const done = job.status === 'COMPLETED';
+  return {
+    job,
+    outputUrl: done && job.outputPath ? `/outputs/${job.id}/condensed_lecture.mp4` : null,
+    qaDigestUrl: done && job.qaDigestPath ? `/outputs/${job.id}/qa_digest.md` : null,
+  };
+}
+
+export async function GET(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const body = jobResponse(id);
+  if (!body) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
+  return NextResponse.json(body);
+}
+
+export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  if (!getJob(id)) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
   try {
-    const { id } = await params;
-    const job = getJob(id);
-
-    if (!job) {
-      return NextResponse.json(
-        { error: 'Job not found' },
-        { status: 404 }
-      );
-    }
-
-    const segments = getSegments(id);
-    const stats = getJobStats(id);
-
-    // Build URLs for completed jobs
-    let cleanLectureUrl = null;
-    let questionsUrl = null;
-
-    if (job.status === 'COMPLETED') {
-      if (job.cleanLecturePath) {
-        cleanLectureUrl = `/outputs/${id}/clean_lecture.mp4`;
-      }
-      if (job.questionsPath) {
-        questionsUrl = `/outputs/${id}/student_questions.mp4`;
-      }
-    }
-
-    return NextResponse.json({
-      job: {
-        id: job.id,
-        status: job.status,
-        progress: job.progress,
-        currentStep: job.currentStep,
-        originalFilename: job.originalFilename,
-        originalDuration: job.originalDuration,
-        lectureContext: job.lectureContext,
-        cleanDuration: job.cleanDuration,
-        questionsDuration: job.questionsDuration,
-        removedDuration: job.removedDuration,
-        cleanLectureUrl,
-        questionsUrl,
-        errorMessage: job.errorMessage,
-        errorStage: job.errorStage,
-        retryCount: job.retryCount,
-        createdAt: job.createdAt.toISOString(),
-        updatedAt: job.updatedAt.toISOString(),
-        completedAt: job.completedAt?.toISOString(),
-      },
-      segments,
-      stats,
-    });
-  } catch (error: any) {
-    console.error('Error getting job:', error);
+    const body = await req.json().catch(() => ({}));
+    if (body.resume) await getOrchestrator().resumeJob(id);
+    return NextResponse.json(jobResponse(id));
+  } catch (err) {
     return NextResponse.json(
-      { error: error.message },
+      { error: err instanceof Error ? err.message : 'Resume failed' },
       { status: 500 }
     );
   }
 }
 
-/**
- * PATCH /api/jobs/[id] - Update job (lecture context, resume)
- */
-export async function PATCH(
-  request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  try {
-    const { id } = await params;
-    const body = await request.json();
-
-    const job = getJob(id);
-    if (!job) {
-      return NextResponse.json(
-        { error: 'Job not found' },
-        { status: 404 }
-      );
-    }
-
-    // Update lecture context
-    if (body.lectureContext) {
-      updateJobLectureContext(id, body.lectureContext);
-    }
-
-    // Resume job if requested
-    if (body.resume) {
-      const orchestrator = getOrchestrator();
-      await orchestrator.resumeJob(id);
-    }
-
-    const updatedJob = getJob(id);
-    return NextResponse.json({ job: updatedJob });
-  } catch (error: any) {
-    console.error('Error updating job:', error);
-    return NextResponse.json(
-      { error: error.message },
-      { status: 500 }
-    );
+export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  if (!getJob(id)) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
+  deleteJob(id);
+  const jobsDir = process.env.JOBS_DATA_DIR || path.join(process.cwd(), 'data', 'jobs');
+  const outputsDir = process.env.OUTPUTS_DIR || path.join(process.cwd(), 'public', 'outputs');
+  for (const dir of [path.join(jobsDir, id), path.join(outputsDir, id)]) {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
-}
-
-/**
- * DELETE /api/jobs/[id] - Delete a job
- */
-export async function DELETE(
-  request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  try {
-    const { id } = await params;
-
-    const deleted = deleteJob(id);
-    if (!deleted) {
-      return NextResponse.json(
-        { error: 'Job not found' },
-        { status: 404 }
-      );
-    }
-
-    // TODO: Clean up associated files
-    return NextResponse.json({ success: true });
-  } catch (error: any) {
-    console.error('Error deleting job:', error);
-    return NextResponse.json(
-      { error: error.message },
-      { status: 500 }
-    );
-  }
+  return NextResponse.json({ success: true });
 }
