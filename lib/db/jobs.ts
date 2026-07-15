@@ -79,6 +79,32 @@ export function getJob(id: string): Job | null {
   return row ? rowToJob(row) : null;
 }
 
+/**
+ * Allowlist of Job fields safe to expose to API clients. Excludes server
+ * filesystem paths (transcriptPath, slidesPath, notesPath, scriptPath,
+ * outputPath, qaDigestPath).
+ */
+export function toPublicJob(job: Job) {
+  return {
+    id: job.id,
+    status: job.status,
+    progress: job.progress,
+    currentStep: job.currentStep,
+    originalFilename: job.originalFilename,
+    originalDuration: job.originalDuration,
+    outputDuration: job.outputDuration,
+    errorStage: job.errorStage,
+    errorMessage: job.errorMessage,
+    retryCount: job.retryCount,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    completedAt: job.completedAt,
+    lectureContext: job.lectureContext,
+  };
+}
+
+export type PublicJob = ReturnType<typeof toPublicJob>;
+
 export function getAllJobs(status?: JobStage): Job[] {
   const rows = status
     ? safeAll<JobRow>('SELECT * FROM jobs WHERE status = @status ORDER BY created_at DESC', { status })

@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
-import { Job, JobStage } from '@/lib/types';
+import { JobStage } from '@/lib/types';
+import type { PublicJob } from '@/lib/db';
 
 const STAGES: { stage: JobStage; label: string }[] = [
   { stage: 'PARSING_INPUTS', label: 'Parsing transcript & slides' },
@@ -19,21 +20,32 @@ function fmt(seconds?: number): string {
   return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m ${s}s`;
 }
 
-interface JobPayload { job: Job; outputUrl: string | null; qaDigestUrl: string | null }
+interface JobPayload { job: PublicJob; outputUrl: string | null; qaDigestUrl: string | null }
 
 export default function ResultsPage() {
   const { id } = useParams<{ id: string }>();
   const [data, setData] = useState<JobPayload | null>(null);
   const [digest, setDigest] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
 
   const load = useCallback(async () => {
-    const res = await fetch(`/api/jobs/${id}`);
-    if (!res.ok) { setError('Job not found'); return; }
-    const body: JobPayload = await res.json();
-    setData(body);
-    if (body.qaDigestUrl && !digest) {
-      fetch(body.qaDigestUrl).then((r) => r.text()).then(setDigest).catch(() => {});
+    try {
+      const res = await fetch(`/api/jobs/${id}`);
+      if (!res.ok) {
+        if (res.status === 404) { setError('Job not found'); return; }
+        setLoadError(`Failed to load job status (${res.status})`);
+        return;
+      }
+      const body: JobPayload = await res.json();
+      setData(body);
+      setLoadError(null);
+      if (body.qaDigestUrl && !digest) {
+        fetch(body.qaDigestUrl).then((r) => r.text()).then(setDigest).catch(() => {});
+      }
+    } catch {
+      setLoadError('Failed to reach the server. Retrying…');
     }
   }, [id, digest]);
 
@@ -50,12 +62,24 @@ export default function ResultsPage() {
   }, [load]);
 
   async function retry() {
-    await fetch(`/api/jobs/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ resume: true }),
-    });
-    load();
+    setRetrying(true);
+    try {
+      const res = await fetch(`/api/jobs/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resume: true }),
+      });
+      if (!res.ok) {
+        setLoadError(`Retry failed (${res.status})`);
+        return;
+      }
+      setLoadError(null);
+      await load();
+    } catch {
+      setLoadError('Failed to reach the server while retrying.');
+    } finally {
+      setRetrying(false);
+    }
   }
 
   if (error) return <main className="p-10 text-red-600">{error}</main>;
@@ -76,13 +100,19 @@ export default function ResultsPage() {
       </header>
 
       <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
+        {loadError && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-700">
+            {loadError}
+          </div>
+        )}
+
         {job.status === 'FAILED' && (
           <div className="rounded-xl border border-red-200 bg-red-50 p-5">
             <p className="font-medium text-red-700">Failed during {job.errorStage}</p>
             <p className="mt-1 text-sm text-red-600">{job.errorMessage}</p>
-            <button onClick={retry}
-              className="mt-3 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white">
-              Retry from last checkpoint
+            <button onClick={retry} disabled={retrying}
+              className="mt-3 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
+              {retrying ? 'Retrying…' : 'Retry from last checkpoint'}
             </button>
           </div>
         )}
