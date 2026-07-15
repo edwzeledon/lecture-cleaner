@@ -84,7 +84,7 @@ export function buildAdditionalScenesPrompt(
     .map((t) => `- ${t.topic} (transcript ${t.sourceStart}s-${t.sourceEnd}s)`)
     .join('\n');
   return [
-    `A condensed lecture script missed these teaching topics (missingTopics):\n${topics}`,
+    `A condensed lecture script missed these teaching topics:\n${topics}`,
     slidesBlock(slideTexts),
     `Original transcript:\n${transcriptText}`,
     `Write ONE scene per missing topic, same narration rules as before (condensed teaching prose, TTS-ready).`,
