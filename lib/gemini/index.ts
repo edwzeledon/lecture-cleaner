@@ -1,10 +1,13 @@
-// lib/gemini/index.ts
-// Gemini module exports
-
-export { GeminiClient, createGeminiClient, isGeminiConfigured } from './client';
 export {
-  CLASSIFICATION_SYSTEM_PROMPT,
-  buildClassificationPrompt,
-  CLASSIFICATION_RESPONSE_SCHEMA,
-  HEURISTIC_RULES,
+  GeminiClient,
+  createGeminiClient,
+  isGeminiConfigured,
+  type JsonGenerator,
+  type GeminiConfig,
+} from './client';
+export {
+  SCRIPT_SYSTEM_PROMPT,
+  buildScriptPrompt,
+  buildCoveragePrompt,
+  buildAdditionalScenesPrompt,
 } from './prompts';

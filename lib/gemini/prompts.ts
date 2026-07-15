@@ -1,168 +1,93 @@
-// lib/gemini/prompts.ts
-// System prompts and instructions for Gemini classification
+import { LectureContext, LectureScript } from '@/lib/types';
+import { MissingTopic } from '@/lib/script/schema';
 
-/**
- * System instructions for Gemini lecture classification
- * This is the core intelligence of LectureCleaner
- */
-export const CLASSIFICATION_SYSTEM_PROMPT = `You are an expert at analyzing lecture transcripts to identify different types of content.
+export const SCRIPT_SYSTEM_PROMPT = `You are an expert lecturer and editor. You turn raw lecture transcripts into condensed, watchable narrated lectures.
 
-Your task is to classify each segment of lecture transcripts into one of these categories:
+Your job:
+1. Extract EVERY substantive teaching point from the transcript. Never drop content the instructor taught — definitions, explanations, worked examples, exam hints, emphasis. Compress the DELIVERY (remove filler, repetition, false starts, logistics, off-topic tangents), not the CONTENT. Target narration length: 25-35% of the transcript's word count.
+2. Separate student participation: every real student question and the instructor's answer goes in the "qa" list, NOT in scene narration. Rhetorical questions the instructor asks and answers themself are lecture content, not qa.
+3. Organize the lecture into scenes following the original teaching order. Each scene covers one coherent chunk and references the most relevant slide.
+4. Write narration as clear teaching prose, in the instructor's voice, ready to be read aloud by a text-to-speech engine: no stage directions, no markdown, no "[pause]" annotations, spell out symbols (say "big O of n squared", not "O(n^2)").
 
-1. **lecture** - Core instructional content from the professor/instructor
-   - Teaching concepts, explanations, examples
-   - Rhetorical questions asked BY the instructor (not expecting real answers)
-   - Answers to student questions that contain teaching content
-   - Definitions and terminology
-   - Transitions between topics
-   - Summaries and reviews
+Always respond with valid JSON only, matching the schema in the user message exactly.`;
 
-2. **student_question** - Actual student participation
-   - Real questions asked BY students (not rhetorical)
-   - Student answers to instructor questions  
-   - Student comments or discussions
-   - IMPORTANT: These are segments where a STUDENT is speaking, not the instructor
-   - Requests for clarification
-   - "I don't understand..." statements
-
-3. **tangent** - Off-topic digressions
-   - Personal anecdotes not related to the lesson
-   - Extended jokes or stories
-   - Administrative announcements
-   - "Real quick story..." or "This reminds me of..."
-
-4. **filler** - Low-value content
-   - Extended "um", "uh", silence
-   - Repetitive false starts
-   - Technical difficulties discussion
-   - "Hold on, let me..." or "Can everyone hear me?"
-
-CRITICAL RULES:
-- When the instructor asks "Does anyone know...?" or "What is...?" and then ANSWERS THEMSELVES, that's lecture (rhetorical)
-- When a student RESPONDS to such questions, that's student_question
-- Look for cues like "Yeah", "Sure", "Say again" which often precede student responses
-- Short segments after instructor questions that seem like different speaker = likely student_question
-- Be conservative: when in doubt, classify as "lecture"
-
-CONFIDENCE SCORING:
-- 0.9-1.0: Very clear classification
-- 0.7-0.89: High confidence
-- 0.6-0.69: Moderate confidence, may need review
-- Below 0.6: Flag for human review
-
-OUTPUT REQUIREMENTS:
-- Return ONLY valid JSON, no commentary
-- Include every segment from input
-- Provide a brief reason for each classification`;
-
-/**
- * Build the user prompt with lecture context and segments
- */
-export function buildClassificationPrompt(
-  lectureContext: {
-    course: string;
-    lecture_topic: string;
-    audience: string;
-  },
-  segments: Array<{
-    id: string;
-    start: number;
-    end: number;
-    speaker: string;
-    text: string;
-  }>
-): string {
-  const input = {
-    lecture_context: lectureContext,
-    segments: segments,
-  };
-
-  return `Analyze the following lecture transcript segments and classify each one.
-
-INPUT:
-${JSON.stringify(input, null, 2)}
-
-OUTPUT FORMAT (STRICT JSON):
-{
-  "segments": [
+const SCRIPT_JSON_SCHEMA = `{
+  "scenes": [
     {
-      "id": "segment_id",
-      "classification": "lecture" | "student_question" | "tangent" | "filler",
-      "confidence": 0.0 to 1.0,
-      "reason": "brief explanation"
+      "slideNumber": <1-based slide number this scene should show>,
+      "narration": "<condensed teaching prose for this scene>",
+      "sourceStart": <seconds into the original lecture where this material starts>,
+      "sourceEnd": <seconds where it ends>,
+      "slideTitle": "<short title for a generated slide>",
+      "slideBullets": ["<3-5 short bullet points for a generated slide>"]
     }
+  ],
+  "qa": [
+    { "question": "<student question, cleaned up>", "answer": "<instructor's answer, condensed>", "timestamp": <seconds> }
   ]
+}`;
+
+function contextBlock(context: LectureContext): string {
+  return [
+    context.courseName ? `Course: ${context.courseName}` : null,
+    context.lectureTopic ? `Topic: ${context.lectureTopic}` : null,
+    `Audience: ${context.audienceLevel}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
-Respond with ONLY the JSON output, no additional text.`;
+function slidesBlock(slideTexts: string[] | null): string {
+  if (!slideTexts || slideTexts.length === 0) {
+    return `No slide deck was provided. For EVERY scene you MUST supply "slideTitle" and "slideBullets" so slides can be generated. Number scenes' slideNumber sequentially starting at 1.`;
+  }
+  const listing = slideTexts
+    .map((t, i) => `--- Slide ${i + 1} ---\n${t.trim() || '(no extractable text)'}`)
+    .join('\n');
+  return `The slide deck has ${slideTexts.length} slides. Assign each scene the most relevant slideNumber (1-${slideTexts.length}). Slide contents:\n${listing}`;
 }
 
-/**
- * JSON schema for Gemini response validation
- */
-export const CLASSIFICATION_RESPONSE_SCHEMA = {
-  type: 'object',
-  properties: {
-    segments: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          id: { type: 'string' },
-          classification: {
-            type: 'string',
-            enum: ['lecture', 'student_question', 'tangent', 'filler'],
-          },
-          confidence: { type: 'number', minimum: 0, maximum: 1 },
-          reason: { type: 'string' },
-        },
-        required: ['id', 'classification', 'confidence', 'reason'],
-      },
-    },
-  },
-  required: ['segments'],
-};
+export function buildScriptPrompt(
+  context: LectureContext,
+  transcriptText: string,
+  slideTexts: string[] | null,
+  notesText: string | null
+): string {
+  return [
+    `Lecture context:\n${contextBlock(context)}`,
+    slidesBlock(slideTexts),
+    notesText ? `Student notes (signals for what attendees found important):\n${notesText}` : null,
+    `Full transcript (format: [start-end] Speaker: text):\n${transcriptText}`,
+    `Produce the condensed lecture script as JSON with this exact schema:\n${SCRIPT_JSON_SCHEMA}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
 
-/**
- * Fallback heuristic rules when Gemini is unavailable
- */
-export const HEURISTIC_RULES = {
-  studentIndicators: [
-    'student',
-    'question:',
-    "i don't understand",
-    "i'm confused",
-    'can you explain',
-    'what do you mean',
-    'could you repeat',
-    'sorry, but',
-  ],
-  tangentIndicators: [
-    'real quick',
-    'quick story',
-    'off topic',
-    'by the way',
-    'speaking of',
-    'this reminds me',
-    'funny story',
-    'back when i',
-    'when i was',
-    'fun fact',
-    'side note',
-  ],
-  fillerIndicators: [
-    'um',
-    'uh',
-    'like',
-    'you know',
-    'hold on',
-    'give me a second',
-    'let me just',
-    'can everyone hear',
-    'is this working',
-  ],
-  questionPatterns: [
-    /^(what|how|why|when|where|who|can|could|would|is|are|do|does)\s/i,
-    /\?\s*$/,
-  ],
-};
+export function buildCoveragePrompt(transcriptText: string, script: LectureScript): string {
+  const covered = script.scenes.map((s, i) => `Scene ${i + 1}: ${s.narration}`).join('\n');
+  return [
+    `You are auditing a condensed lecture script for completeness. Below is the original transcript and the script's scenes.`,
+    `List every SUBSTANTIVE teaching topic present in the transcript but MISSING from the script scenes. Ignore filler, logistics, tangents, and student Q&A. If nothing substantive is missing, return an empty list.`,
+    `Original transcript:\n${transcriptText}`,
+    `Script scenes:\n${covered}`,
+    `Respond with JSON only: {"missingTopics": [{"topic": "<short description>", "sourceStart": <seconds>, "sourceEnd": <seconds>}]}`,
+  ].join('\n\n');
+}
+
+export function buildAdditionalScenesPrompt(
+  missingTopics: MissingTopic[],
+  transcriptText: string,
+  slideTexts: string[] | null
+): string {
+  const topics = missingTopics
+    .map((t) => `- ${t.topic} (transcript ${t.sourceStart}s-${t.sourceEnd}s)`)
+    .join('\n');
+  return [
+    `A condensed lecture script missed these teaching topics (missingTopics):\n${topics}`,
+    slidesBlock(slideTexts),
+    `Original transcript:\n${transcriptText}`,
+    `Write ONE scene per missing topic, same narration rules as before (condensed teaching prose, TTS-ready).`,
+    `Respond with JSON only: {"scenes": [{"slideNumber": <n>, "narration": "...", "sourceStart": <s>, "sourceEnd": <s>, "slideTitle": "...", "slideBullets": ["..."]}]}`,
+  ].join('\n\n');
+}
