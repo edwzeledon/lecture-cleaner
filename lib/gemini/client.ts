@@ -1,292 +1,100 @@
-// lib/gemini/client.ts
-// Gemini API client with error handling and retry logic
-
 import { GoogleGenerativeAI, GenerativeModel } from '@google/generative-ai';
-import {
-  CLASSIFICATION_SYSTEM_PROMPT,
-  buildClassificationPrompt,
-} from './prompts';
 
-// Gemini classification response shape (removed from shared types in the v3
-// pivot; this module is rewritten in a later task).
-type SegmentClassification = 'lecture' | 'student_question' | 'tangent' | 'filler';
-interface GeminiClassificationResponse {
-  segments: Array<{
-    id: string;
-    classification: SegmentClassification;
-    confidence: number;
-    reason: string;
-  }>;
+export interface JsonGenerator {
+  generateJson(prompt: string): Promise<unknown>;
 }
 
-/**
- * Gemini client configuration
- */
-export interface GeminiClientConfig {
-  apiKey: string;
-  model: string;
-  maxRetries: number;
-  retryDelayMs: number;
-  timeoutMs: number;
+export interface GeminiConfig {
+  apiKey?: string;
+  model?: string;
+  systemInstruction?: string;
+  maxRetries?: number;
+  retryDelayMs?: number;
 }
 
-const DEFAULT_CONFIG: Partial<GeminiClientConfig> = {
+const DEFAULTS = {
   model: 'gemini-2.5-flash',
   maxRetries: 5,
-  retryDelayMs: 15000,  // 15s for rate limit (free tier: 5 req/min)
-  timeoutMs: 60000,
+  retryDelayMs: 15_000, // tuned for free-tier rate limits
 };
 
-/**
- * Gemini API client wrapper
- */
-export class GeminiClient {
-  private client: GoogleGenerativeAI;
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export class GeminiClient implements JsonGenerator {
   private model: GenerativeModel;
-  private config: GeminiClientConfig;
+  private maxRetries: number;
+  private retryDelayMs: number;
 
-  constructor(config: Partial<GeminiClientConfig> = {}) {
+  constructor(config: GeminiConfig = {}) {
     const apiKey = config.apiKey || process.env.GOOGLE_API_KEY;
-
-    if (!apiKey) {
-      throw new Error(
-        'Gemini API key not found. Set GOOGLE_API_KEY environment variable.'
-      );
-    }
-
-    this.config = {
-      apiKey,
-      model: config.model || DEFAULT_CONFIG.model!,
-      maxRetries: config.maxRetries || DEFAULT_CONFIG.maxRetries!,
-      retryDelayMs: config.retryDelayMs || DEFAULT_CONFIG.retryDelayMs!,
-      timeoutMs: config.timeoutMs || DEFAULT_CONFIG.timeoutMs!,
-    };
-
-    this.client = new GoogleGenerativeAI(this.config.apiKey);
-    this.model = this.client.getGenerativeModel({
-      model: this.config.model,
-      systemInstruction: CLASSIFICATION_SYSTEM_PROMPT,
+    if (!apiKey) throw new Error('GOOGLE_API_KEY is not set');
+    this.maxRetries = config.maxRetries ?? DEFAULTS.maxRetries;
+    this.retryDelayMs = config.retryDelayMs ?? DEFAULTS.retryDelayMs;
+    const genAI = new GoogleGenerativeAI(apiKey);
+    this.model = genAI.getGenerativeModel({
+      model: config.model || process.env.GEMINI_MODEL || DEFAULTS.model,
+      systemInstruction: config.systemInstruction,
       generationConfig: {
-        temperature: 0.1, // Low temperature for deterministic output
+        temperature: 0.1,
         topP: 0.95,
-        topK: 40,
-        maxOutputTokens: 8192,
+        maxOutputTokens: 65_536,
         responseMimeType: 'application/json',
       },
     });
   }
 
-  /**
-   * Classify transcript segments
-   */
-  async classifySegments(
-    lectureContext: {
-      course: string;
-      lecture_topic: string;
-      audience: string;
-    },
-    segments: Array<{
-      id: string;
-      start: number;
-      end: number;
-      speaker: string;
-      text: string;
-    }>
-  ): Promise<GeminiClassificationResponse> {
-    const prompt = buildClassificationPrompt(lectureContext, segments);
-
-    let lastError: Error | null = null;
-
-    for (let attempt = 0; attempt < this.config.maxRetries; attempt++) {
+  async generateJson(prompt: string): Promise<unknown> {
+    let lastError: Error = new Error('Gemini call never attempted');
+    for (let attempt = 0; attempt < this.maxRetries; attempt++) {
       try {
-        const result = await this.callWithTimeout(prompt);
-        const parsed = this.parseResponse(result, segments);
-        return parsed;
-      } catch (error: any) {
-        lastError = error;
-        console.error(
-          `Gemini API attempt ${attempt + 1} failed:`,
-          error.message
-        );
-
-        // Check for rate limiting
-        if (error.message?.includes('429') || error.message?.includes('rate')) {
-          const delay = this.config.retryDelayMs * Math.pow(2, attempt);
-          console.log(`Rate limited. Waiting ${delay}ms before retry...`);
-          await this.sleep(delay);
-          continue;
-        }
-
-        // Check for transient errors
-        if (this.isTransientError(error)) {
-          await this.sleep(this.config.retryDelayMs);
-          continue;
-        }
-
-        // Non-recoverable error
-        throw error;
+        const result = await this.model.generateContent(prompt);
+        return this.parseJson(result.response.text());
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        const msg = lastError.message.toLowerCase();
+        const rateLimited = msg.includes('429') || msg.includes('rate') || msg.includes('quota');
+        const transient =
+          rateLimited ||
+          ['network', 'timeout', 'fetch', '503', '500', 'connection', 'json'].some((s) => msg.includes(s));
+        if (!transient) throw lastError;
+        const delay = rateLimited ? this.retryDelayMs * 2 ** attempt : this.retryDelayMs;
+        console.warn(`[gemini] attempt ${attempt + 1}/${this.maxRetries} failed (${lastError.message}); retrying in ${delay}ms`);
+        await sleep(delay);
       }
     }
-
-    throw lastError || new Error('Gemini API failed after all retries');
+    throw lastError;
   }
 
-  /**
-   * Call Gemini with timeout
-   */
-  private async callWithTimeout(prompt: string): Promise<string> {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(
-      () => controller.abort(),
-      this.config.timeoutMs
-    );
-
-    try {
-      const result = await this.model.generateContent(prompt);
-      const response = result.response;
-      const text = response.text();
-      return text;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  }
-
-  /**
-   * Parse and validate Gemini response
-   */
-  private parseResponse(
-    responseText: string,
-    originalSegments: Array<{ id: string }>
-  ): GeminiClassificationResponse {
-    // Clean up response text
-    let cleaned = responseText.trim();
-
-    // Remove markdown code blocks if present
-    if (cleaned.startsWith('```json')) {
-      cleaned = cleaned.slice(7);
-    }
+  private parseJson(text: string): unknown {
+    let cleaned = text.trim();
     if (cleaned.startsWith('```')) {
-      cleaned = cleaned.slice(3);
+      cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
     }
-    if (cleaned.endsWith('```')) {
-      cleaned = cleaned.slice(0, -3);
-    }
-    cleaned = cleaned.trim();
-
-    let parsed: any;
     try {
-      parsed = JSON.parse(cleaned);
-    } catch (error) {
-      console.error('Failed to parse Gemini response:', cleaned);
-      throw new Error('Invalid JSON response from Gemini');
+      return JSON.parse(cleaned);
+    } catch {
+      throw new Error(`Gemini returned invalid JSON: ${cleaned.slice(0, 200)}`);
     }
-
-    // Validate structure
-    if (!parsed.segments || !Array.isArray(parsed.segments)) {
-      throw new Error('Invalid response structure: missing segments array');
-    }
-
-    // Validate each segment
-    const validClassifications = [
-      'lecture',
-      'student_question',
-      'tangent',
-      'filler',
-    ];
-    const originalIds = new Set(originalSegments.map((s) => s.id));
-
-    for (const seg of parsed.segments) {
-      if (!seg.id || !originalIds.has(seg.id)) {
-        console.warn(`Unknown segment ID in response: ${seg.id}`);
-      }
-
-      if (!validClassifications.includes(seg.classification)) {
-        console.warn(
-          `Invalid classification "${seg.classification}" for segment ${seg.id}, defaulting to "lecture"`
-        );
-        seg.classification = 'lecture';
-      }
-
-      if (
-        typeof seg.confidence !== 'number' ||
-        seg.confidence < 0 ||
-        seg.confidence > 1
-      ) {
-        seg.confidence = 0.5;
-      }
-
-      if (!seg.reason) {
-        seg.reason = 'Classification provided by AI';
-      }
-    }
-
-    // Ensure all original segments are in response
-    const responseIds = new Set(parsed.segments.map((s: any) => s.id));
-    for (const original of originalSegments) {
-      if (!responseIds.has(original.id)) {
-        // Add missing segment with default classification
-        parsed.segments.push({
-          id: original.id,
-          classification: 'lecture',
-          confidence: 0.5,
-          reason: 'Not classified by AI, defaulting to lecture',
-        });
-      }
-    }
-
-    return parsed as GeminiClassificationResponse;
   }
 
-  /**
-   * Check if error is transient (can be retried)
-   */
-  private isTransientError(error: any): boolean {
-    const message = error.message?.toLowerCase() || '';
-    return (
-      message.includes('network') ||
-      message.includes('timeout') ||
-      message.includes('503') ||
-      message.includes('500') ||
-      message.includes('connection')
-    );
-  }
-
-  /**
-   * Sleep helper
-   */
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
-  /**
-   * Check if Gemini is available
-   */
   async healthCheck(): Promise<boolean> {
     try {
-      const result = await this.model.generateContent(
-        'Reply with only: {"status":"ok"}'
-      );
-      const text = result.response.text();
-      return text.includes('ok');
+      const result = await this.model.generateContent('Respond with JSON: {"ok": true}');
+      return result.response.text().includes('ok');
     } catch {
       return false;
     }
   }
 }
 
-/**
- * Check if Gemini API key is configured
- */
 export function isGeminiConfigured(): boolean {
-  return !!process.env.GOOGLE_API_KEY;
+  const key = process.env.GOOGLE_API_KEY;
+  return !!key && key !== 'your-api-key-here';
 }
 
-/**
- * Create Gemini client with default configuration
- */
-export function createGeminiClient(): GeminiClient | null {
-  if (!isGeminiConfigured()) {
-    return null;
-  }
-  return new GeminiClient();
+export function createGeminiClient(systemInstruction?: string): GeminiClient | null {
+  if (!isGeminiConfigured()) return null;
+  return new GeminiClient({ systemInstruction });
 }
