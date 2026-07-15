@@ -3,14 +3,21 @@
 
 import { GoogleGenerativeAI, GenerativeModel } from '@google/generative-ai';
 import {
-  GeminiClassificationResponse,
-  SegmentClassification,
-  ProcessingError,
-} from '../types';
-import {
   CLASSIFICATION_SYSTEM_PROMPT,
   buildClassificationPrompt,
 } from './prompts';
+
+// Gemini classification response shape (removed from shared types in the v3
+// pivot; this module is rewritten in a later task).
+type SegmentClassification = 'lecture' | 'student_question' | 'tangent' | 'filler';
+interface GeminiClassificationResponse {
+  segments: Array<{
+    id: string;
+    classification: SegmentClassification;
+    confidence: number;
+    reason: string;
+  }>;
+}
 
 /**
  * Gemini client configuration
