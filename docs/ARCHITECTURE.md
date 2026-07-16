@@ -62,11 +62,14 @@ output before doing any work and returns immediately if it's already there:
 - `runVideoRender` skips per-scene clips that already exist, and skips
   entirely if the job is already `COMPLETED` with its output file present.
 
-This means a crash or restart mid-pipeline resumes from the last completed
-artifact rather than restarting from scratch — `PATCH /api/jobs/[id]` with
-`{"resume": true}` re-invokes `processJob` for a `FAILED` job, and
-`getResumableJobs()` finds any job left in a non-terminal stage after a
-server restart. Every artifact (transcript, slides, script, scene audio,
+This per-stage/per-scene skip logic makes re-running a job cheap: only the
+work whose outputs are missing is redone. Resume is triggered manually —
+`PATCH /api/jobs/[id]` with `{"resume": true}` re-invokes `processJob` for a
+job in any status (the route doesn't gate on status; this is safe because
+completed stages skip themselves). There is no automatic resume on server
+restart: `getResumableJobs()` exists in the DB layer to find jobs left in a
+non-terminal stage, intended for a future startup hook, but nothing calls it
+from application code yet. Every artifact (transcript, slides, script, scene audio,
 final video, qa digest) is recorded in the `artifacts` table with a checksum
 via `saveArtifact`, giving an auditable trail of what was produced at each
 stage.
