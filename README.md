@@ -1,60 +1,56 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# LectureCleaner
 
-## Getting Started
+LectureCleaner turns a missed lecture into something you can actually catch up
+on quickly. Feed it a **transcript** (Zoom/YouTube captions — VTT, SRT, TXT,
+or Whisper JSON) and optionally the **slides** (PDF/PPTX) and your **notes**,
+and it produces:
 
-First, run the development server:
+- **`condensed_lecture.mp4`** — a narrated-slides video that teaches what the
+  professor actually taught, condensed to roughly 25–35% of the original
+  runtime. If no slide deck is provided, clean slides are generated for you.
+- **A Q&A chapter** — student questions and the professor's answers are pulled
+  out of the main narration into a separate chapter at the end of the video,
+  plus a `qa_digest.md` text summary with original timestamps.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+No video of the lecture itself is required or produced — the transcript is
+the source of truth.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Prerequisites
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- **Node.js 18+**
+- **ffmpeg** — video/audio composition
+- **poppler** (`pdftoppm`) — slide PDF rendering
+- **python3** with `pip3 install edge-tts pillow` — narration synthesis and
+  fallback slide generation
+- A **`GOOGLE_API_KEY`** (Gemini) in `.env.local` — required for script
+  generation
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+See [`docs/SETUP.md`](docs/SETUP.md) for OS-specific install commands and
+troubleshooting.
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
-
-## MVP: Local WhisperX + LLM workflow
-
-This repository includes a minimal local WhisperX + LLM MVP integrated into the main UI.
-
-Requirements (local):
-- Python 3.8+
-- `whisperx` CLI or `whisper` Python package
-- Optionally an LLM environment (OpenAI key) — the scripts fall back to a heuristic extractor if none available.
-
-# Quick run (after installing Python deps):
+## Quickstart
 
 ```bash
-# Start dev server
+npm install
 npm run dev
-
-# Open http://localhost:3000
 ```
 
-Python scripts are in `scripts/`:
-- `whisperx_infer.py` — runs WhisperX or whisper to produce a JSON transcript
-- `llm_extract.py` — runs an LLM extractor (or heuristic fallback)
+Open [http://localhost:3000](http://localhost:3000), upload a transcript
+(slides and notes optional), and watch the job progress through the
+pipeline stages to a finished video.
 
-Set `PYTHON` env var to the python executable if needed.
+## Learn more
+
+- [`docs/SETUP.md`](docs/SETUP.md) — installing dependencies, environment
+  variables, and troubleshooting.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — pipeline stages, module
+  map, and resume semantics.
+
+## About v2
+
+This is LectureCleaner **v3**: transcript + slides in, condensed
+narrated-slides video out. The earlier v2 approach (downloading a lecture
+recording and cutting out questions/tangents with FFmpeg) was retired because
+the lectures that actually need cleaning are Zoom recordings that can't be
+downloaded. v2's code still lives in git history, before the pivot commit
+(`177182d chore: prune v2 cutting pipeline, review UI, and python scripts`).

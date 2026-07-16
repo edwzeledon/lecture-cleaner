@@ -1,209 +1,135 @@
-# LectureCleaner v2 - Setup Guide
+# LectureCleaner v3 — Setup Guide
 
 ## Overview
 
-LectureCleaner v2 is a production-ready local-first application that intelligently processes lecture recordings to remove student questions and tangents, preserving only core instructional content.
-
-## What's New in v2
-
-- **Persistent Job Tracking**: SQLite database survives restarts
-- **Gemini-First Classification**: AI-powered intelligent content detection
-- **Human-in-the-Loop Review**: Preview and adjust before export
-- **Resumable Processing**: Pick up where you left off
-- **Error Recovery**: Graceful degradation and retry logic
+LectureCleaner v3 turns a transcript (plus optional slides and notes) into a
+condensed, narrated-slides video with student Q&A split into its own chapter.
+It's local-first: everything runs on your machine except calls to the Gemini
+API (script generation) and Microsoft's edge-tts service (narration).
 
 ## Prerequisites
 
-### Required
 - **Node.js 18+**
-- **FFmpeg** - For video processing
-- **Python 3.8+** - For transcription
-
-### Optional (but recommended)
-- **Gemini API Key** - For intelligent classification
-- **WhisperX** - For high-quality transcription
+- **ffmpeg** — composes narration audio with slide images into video
+- **poppler** (`pdftoppm`, `pdftotext`) — renders slide PDFs to PNGs and
+  extracts slide text
+- **python3** with the `edge-tts` and `pillow` packages — narration synthesis
+  and fallback slide generation when no deck is uploaded
+- **LibreOffice** (optional) — only needed if you want to upload `.pptx`
+  slide decks directly; `soffice --convert-to pdf` converts them to PDF
+  before the normal PDF pipeline runs. Without it, PPTX uploads are rejected
+  with a message asking for a PDF instead.
+- A **Gemini API key** — required for script generation (there is no
+  heuristic fallback in v3; Gemini is the only script generator)
 
 ## Installation
 
-### 1. Install System Dependencies
+### 1. Install system dependencies
 
+**macOS:**
 ```bash
-# macOS
-brew install ffmpeg python3
-
-# Ubuntu/Debian
-sudo apt update && sudo apt install ffmpeg python3 python3-pip
-
-# Windows (using Chocolatey)
-choco install ffmpeg python
+brew install ffmpeg poppler python3
+# Optional, for PPTX slide uploads:
+brew install --cask libreoffice
 ```
 
-### 2. Install WhisperX (Optional but Recommended)
-
+**Debian/Ubuntu:**
 ```bash
-pip install whisperx
-
-# Or use basic whisper
-pip install openai-whisper
+sudo apt update && sudo apt install ffmpeg poppler-utils python3 python3-pip
+# Optional, for PPTX slide uploads:
+sudo apt install libreoffice
 ```
 
-### 3. Install Node Dependencies
+### 2. Install Python dependencies
 
 ```bash
-cd lecture-cleaner
+pip3 install edge-tts pillow
+```
+
+Verify:
+```bash
+pdftoppm -v
+python3 -c "import edge_tts, PIL"
+```
+
+### 3. Install Node dependencies
+
+```bash
 npm install
 ```
 
-### 4. Configure Environment
+### 4. Configure environment
 
 ```bash
-# Copy example config
 cp .env.example .env.local
-
-# Edit with your Gemini API key
-# Get one at: https://aistudio.google.com/apikey
 ```
 
-### 5. Start the Application
+Edit `.env.local`:
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `GOOGLE_API_KEY` | Yes | — | Gemini API key for script generation. Get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). |
+| `GEMINI_MODEL` | No | `gemini-2.5-flash` | Overrides the Gemini model used for script generation and the coverage self-check. |
+| `PYTHON` | No | `python3` | Python executable path, if not on `PATH`. |
+
+### 5. Start the app
 
 ```bash
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000)
+Open [http://localhost:3000](http://localhost:3000).
 
-## Configuration
+## Resetting the database
 
-### Environment Variables
+v3's schema is a breaking change from v2 (new job stages, new columns,
+`segments` dropped its classification columns). If you have an old v2
+database, or the app reports a schema-version mismatch on startup, reset it:
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `GOOGLE_API_KEY` | Yes* | - | Gemini API key for classification |
-| `WHISPERX_MODEL` | No | base | WhisperX model size |
-| `GEMINI_MODEL` | No | gemini-1.5-flash | Gemini model to use |
-| `CONFIDENCE_THRESHOLD` | No | 0.6 | Flag segments below this |
-| `PYTHON` | No | python3 | Python executable path |
-
-*Gemini API key is required for AI classification. Without it, the system falls back to rule-based heuristics.
-
-## Usage
-
-### 1. Upload Your Lecture
-
-- Drag and drop a video file (MP4 recommended)
-- Optionally provide lecture context (course name, topic)
-- Optionally upload a transcript (VTT, SRT, or JSON)
-
-### 2. Wait for Processing
-
-- Transcription (if no transcript provided)
-- AI classification of segments
-- Progress is saved - you can close the browser
-
-### 3. Review Classifications
-
-- Green segments = Lecture (kept)
-- Red segments = Questions (removed)
-- Amber segments = Tangents (removed)
-- Click any segment to preview in video
-- Toggle inclusion or reclassify as needed
-
-### 4. Export
-
-- Click "Export Videos" when satisfied
-- Download clean lecture and optional questions video
-
-## API Endpoints
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/jobs` | GET | List all jobs |
-| `/api/jobs` | POST | Create new job |
-| `/api/jobs/[id]` | GET | Get job details |
-| `/api/jobs/[id]` | PATCH | Update job |
-| `/api/jobs/[id]` | DELETE | Delete job |
-| `/api/jobs/[id]/segments` | GET | Get segments |
-| `/api/jobs/[id]/segments` | PATCH | Update segments |
-| `/api/jobs/[id]/review` | POST | Submit review |
-| `/api/jobs/[id]/export` | POST | Trigger export |
-| `/api/health` | GET | System health check |
-
-## Processing Stages
-
-1. **UPLOADED** - Files received
-2. **TRANSCRIBING** - Running WhisperX
-3. **TRANSCRIPT_READY** - Transcript available
-4. **CLASSIFYING_GEMINI** - AI analyzing content
-5. **REVIEW_READY** - Awaiting user review
-6. **VIDEO_PROCESSING** - FFmpeg cutting/stitching
-7. **COMPLETED** - Videos ready
-8. **FAILED** - Error occurred
-
-## Troubleshooting
-
-### "WhisperX not installed"
-Install WhisperX or basic whisper:
-```bash
-pip install whisperx
-# or
-pip install openai-whisper
-```
-
-### "Gemini unavailable"
-- Check your API key in `.env.local`
-- Verify quota at [Google AI Studio](https://aistudio.google.com/)
-- System will fall back to rule-based classification
-
-### "FFmpeg error"
-Ensure FFmpeg is installed and in PATH:
-```bash
-ffmpeg -version
-```
-
-### "Database locked"
-The SQLite database is stored in `data/lecture-cleaner.db`. To reset:
 ```bash
 npm run db:reset
 ```
 
-## Architecture
+This deletes `data/lecture-cleaner.db` and restarts the dev server; a fresh
+v3 schema is created on next request. Existing job files under
+`data/jobs/` and `public/outputs/` are not touched by this command — remove
+them by hand if you want a fully clean slate.
 
-```
-lecture-cleaner/
-├── app/
-│   ├── api/
-│   │   ├── jobs/         # Job CRUD
-│   │   └── health/       # Health check
-│   ├── review/[id]/      # Review UI
-│   └── page.tsx          # Upload UI
-├── components/
-│   └── review/           # Review components
-├── lib/
-│   ├── db/               # SQLite persistence
-│   ├── gemini/           # AI classification
-│   └── processing/       # Pipeline orchestration
-├── data/
-│   └── lecture-cleaner.db
-└── docs/
-    └── ARCHITECTURE.md   # Detailed architecture
-```
+## Usage
 
-## Development
+1. Upload a transcript (VTT, SRT, TXT, or Whisper JSON) — required.
+2. Optionally upload slides (PDF, or PPTX with LibreOffice installed) and
+   notes.
+3. Fill in course name, topic, and audience level (all optional, but they
+   sharpen the generated script).
+4. Submit — the job runs automatically through all four stages with no
+   review step. The results page polls progress and shows the finished
+   video plus the Q&A digest when done.
 
-### Reset Database
-```bash
-rm -f data/lecture-cleaner.db
-npm run dev
-```
+## Troubleshooting: `/api/health`
 
-### Check System Health
-```bash
-curl http://localhost:3000/api/health
-```
+`GET /api/health` reports `healthy`, `degraded` (Gemini key missing/invalid,
+everything else fine), or `unhealthy` (a required tool is missing), plus a
+per-service breakdown. The four checks that map to install steps above:
 
-### View Logs
-Processing logs appear in the terminal running `npm run dev`.
+| Service | Failure means | Fix |
+|---------|----------------|-----|
+| `ffmpeg` | `ffmpeg` not found on `PATH` | `brew install ffmpeg` / `apt install ffmpeg`; confirm with `ffmpeg -version` |
+| `poppler` | `pdftoppm` not found on `PATH` | `brew install poppler` / `apt install poppler-utils`; confirm with `pdftoppm -v` |
+| `edgeTts` | `python3`/`edge-tts` not found, or `PYTHON` env var points at the wrong interpreter | `pip3 install edge-tts pillow`; confirm with `python3 -c "import edge_tts"` |
+| `gemini` | `GOOGLE_API_KEY` unset or still the placeholder value | Set a real key in `.env.local` and restart `npm run dev` |
 
-## License
+Other things worth checking if a job fails partway through:
+- **"Could not parse transcript"** — the file isn't recognizable VTT/SRT/JSON;
+  check it opens as plain text and has real timestamp lines.
+- **"Slide PDF rendered zero pages"** — the uploaded PDF is empty or corrupt;
+  re-export it.
+- **Database schema mismatch on startup** — run `npm run db:reset` (see
+  above).
+- Processing logs (including Gemini retries and ffmpeg output) print to the
+  terminal running `npm run dev`.
 
-MIT
+## See also
+
+- [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — pipeline stages, module map,
+  and resume semantics.
