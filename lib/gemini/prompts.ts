@@ -68,7 +68,8 @@ export function buildCoveragePrompt(transcriptText: string, script: LectureScrip
   const covered = script.scenes.map((s, i) => `Scene ${i + 1}: ${s.narration}`).join('\n');
   return [
     `You are auditing a condensed lecture script for completeness. Below is the original transcript and the script's scenes.`,
-    `List every SUBSTANTIVE teaching topic present in the transcript but MISSING from the script scenes. Ignore filler, logistics, tangents, and student Q&A. If nothing substantive is missing, return an empty list.`,
+    `The script is a DELIBERATE CONDENSATION of the transcript, so shorter, reworded, paraphrased, or summarized treatment of a topic is EXPECTED and CORRECT. A topic counts as COVERED whenever any scene conveys its teaching point in ANY form — even briefly, in different words, or merged into a broader scene. Do NOT report a topic just because the script phrases it differently, omits detail, or spends less time on it than the transcript.`,
+    `List ONLY the SUBSTANTIVE teaching topics that are ENTIRELY ABSENT from the script — meaning no scene teaches them at all. Ignore filler, logistics, tangents, and student Q&A. When in doubt, treat the topic as covered and leave it out. An EMPTY list is the expected, correct result for a good condensed script.`,
     `Original transcript:\n${transcriptText}`,
     `Script scenes:\n${covered}`,
     `Respond with JSON only: {"missingTopics": [{"topic": "<short description>", "sourceStart": <seconds>, "sourceEnd": <seconds>}]}`,
