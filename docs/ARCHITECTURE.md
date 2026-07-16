@@ -55,7 +55,11 @@ The orchestrator (`ProcessingOrchestrator.processJob`) always runs all four
 stage methods in order, but each stage method checks for its own completed
 output before doing any work and returns immediately if it's already there:
 
-- `runParsing` skips if segments already exist for the job.
+- `runParsing` skips each input independently: transcript parsing is skipped
+  if segments already exist, and slide processing is skipped only if the
+  slide work outputs (`slide_texts.json`, rendered PNGs) are already present —
+  so a job that failed mid-slide-processing still picks up its uploaded deck
+  on resume.
 - `runScriptGeneration` skips if `script.json` exists on disk.
 - `runAudioSynthesis` skips per-scene: any `scene_NNN.mp3` that already
   exists (and is non-empty) is not re-synthesized.
@@ -65,8 +69,8 @@ output before doing any work and returns immediately if it's already there:
 This per-stage/per-scene skip logic makes re-running a job cheap: only the
 work whose outputs are missing is redone. Resume is triggered manually —
 `PATCH /api/jobs/[id]` with `{"resume": true}` re-invokes `processJob` for a
-job in any status (the route doesn't gate on status; this is safe because
-completed stages skip themselves). There is no automatic resume on server
+`FAILED` job (any other status returns 409, which prevents duplicate
+concurrent runs and pointless re-processing of completed jobs). There is no automatic resume on server
 restart: `getResumableJobs()` exists in the DB layer to find jobs left in a
 non-terminal stage, intended for a future startup hook, but nothing calls it
 from application code yet. Every artifact (transcript, slides, script, scene audio,
