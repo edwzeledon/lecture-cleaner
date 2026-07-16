@@ -24,10 +24,19 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  if (!getJob(id)) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
+  const job = getJob(id);
+  if (!job) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
   try {
     const body = await req.json().catch(() => ({}));
-    if (body.resume) await getOrchestrator().resumeJob(id);
+    if (body.resume) {
+      if (job.status !== 'FAILED') {
+        return NextResponse.json(
+          { error: 'Job is not in a failed state and cannot be resumed' },
+          { status: 409 }
+        );
+      }
+      await getOrchestrator().resumeJob(id);
+    }
     return NextResponse.json(jobResponse(id));
   } catch (err) {
     return NextResponse.json(

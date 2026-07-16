@@ -160,27 +160,46 @@ export class ProcessingOrchestrator {
 
   private async runParsing(jobId: string): Promise<void> {
     const job = this.mustGet(jobId);
-    if (getSegmentCount(jobId) > 0) return; // already parsed (resume)
+    // The transcript and slides blocks resume independently: a job that failed
+    // after segments were written but before slide processing finished (e.g. a
+    // poppler crash) must still render its uploaded deck on resume instead of
+    // silently falling back to generated slides.
+    let didWork = false;
 
-    updateJobProgress(jobId, 'PARSING_INPUTS', 5, 'Parsing transcript');
-    const raw = fs.readFileSync(job.transcriptPath!, 'utf-8');
-    const segments = parseZoomTranscript(raw);
-    if (segments.length === 0) {
-      throw new Error('Could not parse transcript: no segments found. Supported formats: VTT, SRT, Whisper JSON.');
+    // ---- Transcript block: skip if segments already exist (resume) ----
+    if (getSegmentCount(jobId) === 0) {
+      updateJobProgress(jobId, 'PARSING_INPUTS', 5, 'Parsing transcript');
+      const raw = fs.readFileSync(job.transcriptPath!, 'utf-8');
+      const segments = parseZoomTranscript(raw);
+      if (segments.length === 0) {
+        throw new Error('Could not parse transcript: no segments found. Supported formats: VTT, SRT, Whisper JSON.');
+      }
+      createSegmentsFromTranscript(jobId, segments);
+      updateJobDuration(jobId, segments[segments.length - 1].end);
+      saveArtifact(jobId, 'transcript', job.transcriptPath!, 'PARSING_INPUTS');
+      didWork = true;
     }
-    createSegmentsFromTranscript(jobId, segments);
-    updateJobDuration(jobId, segments[segments.length - 1].end);
-    saveArtifact(jobId, 'transcript', job.transcriptPath!, 'PARSING_INPUTS');
 
-    if (job.slidesPath) {
+    // ---- Slides block: run when a deck is uploaded and its outputs are missing ----
+    const slideOutputsMissing =
+      !fs.existsSync(this.slideTextsPath(jobId)) || this.sortedSlidePngs(jobId).length === 0;
+    if (job.slidesPath && slideOutputsMissing) {
       updateJobProgress(jobId, 'PARSING_INPUTS', 12, 'Rendering slide deck');
+      // Clear any stale slide-*.png (partial pdftoppm output from a crashed
+      // attempt, or generated-fallback slides) so re-rendered PDF pages are never
+      // mixed with leftovers. Cheap: this is a per-job work dir.
+      for (const png of this.sortedSlidePngs(jobId)) fs.rmSync(png, { force: true });
       const pngs = await renderPdfToPngs(job.slidesPath, this.dirs(jobId).slides);
       if (pngs.length === 0) throw new Error('Slide PDF rendered zero pages');
       const texts = await extractPdfText(job.slidesPath);
       fs.writeFileSync(this.slideTextsPath(jobId), JSON.stringify(texts));
       saveArtifact(jobId, 'slides', this.slideTextsPath(jobId), 'PARSING_INPUTS');
+      didWork = true;
     }
-    updateJobProgress(jobId, 'PARSING_INPUTS', 20, 'Inputs parsed');
+
+    // Only advance progress if this stage actually did work, so resuming a job
+    // whose inputs are all already parsed never flips its status backward.
+    if (didWork) updateJobProgress(jobId, 'PARSING_INPUTS', 20, 'Inputs parsed');
   }
 
   // ---- Stage 2: SCRIPT_GENERATION ---------------------------------------
@@ -246,6 +265,16 @@ export class ProcessingOrchestrator {
     const tts = this.deps.tts ?? new EdgeTtsEngine();
     const items = this.narrationItems(script);
     const audioDir = this.dirs(jobId).audio;
+
+    // Method-level resume: if every narration mp3 already exists and is non-empty,
+    // there is nothing to synthesize. Return WITHOUT a progress update so a resumed
+    // COMPLETED job is not flipped back to AUDIO_SYNTHESIS (which would trigger a
+    // downstream re-mux and duplicate artifact rows).
+    const allAudioReady = items.every((it) => {
+      const out = path.join(audioDir, `${it.key}.mp3`);
+      return fs.existsSync(out) && fs.statSync(out).size > 0;
+    });
+    if (allAudioReady) return;
 
     for (let i = 0; i < items.length; i++) {
       const out = path.join(audioDir, `${items[i].key}.mp3`);
