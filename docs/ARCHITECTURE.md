@@ -1,321 +1,86 @@
-# LectureCleaner v2 - Production Architecture
+# LectureCleaner v3 — Architecture
 
 ## Overview
 
-LectureCleaner v2 is a local-first application that transforms raw lecture recordings into clean, focused educational content by intelligently removing student questions and professor tangents using Gemini AI.
+v3 regenerates a lecture instead of cutting one: transcript (+ optional
+slides, notes) go in; a condensed narrated-slides video and a Q&A digest come
+out. No source video is required or produced. The full design rationale
+lives in the design spec at
+`docs/superpowers/specs/2026-07-14-lecture-regenerator-design.md` (a local
+planning document, not committed to the repo) — this document covers the
+pipeline as built.
+
+## Pipeline stages
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           LectureCleaner v2                                  │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                              │
-│  ┌──────────┐    ┌─────────────┐    ┌──────────────┐    ┌──────────────┐   │
-│  │  Upload  │───▶│  WhisperX   │───▶│    Gemini    │───▶│   Review     │   │
-│  │   UI     │    │ Transcribe  │    │  Classify    │    │     UI       │   │
-│  └──────────┘    └─────────────┘    └──────────────┘    └──────────────┘   │
-│       │                │                   │                   │            │
-│       ▼                ▼                   ▼                   ▼            │
-│  ┌──────────────────────────────────────────────────────────────────────┐  │
-│  │                        SQLite Database                                │  │
-│  │  ┌─────────┐  ┌────────────┐  ┌─────────────────┐  ┌──────────────┐  │  │
-│  │  │  Jobs   │  │ Segments   │  │ Classifications │  │   Artifacts  │  │  │
-│  │  └─────────┘  └────────────┘  └─────────────────┘  └──────────────┘  │  │
-│  └──────────────────────────────────────────────────────────────────────┘  │
-│       │                                                     │               │
-│       ▼                                                     ▼               │
-│  ┌──────────────┐                                   ┌──────────────┐       │
-│  │    FFmpeg    │◀──────────────────────────────────│   Export     │       │
-│  │  Processing  │                                   │   Trigger    │       │
-│  └──────────────┘                                   └──────────────┘       │
-│                                                                              │
-└─────────────────────────────────────────────────────────────────────────────┘
+UPLOADED ──▶ PARSING_INPUTS ──▶ SCRIPT_GENERATION ──▶ AUDIO_SYNTHESIS ──▶ VIDEO_RENDER ──▶ COMPLETED
+                                                                                        ↘ FAILED (any stage)
 ```
 
-## Processing Pipeline Stages
+| Stage | What happens | Key artifacts |
+|-------|--------------|----------------|
+| `UPLOADED` | Input files (transcript, optional slides/notes) are saved and the job row is created. | `transcript.*`, `slides.pdf`/`.pptx`, `notes.txt` under `data/jobs/<id>/inputs/` |
+| `PARSING_INPUTS` | Transcript is parsed into segments (`lib/transcript`) and stored in the `segments` table. If slides were uploaded, poppler renders each page to a PNG and extracts slide text. | `segments` rows, `slide-*.png`, `slide_texts.json` |
+| `SCRIPT_GENERATION` | Gemini receives the full transcript, slide texts, and notes and produces `script.json`: ordered scenes (`slideNumber`, condensed `narration`, source timestamp range) plus a separate `qa` list (`question`, `answer`, `timestamp`). A second, cheap Gemini pass checks transcript-topic coverage and appends anything the first pass missed (the **coverage self-check**). If no slide deck was uploaded, each scene's title/bullets are rendered locally to a clean PNG (Pillow) so the pipeline always yields a video. | `script.json`, generated `slide-*.png` (no-slides case) |
+| `AUDIO_SYNTHESIS` | Each scene's narration (and the combined Q&A text) is synthesized to a separate MP3 via edge-tts (`en-US-AndrewMultilingualNeural`), one file per scene so failures are cheap to retry. | `scene_NNN.mp3`, `qa.mp3` |
+| `VIDEO_RENDER` | Each scene's slide PNG + audio is composed into a clip with ffmpeg, clips are concatenated, a Q&A chapter is appended if there were any questions, and chapter markers are embedded. Output duration is validated against the sum of scene audio durations before the job is marked complete. | `public/outputs/<id>/condensed_lecture.mp4`, `qa_digest.md` |
+| `COMPLETED` / `FAILED` | Terminal states. `FAILED` records `errorStage` and `errorMessage`; a resume/retry re-enters `processJob` and re-runs only incomplete stages. | — |
 
-```
-UPLOADED ──▶ TRANSCRIBING ──▶ TRANSCRIPT_READY ──▶ CLASSIFYING_GEMINI
-                                                          │
-                                                          ▼
-COMPLETED ◀── VIDEO_PROCESSING ◀── REVIEW_READY ◀────────┘
-     │
-     ▼
-  FAILED (can occur at any stage)
-```
+## Conservative-content principle
 
-### Stage Definitions
+Every substantive teaching point in the transcript must appear in the
+generated script — only *delivery* is compressed, never content. This is
+enforced by the coverage self-check in `SCRIPT_GENERATION`: a second Gemini
+pass lists transcript topics missing from the first draft, and any misses are
+appended as additional scenes rather than silently dropped. Generation
+errors are expected to degrade to awkward phrasing, never to missing
+content.
 
-| Stage | Description | Artifacts Created | Resumable From |
-|-------|-------------|-------------------|----------------|
-| `UPLOADED` | Video file received and stored | `original.mp4` | - |
-| `TRANSCRIBING` | WhisperX processing audio | - | Previous stage |
-| `TRANSCRIPT_READY` | Transcript JSON available | `transcript.json` | This stage |
-| `CLASSIFYING_GEMINI` | Gemini analyzing segments | - | Previous stage |
-| `REVIEW_READY` | Classifications complete, awaiting user review | `classifications.json` | This stage |
-| `VIDEO_PROCESSING` | FFmpeg cutting/stitching | segment files | Partial |
-| `COMPLETED` | All outputs ready | `clean_lecture.mp4`, `questions.mp4` | - |
-| `FAILED` | Error occurred | error log | Last successful stage |
+## Module map
 
-## Database Schema
+| Module | Responsibility |
+|--------|----------------|
+| `lib/transcript.ts` | Parses VTT/SRT/Whisper-JSON transcripts into normalized `TranscriptSegment[]`, with caption dedup for overlapping/repeated cues. |
+| `lib/slides/` | `pdf.ts` — poppler wrapper (`pdftoppm`/`pdftotext`) for slide PDFs, plus PPTX→PDF conversion via LibreOffice. `generate.ts` — Pillow-based fallback slide rendering (title + bullets → PNG) when no deck is uploaded. |
+| `lib/script/` | `generate.ts` — builds the Gemini prompt from transcript/slides/notes and drives the coverage self-check. `schema.ts` — validates the shape of `script.json` (scenes + qa). |
+| `lib/tts/` | `TtsEngine` interface (`types.ts`) so the narration engine is swappable; `edgeTts.ts` is the current implementation (edge-tts CLI, Andrew multilingual voice). |
+| `lib/render/video.ts` | ffmpeg composition: still-image + audio → scene clip, scene concatenation, chapter-metadata embedding, and output-duration validation. |
+| `lib/processing/orchestrator.ts` | The state machine: runs the four stages in order, skips a stage if its output artifact already exists (resume), and fails a job with its current stage recorded. |
+| `lib/db/` | SQLite persistence (`better-sqlite3`): jobs, segments, checksummed artifacts; cascade deletes; schema-version guard (`npm run db:reset` on mismatch). |
+| `lib/gemini/` | `client.ts` — Gemini API wrapper with retry/backoff and JSON-mode parsing (model overridable via `GEMINI_MODEL`, default `gemini-2.5-flash`). `prompts.ts` — system prompts for script generation and the coverage pass. |
 
-### Jobs Table
-```sql
-CREATE TABLE jobs (
-  id TEXT PRIMARY KEY,
-  status TEXT NOT NULL DEFAULT 'UPLOADED',
-  progress INTEGER DEFAULT 0,
-  current_step TEXT,
-  
-  -- Metadata
-  original_filename TEXT,
-  original_duration REAL,
-  
-  -- Lecture context (for Gemini)
-  course_name TEXT,
-  lecture_topic TEXT,
-  audience_level TEXT DEFAULT 'undergraduate',
-  
-  -- Results
-  clean_duration REAL,
-  questions_duration REAL,
-  removed_duration REAL,
-  
-  -- Paths
-  video_path TEXT,
-  transcript_path TEXT,
-  clean_lecture_path TEXT,
-  questions_path TEXT,
-  
-  -- Error handling
-  error_message TEXT,
-  error_stage TEXT,
-  retry_count INTEGER DEFAULT 0,
-  
-  -- Timestamps
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  completed_at DATETIME
-);
-```
+## Resume semantics
 
-### Segments Table
-```sql
-CREATE TABLE segments (
-  id TEXT PRIMARY KEY,
-  job_id TEXT NOT NULL,
-  
-  -- Timing
-  start_time REAL NOT NULL,
-  end_time REAL NOT NULL,
-  
-  -- Content
-  speaker TEXT,
-  text TEXT NOT NULL,
-  
-  -- Classification
-  classification TEXT, -- 'lecture' | 'student_question' | 'tangent' | 'filler'
-  confidence REAL,
-  reason TEXT,
-  
-  -- Review state
-  flagged_for_review BOOLEAN DEFAULT FALSE,
-  user_override TEXT, -- User's manual classification
-  included_in_output BOOLEAN DEFAULT TRUE,
-  
-  -- Ordering
-  sequence_number INTEGER,
-  
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  
-  FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-);
-```
+The orchestrator (`ProcessingOrchestrator.processJob`) always runs all four
+stage methods in order, but each stage method checks for its own completed
+output before doing any work and returns immediately if it's already there:
 
-### Artifacts Table
-```sql
-CREATE TABLE artifacts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  job_id TEXT NOT NULL,
-  artifact_type TEXT NOT NULL, -- 'transcript' | 'classifications' | 'segment_video' | 'final_video'
-  file_path TEXT NOT NULL,
-  stage TEXT NOT NULL,
-  checksum TEXT,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  
-  FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-);
-```
+- `runParsing` skips if segments already exist for the job.
+- `runScriptGeneration` skips if `script.json` exists on disk.
+- `runAudioSynthesis` skips per-scene: any `scene_NNN.mp3` that already
+  exists (and is non-empty) is not re-synthesized.
+- `runVideoRender` skips per-scene clips that already exist, and skips
+  entirely if the job is already `COMPLETED` with its output file present.
 
-## Gemini Integration Flow
+This means a crash or restart mid-pipeline resumes from the last completed
+artifact rather than restarting from scratch — `PATCH /api/jobs/[id]` with
+`{"resume": true}` re-invokes `processJob` for a `FAILED` job, and
+`getResumableJobs()` finds any job left in a non-terminal stage after a
+server restart. Every artifact (transcript, slides, script, scene audio,
+final video, qa digest) is recorded in the `artifacts` table with a checksum
+via `saveArtifact`, giving an auditable trail of what was produced at each
+stage.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    Gemini Classification Flow                    │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│  1. Load transcript segments                                     │
-│                    │                                             │
-│                    ▼                                             │
-│  2. Chunk into ≤30 second windows                               │
-│     (maintain speaker continuity)                                │
-│                    │                                             │
-│                    ▼                                             │
-│  3. For each chunk:                                              │
-│     ┌──────────────────────────────────────────────┐            │
-│     │  Build prompt with:                          │            │
-│     │  - System instructions                       │            │
-│     │  - Lecture context (course, topic)           │            │
-│     │  - Segment array                             │            │
-│     └──────────────────────────────────────────────┘            │
-│                    │                                             │
-│                    ▼                                             │
-│  4. Call Gemini API (gemini-1.5-flash)                          │
-│     - responseType: application/json                            │
-│     - temperature: 0.1 (deterministic)                          │
-│                    │                                             │
-│                    ▼                                             │
-│  5. Parse structured response                                    │
-│     ┌──────────────────────────────────────────────┐            │
-│     │  {                                           │            │
-│     │    "segments": [{                            │            │
-│     │      "id": "seg_12",                         │            │
-│     │      "classification": "student_question",   │            │
-│     │      "confidence": 0.97,                     │            │
-│     │      "reason": "Student asked..."            │            │
-│     │    }]                                        │            │
-│     │  }                                           │            │
-│     └──────────────────────────────────────────────┘            │
-│                    │                                             │
-│                    ▼                                             │
-│  6. Flag low-confidence (< 0.6) for review                      │
-│                    │                                             │
-│                    ▼                                             │
-│  7. Store classifications in SQLite                             │
-│                                                                  │
-└─────────────────────────────────────────────────────────────────┘
-```
+## API surface
 
-## Error Recovery Matrix
+`GET /api/jobs` and `GET /api/jobs/[id]` return a `PublicJob` — an allowlisted
+projection of the `jobs` row (`id`, `status`, `progress`, `currentStep`,
+`originalFilename`, durations, error fields, timestamps, `lectureContext`)
+via `toPublicJob`. Server-side filesystem paths (`transcriptPath`,
+`scriptPath`, `outputPath`, etc.) are never exposed to the client; the
+finished video and digest are served from `public/outputs/<id>/` instead.
 
-| Error Type | Detection | Recovery Action | User Message |
-|------------|-----------|-----------------|--------------|
-| WhisperX not installed | Process exit code | Show install instructions | "WhisperX required. Run: pip install whisperx" |
-| WhisperX timeout | 30min timeout | Retry with smaller model | "Transcription taking longer than expected. Retrying..." |
-| Gemini rate limit | 429 response | Exponential backoff + retry | "Processing paused. Resuming shortly..." |
-| Gemini unavailable | Network error | Fallback to heuristic | "AI unavailable. Using rule-based classification." |
-| FFmpeg segment fail | Non-zero exit | Retry individual segment | "Re-processing segment..." |
-| FFmpeg concat fail | Non-zero exit | Rebuild concat list | "Finalizing video..." |
-| Disk full | ENOSPC | Alert + cleanup temp | "Disk space low. Please free space." |
-| Server restart | Job in PROCESSING state | Resume from last artifact | "Resuming previous session..." |
+## See also
 
-## Review UI Interaction Model
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  Review Your Lecture                                           [Export] btn │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                              │
-│  ┌──────────────────────────────────────┐  ┌────────────────────────────┐  │
-│  │                                      │  │   Transcript               │  │
-│  │           Video Player               │  │                            │  │
-│  │                                      │  │  ┌────────────────────┐   │  │
-│  │   ┌──────────────────────────────┐  │  │  │ 🟢 00:00 Professor │   │  │
-│  │   │  [▶]  00:00 / 45:00          │  │  │  │ "Today we'll..."   │   │  │
-│  │   └──────────────────────────────┘  │  │  └────────────────────┘   │  │
-│  │                                      │  │  ┌────────────────────┐   │  │
-│  └──────────────────────────────────────┘  │  │ 🔴 02:30 Student   │   │  │
-│                                            │  │ "Can you explain?" │   │  │
-│  ┌──────────────────────────────────────┐  │  │ [Include] [Exclude]│   │  │
-│  │  Timeline                            │  │  └────────────────────┘   │  │
-│  │  ████████░░░████████████░░███████   │  │  ┌────────────────────┐   │  │
-│  │  └─ green=keep  red=remove          │  │  │ ⚠️ 05:00 Professor │   │  │
-│  └──────────────────────────────────────┘  │  │ "Quick story..."   │   │  │
-│                                            │  │ Low confidence 0.4 │   │  │
-│  ┌──────────────────────────────────────┐  │  │ [Keep] [Remove]    │   │  │
-│  │  Stats                               │  │  └────────────────────┘   │  │
-│  │  Original: 45:00  Clean: 38:00      │  │                            │  │
-│  │  Removed: 7:00 (15%)  Questions: 3  │  └────────────────────────────┘  │
-│  └──────────────────────────────────────┘                                  │
-│                                                                              │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
-### Interaction Flows
-
-1. **Click transcript segment** → Video seeks to timestamp
-2. **Click timeline region** → Video seeks + highlights transcript
-3. **Toggle segment** → Updates timeline colors + recalculates stats
-4. **Hover segment** → Shows classification reason tooltip
-5. **Click Export** → Triggers FFmpeg with current selections
-
-## Configuration Surface (Minimal)
-
-```typescript
-// .env.local (only required config)
-GOOGLE_API_KEY=your_gemini_api_key
-
-// Optional overrides
-WHISPERX_MODEL=large-v2        // default: base
-GEMINI_MODEL=gemini-1.5-flash  // default
-CONFIDENCE_THRESHOLD=0.6       // flag for review below this
-```
-
-## File Structure (v2)
-
-```
-lecture-cleaner/
-├── app/
-│   ├── api/
-│   │   ├── jobs/
-│   │   │   ├── route.ts              # List/create jobs
-│   │   │   └── [id]/
-│   │   │       ├── route.ts          # Get/update job
-│   │   │       ├── segments/route.ts # Get/update segments
-│   │   │       ├── review/route.ts   # Submit review decisions
-│   │   │       └── export/route.ts   # Trigger final export
-│   │   └── health/route.ts           # System health check
-│   ├── review/
-│   │   └── [id]/page.tsx             # Review UI
-│   └── page.tsx                      # Upload UI
-├── lib/
-│   ├── db/
-│   │   ├── schema.ts                 # SQLite schema
-│   │   ├── client.ts                 # Database client
-│   │   ├── jobs.ts                   # Job CRUD
-│   │   └── segments.ts               # Segment CRUD
-│   ├── gemini/
-│   │   ├── client.ts                 # Gemini API client
-│   │   ├── prompts.ts                # System prompts
-│   │   ├── chunker.ts                # Transcript chunking
-│   │   └── classifier.ts             # Classification orchestrator
-│   ├── processing/
-│   │   ├── orchestrator.ts           # Pipeline coordinator
-│   │   ├── transcribe.ts             # WhisperX wrapper
-│   │   └── ffmpeg.ts                 # Video processing
-│   └── types.ts                      # Shared types
-├── components/
-│   ├── upload/
-│   │   └── DropZone.tsx
-│   ├── review/
-│   │   ├── VideoPlayer.tsx
-│   │   ├── Timeline.tsx
-│   │   ├── TranscriptPanel.tsx
-│   │   └── SegmentCard.tsx
-│   └── ui/
-│       ├── Button.tsx
-│       ├── Progress.tsx
-│       └── Toast.tsx
-└── data/
-    └── lecture-cleaner.db            # SQLite database
-```
-
-## Success Metrics
-
-| Metric | Target |
-|--------|--------|
-| Classification accuracy | > 95% on test lectures |
-| False positive rate (wrongly removed) | < 2% |
-| Processing time (1hr lecture) | < 10 minutes |
-| Resume reliability | 100% from any checkpoint |
-| Page refresh survival | 100% |
+- [`docs/SETUP.md`](SETUP.md) — installation and troubleshooting.
+- `docs/superpowers/specs/2026-07-14-lecture-regenerator-design.md` — the full design spec and decision rationale (v2→v3 pivot); local planning doc, not committed.
