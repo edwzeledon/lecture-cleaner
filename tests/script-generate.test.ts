@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { formatTranscript, generateLectureScript } from '@/lib/script/generate';
+import { formatTranscript, generateLectureScript, filterDuplicateScenes } from '@/lib/script/generate';
 import { JsonGenerator } from '@/lib/gemini';
+import { Scene } from '@/lib/types';
 
 const SEGMENTS = [
   { speaker: 'Professor', start: 0, end: 40, text: 'Bubble sort compares adjacent elements.' },
@@ -65,5 +66,96 @@ describe('generateLectureScript', () => {
     expect(gemini.calls).toHaveLength(3);
     // sorted by sourceStart
     expect(script.scenes[0].sourceStart).toBeLessThanOrEqual(script.scenes[1].sourceStart);
+  });
+
+  it('drops a repair scene whose source range overlaps an existing scene', async () => {
+    // Existing base scene spans 0-40; repair scene spans 5-35 (fully inside),
+    // with entirely different wording so only the range overlap triggers dedup.
+    const gemini = fakeGemini(
+      [{ topic: 'sorting intro', sourceStart: 5, sourceEnd: 35 }],
+      [{ slideNumber: 2, narration: 'Completely unrelated wording about apples oranges.', sourceStart: 5, sourceEnd: 35 }]
+    );
+    const script = await generateLectureScript(gemini, inputs);
+    expect(script.scenes).toHaveLength(1); // repair scene dropped as duplicate range
+    expect(gemini.calls).toHaveLength(3);
+  });
+
+  it('drops a repair scene whose narration is textually similar to an existing scene', async () => {
+    // Non-overlapping range (100-140) but near-identical wording to the base scene.
+    const gemini = fakeGemini(
+      [{ topic: 'bubble sort restated', sourceStart: 100, sourceEnd: 140 }],
+      [{ slideNumber: 3, narration: 'Bubble sort compares neighbors and swaps them repeatedly.', sourceStart: 100, sourceEnd: 140 }]
+    );
+    const script = await generateLectureScript(gemini, inputs);
+    expect(script.scenes).toHaveLength(1); // repair scene dropped as text duplicate
+    expect(gemini.calls).toHaveLength(3);
+  });
+
+  it('keeps a genuinely new repair scene and sorts it into place', async () => {
+    const gemini = fakeGemini(
+      [{ topic: 'quicksort', sourceStart: 200, sourceEnd: 260 }],
+      [{ slideNumber: 4, narration: 'Quicksort partitions around a pivot then recurses on each half.', sourceStart: 200, sourceEnd: 260 }]
+    );
+    const script = await generateLectureScript(gemini, inputs);
+    expect(script.scenes).toHaveLength(2);
+    expect(script.scenes[0].sourceStart).toBe(0);
+    expect(script.scenes[1].narration).toContain('Quicksort');
+  });
+});
+
+describe('filterDuplicateScenes', () => {
+  const base: Scene = {
+    slideNumber: 1,
+    narration: 'Bubble sort compares neighbors and swaps them.',
+    sourceStart: 0,
+    sourceEnd: 40,
+  };
+
+  it('drops an additional scene overlapping an existing range by >50% of the shorter range', () => {
+    const additional: Scene = {
+      slideNumber: 2,
+      narration: 'Totally distinct vocabulary here nothing alike whatsoever.',
+      sourceStart: 10,
+      sourceEnd: 30, // 20s fully inside 0-40 -> 100% of shorter range
+    };
+    expect(filterDuplicateScenes([base], [additional])).toHaveLength(0);
+  });
+
+  it('drops an additional scene textually similar to an existing scene', () => {
+    const additional: Scene = {
+      slideNumber: 2,
+      narration: 'Bubble sort compares neighbors and swaps them each pass.',
+      sourceStart: 500,
+      sourceEnd: 560, // no range overlap; similarity alone triggers
+    };
+    expect(filterDuplicateScenes([base], [additional])).toHaveLength(0);
+  });
+
+  it('keeps a genuinely new additional scene', () => {
+    const additional: Scene = {
+      slideNumber: 2,
+      narration: 'Heapsort builds a binary heap then extracts the maximum repeatedly.',
+      sourceStart: 500,
+      sourceEnd: 560,
+    };
+    const kept = filterDuplicateScenes([base], [additional]);
+    expect(kept).toHaveLength(1);
+    expect(kept[0].narration).toContain('Heapsort');
+  });
+
+  it('drops an additional scene that duplicates another already-accepted additional scene', () => {
+    const a: Scene = {
+      slideNumber: 2,
+      narration: 'Heapsort builds a binary heap then extracts the maximum repeatedly.',
+      sourceStart: 500,
+      sourceEnd: 560,
+    };
+    const aDup: Scene = { ...a, slideNumber: 3, sourceStart: 505, sourceEnd: 555 };
+    const kept = filterDuplicateScenes([base], [a, aDup]);
+    expect(kept).toHaveLength(1);
+  });
+
+  it('returns empty when there are no additional scenes', () => {
+    expect(filterDuplicateScenes([base], [])).toHaveLength(0);
   });
 });
