@@ -6,8 +6,10 @@ or Whisper JSON) and optionally the **slides** (PDF/PPTX) and your **notes**,
 and it produces:
 
 - **`condensed_lecture.mp4`** — a narrated-slides video that teaches what the
-  professor actually taught, condensed to roughly 25–35% of the original
-  runtime. If no slide deck is provided, clean slides are generated for you.
+  professor actually taught, designed to condense delivery to roughly 25–35%
+  of the original runtime (the coverage self-check errs on the side of
+  keeping content, so actual ratios can run higher). If no slide deck is
+  provided, clean slides are generated for you.
 - **A Q&A chapter** — student questions and the professor's answers are pulled
   out of the main narration into a separate chapter at the end of the video,
   plus a `qa_digest.md` text summary with original timestamps.
