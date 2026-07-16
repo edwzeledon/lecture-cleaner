@@ -21,7 +21,11 @@ export class EdgeTtsEngine implements TtsEngine {
     fs.writeFileSync(textFile, text, 'utf-8');
     try {
       await new Promise<void>((resolve, reject) => {
-        const proc = spawn(this.python, this.buildArgs(textFile, outputPath));
+        // Drain stdout to /dev/null (stdio 'ignore') so the child can never block
+        // on a full OS pipe buffer; keep stderr piped for error reporting.
+        const proc = spawn(this.python, this.buildArgs(textFile, outputPath), {
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
         let stderr = '';
         proc.stderr.on('data', (d) => (stderr += d.toString()));
         proc.on('error', reject);
@@ -42,7 +46,8 @@ export class EdgeTtsEngine implements TtsEngine {
 export async function checkEdgeTtsInstalled(): Promise<boolean> {
   const python = process.env.PYTHON || 'python3';
   return new Promise((resolve) => {
-    const proc = spawn(python, ['-c', 'import edge_tts']);
+    // No output is consumed here, so ignore all streams (prevents any pipe-buffer stall).
+    const proc = spawn(python, ['-c', 'import edge_tts'], { stdio: 'ignore' });
     proc.on('error', () => resolve(false));
     proc.on('close', (code) => resolve(code === 0));
   });

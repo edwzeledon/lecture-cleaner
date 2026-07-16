@@ -2,10 +2,18 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
-import { initializeDatabase, closeDatabase, getJob, getSegmentCount } from '@/lib/db';
+import {
+  initializeDatabase, closeDatabase, getJob, getSegmentCount, createSegmentsFromTranscript,
+} from '@/lib/db';
 import { ProcessingOrchestrator } from '@/lib/processing';
+import { parseZoomTranscript } from '@/lib/transcript';
 import { JsonGenerator } from '@/lib/gemini';
 import { TtsEngine } from '@/lib/tts/types';
+import { fixturePdf } from './helpers/fixtures';
+
+function slideTextsPath(jobId: string): string {
+  return path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'slides', 'slide_texts.json');
+}
 
 const SCRIPT = {
   scenes: [
@@ -82,6 +90,32 @@ describe('v3 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(job.errorMessage).toMatch(/could not parse transcript/i);
     expect(job.errorStage).toBe('PARSING_INPUTS');
   });
+
+  it('renders an uploaded deck on resume even when segments already exist', async () => {
+    // Simulates a job that parsed its transcript, then crashed before slide
+    // processing finished (e.g. a poppler error). runParsing must still render
+    // the uploaded deck instead of silently falling back to generated slides.
+    const orch = new ProcessingOrchestrator({ gemini: fakeGemini, tts: fakeTts });
+    const jobId = await orch.prepareJob({
+      transcript: { name: 'lecture.vtt', content: Buffer.from(VTT) },
+      slides: { name: 'deck.pdf', content: fs.readFileSync(fixturePdf()) },
+      lectureContext: {},
+    });
+    // Seed segments directly so the transcript block is skipped on the run below,
+    // while the slides work outputs are still missing.
+    createSegmentsFromTranscript(jobId, parseZoomTranscript(VTT));
+    expect(getSegmentCount(jobId)).toBeGreaterThan(0);
+    expect(fs.existsSync(slideTextsPath(jobId))).toBe(false);
+
+    await orch.processJob(jobId);
+
+    const job = getJob(jobId)!;
+    expect(job.errorMessage).toBeUndefined();
+    expect(job.status).toBe('COMPLETED');
+    // slide_texts.json is only written by the PDF slides block, so its presence
+    // proves the block ran despite segments already existing.
+    expect(fs.existsSync(slideTextsPath(jobId))).toBe(true);
+  }, 180_000);
 
   it('resumes an interrupted job without redoing finished stages', async () => {
     let scriptCalls = 0;
