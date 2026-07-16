@@ -1,0 +1,46 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:07.000
+Professor: Welcome everyone. Um, can everyone hear me okay in the back? Great, let's get started.
+
+00:00:07.000 --> 00:00:20.000
+Professor: Today we're covering sorting algorithms. We'll look at bubble sort and insertion sort first, then move on to merge sort.
+
+00:00:20.000 --> 00:00:35.000
+Professor: Bubble sort works by repeatedly stepping through the list, comparing adjacent elements, and swapping them if they are in the wrong order.
+
+00:00:35.000 --> 00:00:50.000
+Professor: That gives bubble sort a worst case and average time complexity of O(n squared), which makes it inefficient for large lists.
+
+00:00:50.000 --> 00:01:05.000
+Professor: Insertion sort is similar in spirit, but it builds the final sorted array one element at a time, which makes it efficient for small or nearly sorted data.
+
+00:01:05.000 --> 00:01:15.000
+Student: Is bubble sort ever actually used in production systems?
+
+00:01:15.000 --> 00:01:35.000
+Professor: Good question. In practice, no — bubble sort is almost never used in production because of its poor performance. It's mainly taught for its simplicity.
+
+00:01:35.000 --> 00:01:55.000
+Professor: That reminds me of a funny story. A few years back a former student tried to sort a million records with bubble sort for a project demo, and the program was still running the next morning.
+
+00:01:55.000 --> 00:02:05.000
+Professor: Anyway, back to the material. Let's move on to merge sort, which uses a divide and conquer approach.
+
+00:02:05.000 --> 00:02:20.000
+Professor: Merge sort splits the array in half recursively until each sublist has one element, then merges the sublists back together in sorted order.
+
+00:02:20.000 --> 00:02:35.000
+Professor: This gives merge sort a time complexity of O(n log n) in the worst case, which is much better than bubble sort or insertion sort for large datasets.
+
+00:02:35.000 --> 00:02:50.000
+Professor: Merge sort does require extra memory for the temporary arrays used during the merge step, so it trades space for speed.
+
+00:02:50.000 --> 00:03:05.000
+Professor: For the exam, remember that merge sort's O(n log n) guarantee is why it's preferred over bubble sort and insertion sort at scale.
+
+00:03:05.000 --> 00:03:20.000
+Professor: To summarize, use insertion sort for small or nearly sorted data, and merge sort when you need guaranteed performance on large datasets.
+
+00:03:20.000 --> 00:03:30.000
+Professor: That wraps up sorting for today. Next lecture we'll cover searching algorithms. See everyone next time.
