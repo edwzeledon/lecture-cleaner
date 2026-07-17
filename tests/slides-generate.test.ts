@@ -15,4 +15,17 @@ describe('renderGeneratedSlide (requires Pillow)', () => {
     await renderGeneratedSlide('Student Q&A', [], out);
     expect(fs.existsSync(out)).toBe(true);
   });
+
+  it('rejects with a useful error when the python interpreter is missing', async () => {
+    const saved = process.env.PYTHON;
+    process.env.PYTHON = '/nonexistent/python3';
+    try {
+      await expect(
+        renderGeneratedSlide('T', ['b'], path.resolve('.test-artifacts', 'never.png'))
+      ).rejects.toThrow();
+    } finally {
+      if (saved === undefined) delete process.env.PYTHON;
+      else process.env.PYTHON = saved;
+    }
+  });
 });
