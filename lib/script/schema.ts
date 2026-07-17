@@ -25,16 +25,14 @@ export function validateScenes(data: unknown): Scene[] {
   if (!Array.isArray(data)) throw new Error('Invalid script: scenes must be an array');
   return data.map((raw, i) => {
     if (!isObj(raw)) throw new Error(`Invalid script: scene ${i} is not an object`);
-    const sourceStart = num(raw.sourceStart ?? 0, `scene[${i}].sourceStart`);
-    const sourceEnd = num(raw.sourceEnd ?? 0, `scene[${i}].sourceEnd`);
-    if (sourceEnd < sourceStart)
-      throw new Error(`Invalid script: scene[${i}] sourceEnd < sourceStart`);
     const scene: Scene = {
       slideNumber: Math.max(1, Math.round(num(raw.slideNumber ?? 1, `scene[${i}].slideNumber`))),
       narration: str(raw.narration, `scene[${i}].narration`),
-      sourceStart,
-      sourceEnd,
+      sourceStart: num(raw.sourceStart ?? 0, `scene[${i}].sourceStart`),
+      sourceEnd: num(raw.sourceEnd ?? 0, `scene[${i}].sourceEnd`),
     };
+    if (scene.sourceEnd! < scene.sourceStart!)
+      throw new Error(`Invalid script: scene[${i}] sourceEnd < sourceStart`);
     if (typeof raw.slideTitle === 'string' && raw.slideTitle.trim() !== '') scene.slideTitle = raw.slideTitle;
     if (Array.isArray(raw.slideBullets)) scene.slideBullets = raw.slideBullets.map((b) => String(b));
     return scene;
