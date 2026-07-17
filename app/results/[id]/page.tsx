@@ -6,8 +6,8 @@ import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
 
 const STAGES: { stage: JobStage; label: string }[] = [
-  { stage: 'PARSING_INPUTS', label: 'Parsing transcript & slides' },
-  { stage: 'SCRIPT_GENERATION', label: 'Writing the condensed script' },
+  { stage: 'PARSING_INPUTS', label: 'Parsing slides & transcript' },
+  { stage: 'SCRIPT_GENERATION', label: 'Writing the review script' },
   { stage: 'AUDIO_SYNTHESIS', label: 'Synthesizing narration' },
   { stage: 'VIDEO_RENDER', label: 'Rendering video' },
 ];
