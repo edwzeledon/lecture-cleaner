@@ -162,7 +162,7 @@ export function failJob(id: string, errorMessage: string, errorStage: JobStage):
   );
 }
 
-export function completeJob(id: string, outputPath: string, qaDigestPath: string, outputDuration: number): void {
+export function completeJob(id: string, outputPath: string, qaDigestPath: string | null, outputDuration: number): void {
   safeRun(
     `UPDATE jobs SET status='COMPLETED', progress=100, current_step='Done',
        output_path=@out, qa_digest_path=@qa, output_duration=@dur,

@@ -8,28 +8,32 @@ import {
 import { parseZoomTranscript } from '@/lib/transcript';
 import { renderPdfToPngs, extractPdfText, convertPptxToPdf } from '@/lib/slides/pdf';
 import { renderGeneratedSlide } from '@/lib/slides/generate';
-import { generateLectureScript } from '@/lib/script/generate';
-import { validateLectureScript } from '@/lib/script/schema';
-import { createGeminiClient, JsonGenerator, SCRIPT_SYSTEM_PROMPT } from '@/lib/gemini';
+import { generateReviewScript } from '@/lib/script/generate';
+import { validateReviewScript } from '@/lib/script/schema';
+import { createAnthropicClient, JsonGenerator, REVIEW_SYSTEM_PROMPT } from '@/lib/anthropic';
 import { EdgeTtsEngine } from '@/lib/tts/edgeTts';
 import { TtsEngine } from '@/lib/tts/types';
 import {
   renderScene, concatScenes, buildChapterMetadata, addChapters, validateRender,
 } from '@/lib/render/video';
 import { getVideoDuration } from '@/lib/ffmpeg';
-import { Job, JobStage, LectureContext, LectureScript } from '@/lib/types';
+import { Job, JobStage, LectureContext, LectureScript, Scene } from '@/lib/types';
 
 export interface JobInputs {
-  transcript: { name: string; content: Buffer };
-  slides?: { name: string; content: Buffer } | null;
+  slides: { name: string; content: Buffer };
+  transcript?: { name: string; content: Buffer } | null;
   notes?: { name: string; content: Buffer } | null;
   lectureContext: Partial<LectureContext>;
 }
 
 export interface OrchestratorDeps {
-  gemini?: JsonGenerator | null;
+  generator?: JsonGenerator | null;
   tts?: TtsEngine;
 }
+
+/** Claude-conservative deck caps (fail fast, clear message). */
+const MAX_DECK_BYTES = 32 * 1024 * 1024;
+export const MAX_DECK_PAGES = 100;
 
 function jobsDataDir(): string {
   return process.env.JOBS_DATA_DIR || path.join(process.cwd(), 'data', 'jobs');
@@ -61,28 +65,39 @@ export class ProcessingOrchestrator {
 
   /** Persist input files and create the job row. Does NOT start processing. */
   async prepareJob(inputs: JobInputs): Promise<string> {
-    const job = createJob(inputs.transcript.name || 'transcript', inputs.lectureContext);
+    if (inputs.slides.content.length > MAX_DECK_BYTES) {
+      throw new Error('Slide deck exceeds the 32MB limit. Export a smaller PDF and re-upload.');
+    }
+    const job = createJob(inputs.slides.name || 'slides.pdf', inputs.lectureContext);
     const d = this.dirs(job.id);
     for (const dir of Object.values(d)) fs.mkdirSync(dir, { recursive: true });
 
-    const ext = path.extname(inputs.transcript.name || '') || '.txt';
-    const transcriptPath = path.join(d.inputs, `transcript${ext}`);
-    fs.writeFileSync(transcriptPath, inputs.transcript.content);
-    const paths: Parameters<typeof updateJobPaths>[1] = { transcriptPath };
-
-    if (inputs.slides) {
+    try {
       const isPptx = /\.pptx$/i.test(inputs.slides.name || '');
       const rawPath = path.join(d.inputs, isPptx ? 'slides.pptx' : 'slides.pdf');
       fs.writeFileSync(rawPath, inputs.slides.content);
-      paths.slidesPath = isPptx ? await convertPptxToPdf(rawPath, d.inputs) : rawPath;
+      const paths: Parameters<typeof updateJobPaths>[1] = {
+        slidesPath: isPptx ? await convertPptxToPdf(rawPath, d.inputs) : rawPath,
+      };
+
+      if (inputs.transcript) {
+        const ext = path.extname(inputs.transcript.name || '') || '.txt';
+        const transcriptPath = path.join(d.inputs, `transcript${ext}`);
+        fs.writeFileSync(transcriptPath, inputs.transcript.content);
+        paths.transcriptPath = transcriptPath;
+      }
+      if (inputs.notes) {
+        const notesPath = path.join(d.inputs, 'notes.txt');
+        fs.writeFileSync(notesPath, inputs.notes.content);
+        paths.notesPath = notesPath;
+      }
+      updateJobPaths(job.id, paths);
+      return job.id;
+    } catch (err) {
+      // Never leave an orphaned UPLOADED row (e.g. PPTX conversion without soffice).
+      failJob(job.id, err instanceof Error ? err.message : String(err), 'UPLOADED');
+      throw err;
     }
-    if (inputs.notes) {
-      const notesPath = path.join(d.inputs, 'notes.txt');
-      fs.writeFileSync(notesPath, inputs.notes.content);
-      paths.notesPath = notesPath;
-    }
-    updateJobPaths(job.id, paths);
-    return job.id;
   }
 
   /** prepareJob + fire-and-forget processing (API entry point). */
@@ -121,18 +136,16 @@ export class ProcessingOrchestrator {
     return path.join(this.dirs(jobId).slides, 'slide_texts.json');
   }
 
-  private loadSlideTexts(jobId: string): string[] | null {
-    const p = this.slideTextsPath(jobId);
-    return fs.existsSync(p) ? (JSON.parse(fs.readFileSync(p, 'utf-8')) as string[]) : null;
-  }
-
   private loadScript(job: Job): LectureScript {
     if (!job.scriptPath || !fs.existsSync(job.scriptPath)) {
       throw new Error('script.json missing — cannot continue');
     }
-    return validateLectureScript(JSON.parse(fs.readFileSync(job.scriptPath, 'utf-8')));
+    const pageCount = this.sortedSlidePngs(job.id).length;
+    return validateReviewScript(JSON.parse(fs.readFileSync(job.scriptPath, 'utf-8')), pageCount);
   }
 
+  /** Rendered deck pages only (pdftoppm zero-pads, so lexical sort == page order).
+   *  Generated review slides use the gen- prefix and are deliberately excluded. */
   private sortedSlidePngs(jobId: string): string[] {
     const dir = this.dirs(jobId).slides;
     if (!fs.existsSync(dir)) return [];
@@ -141,6 +154,18 @@ export class ProcessingOrchestrator {
       .filter((f) => f.startsWith('slide') && f.endsWith('.png'))
       .sort()
       .map((f) => path.join(dir, f));
+  }
+
+  private genSlidePath(jobId: string, sceneIndex: number): string {
+    return path.join(this.dirs(jobId).slides, `gen-${String(sceneIndex).padStart(3, '0')}.png`);
+  }
+
+  /** Deck page for originalSlide scenes; generated review slide otherwise. */
+  private scenePng(jobId: string, scene: Scene, sceneIndex: number, slidePngs: string[]): string {
+    if (scene.originalSlide) {
+      return slidePngs[Math.min(scene.originalSlide - 1, slidePngs.length - 1)];
+    }
+    return this.genSlidePath(jobId, sceneIndex);
   }
 
   private async withRetries<T>(attempts: number, fn: () => Promise<T>): Promise<T> {
@@ -160,103 +185,101 @@ export class ProcessingOrchestrator {
 
   private async runParsing(jobId: string): Promise<void> {
     const job = this.mustGet(jobId);
-    // The transcript and slides blocks resume independently: a job that failed
-    // after segments were written but before slide processing finished (e.g. a
-    // poppler crash) must still render its uploaded deck on resume instead of
-    // silently falling back to generated slides.
     let didWork = false;
 
-    // ---- Transcript block: skip if segments already exist (resume) ----
-    if (getSegmentCount(jobId) === 0) {
+    // ---- Transcript block (optional input): skip if absent or already parsed ----
+    if (job.transcriptPath && getSegmentCount(jobId) === 0) {
       updateJobProgress(jobId, 'PARSING_INPUTS', 5, 'Parsing transcript');
-      const raw = fs.readFileSync(job.transcriptPath!, 'utf-8');
+      const raw = fs.readFileSync(job.transcriptPath, 'utf-8');
       const segments = parseZoomTranscript(raw);
       if (segments.length === 0) {
-        throw new Error('Could not parse transcript: no segments found. Supported formats: VTT, SRT, Whisper JSON.');
+        throw new Error(
+          'Could not parse transcript: no timestamped segments found. Supported formats: VTT, SRT, Whisper JSON, or timestamped TXT — plain prose without timestamps is not supported.'
+        );
       }
       createSegmentsFromTranscript(jobId, segments);
       updateJobDuration(jobId, segments[segments.length - 1].end);
-      saveArtifact(jobId, 'transcript', job.transcriptPath!, 'PARSING_INPUTS');
+      saveArtifact(jobId, 'transcript', job.transcriptPath, 'PARSING_INPUTS');
       didWork = true;
     }
 
-    // ---- Slides block: run when a deck is uploaded and its outputs are missing ----
+    // ---- Slides block (required input): run when outputs are missing ----
+    if (!job.slidesPath) throw new Error('Job has no slide deck — slides are required.');
     const slideOutputsMissing =
       !fs.existsSync(this.slideTextsPath(jobId)) || this.sortedSlidePngs(jobId).length === 0;
-    if (job.slidesPath && slideOutputsMissing) {
+    if (slideOutputsMissing) {
       updateJobProgress(jobId, 'PARSING_INPUTS', 12, 'Rendering slide deck');
-      // Clear any stale slide-*.png (partial pdftoppm output from a crashed
-      // attempt, or generated-fallback slides) so re-rendered PDF pages are never
-      // mixed with leftovers. Cheap: this is a per-job work dir.
+      // Clear stale deck pages from a crashed attempt so re-renders never mix.
       for (const png of this.sortedSlidePngs(jobId)) fs.rmSync(png, { force: true });
       const pngs = await renderPdfToPngs(job.slidesPath, this.dirs(jobId).slides);
       if (pngs.length === 0) throw new Error('Slide PDF rendered zero pages');
+      if (pngs.length > MAX_DECK_PAGES) {
+        throw new Error(`Slide deck has ${pngs.length} pages; the limit is ${MAX_DECK_PAGES}. Split the deck and re-upload.`);
+      }
       const texts = await extractPdfText(job.slidesPath);
       fs.writeFileSync(this.slideTextsPath(jobId), JSON.stringify(texts));
       saveArtifact(jobId, 'slides', this.slideTextsPath(jobId), 'PARSING_INPUTS');
       didWork = true;
     }
 
-    // Only advance progress if this stage actually did work, so resuming a job
-    // whose inputs are all already parsed never flips its status backward.
     if (didWork) updateJobProgress(jobId, 'PARSING_INPUTS', 20, 'Inputs parsed');
   }
 
   // ---- Stage 2: SCRIPT_GENERATION ---------------------------------------
 
   private async runScriptGeneration(jobId: string): Promise<void> {
-    let job = this.mustGet(jobId);
+    const job = this.mustGet(jobId);
     const scriptPath = path.join(this.dirs(jobId).work, 'script.json');
     if (job.scriptPath && fs.existsSync(job.scriptPath)) return; // resume
 
-    updateJobProgress(jobId, 'SCRIPT_GENERATION', 25, 'Generating condensed lecture script');
-    const gemini = this.deps.gemini ?? createGeminiClient(SCRIPT_SYSTEM_PROMPT);
-    if (!gemini) {
-      throw new Error('GOOGLE_API_KEY is not configured — script generation requires Gemini.');
+    updateJobProgress(jobId, 'SCRIPT_GENERATION', 25, 'Writing the review script');
+    const generator = this.deps.generator ?? createAnthropicClient(REVIEW_SYSTEM_PROMPT);
+    if (!generator) {
+      throw new Error('ANTHROPIC_API_KEY is not configured — script generation requires the Anthropic API.');
     }
-    const slideTexts = this.loadSlideTexts(jobId);
+    const deckPdf = fs.readFileSync(job.slidesPath!);
+    const pageCount = this.sortedSlidePngs(jobId).length;
+    const segments = getSegments(jobId);
     const notesText =
       job.notesPath && fs.existsSync(job.notesPath) ? fs.readFileSync(job.notesPath, 'utf-8') : null;
-    const script = await generateLectureScript(gemini, {
+
+    const { script, warnings } = await generateReviewScript(generator, {
       context: job.lectureContext,
-      segments: getSegments(jobId),
-      slideTexts,
+      deckPdf,
+      pageCount,
+      segments: segments.length > 0 ? segments : null,
       notesText,
     });
+    for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
 
-    if (!slideTexts) {
-      updateJobProgress(jobId, 'SCRIPT_GENERATION', 38, 'Rendering generated slides');
-      script.scenes.forEach((s, i) => (s.slideNumber = i + 1));
-      for (let i = 0; i < script.scenes.length; i++) {
-        const s = script.scenes[i];
-        await renderGeneratedSlide(
-          s.slideTitle ?? `Part ${i + 1}`,
-          s.slideBullets ?? [],
-          path.join(this.dirs(jobId).slides, `slide-${String(i + 1).padStart(3, '0')}.png`)
-        );
-      }
+    updateJobProgress(jobId, 'SCRIPT_GENERATION', 38, 'Rendering review slides');
+    for (let i = 0; i < script.scenes.length; i++) {
+      const s = script.scenes[i];
+      if (s.originalSlide) continue; // deck page displayed verbatim
+      await renderGeneratedSlide(
+        s.slideTitle ?? `Part ${i + 1}`,
+        s.slideBullets ?? [],
+        this.genSlidePath(jobId, i)
+      );
     }
 
     fs.writeFileSync(scriptPath, JSON.stringify(script, null, 2));
     updateJobPaths(jobId, { scriptPath });
     saveArtifact(jobId, 'script', scriptPath, 'SCRIPT_GENERATION');
-    updateJobProgress(jobId, 'SCRIPT_GENERATION', 45, 'Script ready');
+    updateJobProgress(
+      jobId, 'SCRIPT_GENERATION', 45,
+      warnings.length > 0 ? `Script ready — ${warnings[0]}` : 'Script ready'
+    );
   }
 
   // ---- Stage 3: AUDIO_SYNTHESIS -----------------------------------------
 
   private narrationItems(script: LectureScript): { key: string; text: string }[] {
-    const items = script.scenes.map((s, i) => ({
+    // v4: scenes only. Student Q&A ships as the text digest, never as video audio.
+    return script.scenes.map((s, i) => ({
       key: `scene_${String(i).padStart(3, '0')}`,
       text: s.narration,
     }));
-    if (script.qa.length > 0) {
-      const qaText = script.qa
-        .map((q, i) => `Question ${i + 1}: ${q.question} The professor answered: ${q.answer}`)
-        .join(' ');
-      items.push({ key: 'qa', text: `Now, the questions students asked during this lecture. ${qaText}` });
-    }
-    return items;
   }
 
   private async runAudioSynthesis(jobId: string): Promise<void> {
@@ -266,10 +289,8 @@ export class ProcessingOrchestrator {
     const items = this.narrationItems(script);
     const audioDir = this.dirs(jobId).audio;
 
-    // Method-level resume: if every narration mp3 already exists and is non-empty,
-    // there is nothing to synthesize. Return WITHOUT a progress update so a resumed
-    // COMPLETED job is not flipped back to AUDIO_SYNTHESIS (which would trigger a
-    // downstream re-mux and duplicate artifact rows).
+    // Method-level resume: nothing to do → return WITHOUT progress writes so a
+    // resumed COMPLETED job never flips back to AUDIO_SYNTHESIS.
     const allAudioReady = items.every((it) => {
       const out = path.join(audioDir, `${it.key}.mp3`);
       return fs.existsSync(out) && fs.statSync(out).size > 0;
@@ -307,36 +328,23 @@ export class ProcessingOrchestrator {
 
     for (let i = 0; i < script.scenes.length; i++) {
       const scene = script.scenes[i];
-      const png = slidePngs[Math.min((scene.slideNumber ?? 1) - 1, slidePngs.length - 1)];
+      const png = this.scenePng(jobId, scene, i, slidePngs);
       const audio = path.join(d.audio, `scene_${String(i).padStart(3, '0')}.mp3`);
       const out = path.join(d.video, `scene_${String(i).padStart(3, '0')}.mp4`);
       if (!fs.existsSync(out)) await renderScene(png, audio, out);
       const dur = await getVideoDuration(out);
-      chapters.push({ title: scene.slideTitle ?? `Part ${i + 1}`, start: t, end: t + dur });
+      chapters.push({
+        title: scene.slideTitle ?? (scene.originalSlide ? `Slide ${scene.originalSlide}` : `Part ${i + 1}`),
+        start: t,
+        end: t + dur,
+      });
       t += dur;
       sceneFiles.push(out);
       updateJobProgress(
         jobId, 'VIDEO_RENDER',
-        78 + Math.round((14 * (i + 1)) / (script.scenes.length + 1)),
+        78 + Math.round((16 * (i + 1)) / script.scenes.length),
         `Rendered scene ${i + 1}/${script.scenes.length}`
       );
-    }
-
-    if (script.qa.length > 0) {
-      const qaPng = path.join(d.slides, 'qa.png');
-      if (!fs.existsSync(qaPng)) {
-        await renderGeneratedSlide(
-          'Student Q&A',
-          script.qa.map((q) => q.question).slice(0, 6),
-          qaPng
-        );
-      }
-      const qaOut = path.join(d.video, 'qa.mp4');
-      if (!fs.existsSync(qaOut)) await renderScene(qaPng, path.join(d.audio, 'qa.mp3'), qaOut);
-      const dur = await getVideoDuration(qaOut);
-      chapters.push({ title: 'Student Q&A', start: t, end: t + dur });
-      t += dur;
-      sceneFiles.push(qaOut);
     }
 
     updateJobProgress(jobId, 'VIDEO_RENDER', 94, 'Stitching final video');
@@ -349,16 +357,18 @@ export class ProcessingOrchestrator {
     await addChapters(joined, metaPath, finalPath);
     await validateRender(finalPath, t);
 
-    const qaDigestPath = path.join(d.outputs, 'qa_digest.md');
-    fs.writeFileSync(qaDigestPath, this.buildQaDigest(job, script));
     saveArtifact(jobId, 'final_video', finalPath, 'VIDEO_RENDER');
-    saveArtifact(jobId, 'qa_digest', qaDigestPath, 'VIDEO_RENDER');
+    let qaDigestPath: string | null = null;
+    if (script.qa.length > 0) {
+      qaDigestPath = path.join(d.outputs, 'qa_digest.md');
+      fs.writeFileSync(qaDigestPath, this.buildQaDigest(job, script));
+      saveArtifact(jobId, 'qa_digest', qaDigestPath, 'VIDEO_RENDER');
+    }
     completeJob(jobId, finalPath, qaDigestPath, t);
   }
 
   private buildQaDigest(job: Job, script: LectureScript): string {
     const header = `# Student Q&A — ${job.lectureContext.lectureTopic || job.originalFilename}\n`;
-    if (script.qa.length === 0) return `${header}\nNo student questions were detected in this lecture.\n`;
     const items = script.qa
       .map(
         (q, i) =>

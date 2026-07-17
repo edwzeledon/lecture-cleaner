@@ -7,29 +7,45 @@ import {
 } from '@/lib/db';
 import { ProcessingOrchestrator } from '@/lib/processing';
 import { parseZoomTranscript } from '@/lib/transcript';
-import { JsonGenerator } from '@/lib/gemini';
+import { JsonGenerator } from '@/lib/anthropic';
 import { TtsEngine } from '@/lib/tts/types';
 import { fixturePdf } from './helpers/fixtures';
 
 function slideTextsPath(jobId: string): string {
   return path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'slides', 'slide_texts.json');
 }
+function genSlidePath(jobId: string, index: number): string {
+  return path.join(
+    process.env.JOBS_DATA_DIR!, jobId, 'work', 'slides', `gen-${String(index).padStart(3, '0')}.png`
+  );
+}
 
+// fixturePdf() is a 2-page deck, so originalSlide: 2 is valid.
 const SCRIPT = {
   scenes: [
-    { slideNumber: 1, narration: 'Bubble sort compares neighbors.', sourceStart: 0, sourceEnd: 40, slideTitle: 'Bubble Sort', slideBullets: ['compare', 'swap'] },
-    { slideNumber: 2, narration: 'Merge sort divides and conquers.', sourceStart: 45, sourceEnd: 90, slideTitle: 'Merge Sort', slideBullets: ['split', 'merge'] },
+    { originalSlide: 2, narration: 'This diagram shows the merge step.', sourceStart: 45, sourceEnd: 90 },
+    { slideTitle: 'Bubble Sort', slideBullets: ['compare', 'swap'], narration: 'Bubble sort compares neighbors.', sourceStart: 0, sourceEnd: 40 },
   ],
   qa: [{ question: 'Is bubble sort fast?', answer: 'No, quadratic time.', timestamp: 40 }],
 };
+const SCRIPT_NO_QA = { ...SCRIPT, qa: [] };
 
-const fakeGemini: JsonGenerator = {
-  async generateJson(prompt: string) {
-    if (prompt.startsWith('A condensed lecture script missed')) return { scenes: [] };
-    if (prompt.includes('missingTopics')) return { missingTopics: [] };
-    return SCRIPT;
-  },
-};
+function fakeGenerator(script: object = SCRIPT): JsonGenerator & { scriptCalls: () => number } {
+  let scriptCalls = 0;
+  return {
+    scriptCalls: () => scriptCalls,
+    async generateJson(prompt: string) {
+      if (prompt.startsWith('Rewrite the following review script')) return script;
+      throw new Error(`unexpected text call: ${prompt.slice(0, 60)}`);
+    },
+    async generateJsonWithDocument(prompt: string) {
+      if (prompt.startsWith('The review script is missing')) return { scenes: [] };
+      if (prompt.includes('missingTopics')) return { missingTopics: [] };
+      scriptCalls++;
+      return script;
+    },
+  };
+}
 
 const fakeTts: TtsEngine = {
   name: 'fake-tts',
@@ -51,17 +67,43 @@ Student: Is bubble sort fast?
 Professor: No. Now merge sort divides the array and merges sorted halves.
 `;
 
-describe('v3 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', () => {
+function deck() {
+  return { name: 'deck.pdf', content: fs.readFileSync(fixturePdf()) };
+}
+
+describe('v4 orchestrator end-to-end (fake Anthropic/TTS, real ffmpeg + Pillow)', () => {
   beforeAll(() => {
     closeDatabase();
     initializeDatabase();
   });
 
-  it('runs UPLOADED → COMPLETED without slides and produces outputs', async () => {
-    const orch = new ProcessingOrchestrator({ gemini: fakeGemini, tts: fakeTts });
+  it('runs a slides-only job to COMPLETED with no Q&A outputs', async () => {
+    const orch = new ProcessingOrchestrator({ generator: fakeGenerator(SCRIPT_NO_QA), tts: fakeTts });
     const jobId = await orch.prepareJob({
-      transcript: { name: 'lecture.vtt', content: Buffer.from(VTT) },
+      slides: deck(),
       lectureContext: { courseName: 'CS101', audienceLevel: 'undergraduate' },
+    });
+    await orch.processJob(jobId);
+
+    const job = getJob(jobId)!;
+    expect(job.errorMessage).toBeUndefined();
+    expect(job.status).toBe('COMPLETED');
+    expect(getSegmentCount(jobId)).toBe(0);           // no transcript → no segments
+    expect(job.qaDigestPath).toBeUndefined();         // digest only for transcript jobs
+    expect(fs.existsSync(job.outputPath!)).toBe(true);
+    // scene 0 shows deck page 2 verbatim; scene 1 gets a generated slide
+    expect(fs.existsSync(genSlidePath(jobId, 0))).toBe(false);
+    expect(fs.existsSync(genSlidePath(jobId, 1))).toBe(true);
+    // no qa audio was synthesized
+    expect(fs.existsSync(path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'audio', 'qa.mp3'))).toBe(false);
+  }, 180_000);
+
+  it('runs a slides+transcript job to COMPLETED with a Q&A digest', async () => {
+    const orch = new ProcessingOrchestrator({ generator: fakeGenerator(), tts: fakeTts });
+    const jobId = await orch.prepareJob({
+      slides: deck(),
+      transcript: { name: 'lecture.vtt', content: Buffer.from(VTT) },
+      lectureContext: { lectureTopic: 'Sorting' },
     });
     await orch.processJob(jobId);
 
@@ -70,17 +112,16 @@ describe('v3 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(job.status).toBe('COMPLETED');
     expect(getSegmentCount(jobId)).toBe(3);
     expect(job.originalDuration).toBe(90);
-    expect(job.outputDuration).toBeGreaterThan(2); // 2 scenes + qa scene ≈ 3s of silence
-    expect(fs.existsSync(job.outputPath!)).toBe(true);
     expect(fs.existsSync(job.qaDigestPath!)).toBe(true);
     const digest = fs.readFileSync(job.qaDigestPath!, 'utf-8');
     expect(digest).toContain('Is bubble sort fast?');
     expect(digest).toContain('0:40');
   }, 180_000);
 
-  it('fails fast with a clear error on an unparseable transcript', async () => {
-    const orch = new ProcessingOrchestrator({ gemini: fakeGemini, tts: fakeTts });
+  it('fails fast on an unparseable transcript (deck still valid)', async () => {
+    const orch = new ProcessingOrchestrator({ generator: fakeGenerator(), tts: fakeTts });
     const jobId = await orch.prepareJob({
+      slides: deck(),
       transcript: { name: 'garbage.txt', content: Buffer.from('this is not a transcript') },
       lectureContext: {},
     });
@@ -91,18 +132,21 @@ describe('v3 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(job.errorStage).toBe('PARSING_INPUTS');
   });
 
-  it('renders an uploaded deck on resume even when segments already exist', async () => {
-    // Simulates a job that parsed its transcript, then crashed before slide
-    // processing finished (e.g. a poppler error). runParsing must still render
-    // the uploaded deck instead of silently falling back to generated slides.
-    const orch = new ProcessingOrchestrator({ gemini: fakeGemini, tts: fakeTts });
+  it('rejects an oversized deck before creating a job row', async () => {
+    const orch = new ProcessingOrchestrator({ generator: fakeGenerator(), tts: fakeTts });
+    const huge = Buffer.alloc(33 * 1024 * 1024); // > 32MB
+    await expect(
+      orch.prepareJob({ slides: { name: 'huge.pdf', content: huge }, lectureContext: {} })
+    ).rejects.toThrow(/32MB/);
+  });
+
+  it('still renders the deck on resume when segments already exist', async () => {
+    const orch = new ProcessingOrchestrator({ generator: fakeGenerator(), tts: fakeTts });
     const jobId = await orch.prepareJob({
+      slides: deck(),
       transcript: { name: 'lecture.vtt', content: Buffer.from(VTT) },
-      slides: { name: 'deck.pdf', content: fs.readFileSync(fixturePdf()) },
       lectureContext: {},
     });
-    // Seed segments directly so the transcript block is skipped on the run below,
-    // while the slides work outputs are still missing.
     createSegmentsFromTranscript(jobId, parseZoomTranscript(VTT));
     expect(getSegmentCount(jobId)).toBeGreaterThan(0);
     expect(fs.existsSync(slideTextsPath(jobId))).toBe(false);
@@ -112,33 +156,22 @@ describe('v3 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     const job = getJob(jobId)!;
     expect(job.errorMessage).toBeUndefined();
     expect(job.status).toBe('COMPLETED');
-    // slide_texts.json is only written by the PDF slides block, so its presence
-    // proves the block ran despite segments already existing.
     expect(fs.existsSync(slideTextsPath(jobId))).toBe(true);
   }, 180_000);
 
   it('resumes an interrupted job without redoing finished stages', async () => {
-    let scriptCalls = 0;
-    const countingGemini: JsonGenerator = {
-      async generateJson(prompt: string) {
-        if (prompt.includes('missingTopics') || prompt.startsWith('A condensed lecture script missed')) {
-          return { missingTopics: [], scenes: [] };
-        }
-        scriptCalls++;
-        return SCRIPT;
-      },
-    };
-    const orch = new ProcessingOrchestrator({ gemini: countingGemini, tts: fakeTts });
+    const gen = fakeGenerator();
+    const orch = new ProcessingOrchestrator({ generator: gen, tts: fakeTts });
     const jobId = await orch.prepareJob({
+      slides: deck(),
       transcript: { name: 'lecture.vtt', content: Buffer.from(VTT) },
       lectureContext: {},
     });
     await orch.processJob(jobId);
     expect(getJob(jobId)!.status).toBe('COMPLETED');
-    expect(scriptCalls).toBe(1);
-    // rerun: every stage should detect existing outputs and skip
+    expect(gen.scriptCalls()).toBe(1);
     await orch.processJob(jobId);
-    expect(scriptCalls).toBe(1);
+    expect(gen.scriptCalls()).toBe(1);
     expect(getJob(jobId)!.status).toBe('COMPLETED');
   }, 180_000);
 });

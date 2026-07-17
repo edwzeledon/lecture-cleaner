@@ -21,24 +21,6 @@ function str(v: unknown, field: string): string {
   return v;
 }
 
-export function validateScenes(data: unknown): Scene[] {
-  if (!Array.isArray(data)) throw new Error('Invalid script: scenes must be an array');
-  return data.map((raw, i) => {
-    if (!isObj(raw)) throw new Error(`Invalid script: scene ${i} is not an object`);
-    const scene: Scene = {
-      slideNumber: Math.max(1, Math.round(num(raw.slideNumber ?? 1, `scene[${i}].slideNumber`))),
-      narration: str(raw.narration, `scene[${i}].narration`),
-      sourceStart: num(raw.sourceStart ?? 0, `scene[${i}].sourceStart`),
-      sourceEnd: num(raw.sourceEnd ?? 0, `scene[${i}].sourceEnd`),
-    };
-    if (scene.sourceEnd! < scene.sourceStart!)
-      throw new Error(`Invalid script: scene[${i}] sourceEnd < sourceStart`);
-    if (typeof raw.slideTitle === 'string' && raw.slideTitle.trim() !== '') scene.slideTitle = raw.slideTitle;
-    if (Array.isArray(raw.slideBullets)) scene.slideBullets = raw.slideBullets.map((b) => String(b));
-    return scene;
-  });
-}
-
 function validateQa(data: unknown): QaItem[] {
   if (data === undefined || data === null) return [];
   if (!Array.isArray(data)) throw new Error('Invalid script: qa must be an array');
@@ -50,13 +32,6 @@ function validateQa(data: unknown): QaItem[] {
       timestamp: num(raw.timestamp ?? 0, `qa[${i}].timestamp`),
     };
   });
-}
-
-export function validateLectureScript(data: unknown): LectureScript {
-  if (!isObj(data)) throw new Error('Invalid script: not an object');
-  const scenes = validateScenes(data.scenes ?? undefined);
-  if (scenes.length === 0) throw new Error('Invalid script: scenes must be non-empty');
-  return { scenes, qa: validateQa(data.qa) };
 }
 
 export function validateCoverage(data: unknown): MissingTopic[] {
