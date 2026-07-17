@@ -172,23 +172,7 @@ export function completeJob(id: string, outputPath: string, qaDigestPath: string
   );
 }
 
-export function resetJobToStage(id: string, stage: JobStage): void {
-  safeRun(
-    `UPDATE jobs SET status=@stage, error_message=NULL, error_stage=NULL WHERE id=@id`,
-    { id, stage }
-  );
-}
-
 export function deleteJob(id: string): boolean {
   const result = safeRun('DELETE FROM jobs WHERE id=@id', { id });
   return result.changes > 0;
-}
-
-export function cleanupOldJobs(daysOld = 7): number {
-  const result = safeRun(
-    `DELETE FROM jobs WHERE status IN ('COMPLETED','FAILED')
-     AND created_at < datetime('now', '-' || @days || ' days')`,
-    { days: daysOld }
-  );
-  return result.changes;
 }

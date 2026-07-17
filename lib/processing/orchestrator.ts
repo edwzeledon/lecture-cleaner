@@ -17,6 +17,7 @@ import {
   renderScene, concatScenes, buildChapterMetadata, addChapters, validateRender,
 } from '@/lib/render/video';
 import { getVideoDuration } from '@/lib/ffmpeg';
+import { jobsDataDir, outputsDir } from '@/lib/paths';
 import { Job, JobStage, LectureContext, LectureScript, Scene } from '@/lib/types';
 
 export interface JobInputs {
@@ -34,13 +35,6 @@ export interface OrchestratorDeps {
 /** Claude-conservative deck caps (fail fast, clear message). */
 const MAX_DECK_BYTES = 32 * 1024 * 1024;
 export const MAX_DECK_PAGES = 100;
-
-function jobsDataDir(): string {
-  return process.env.JOBS_DATA_DIR || path.join(process.cwd(), 'data', 'jobs');
-}
-function outputsDir(): string {
-  return process.env.OUTPUTS_DIR || path.join(process.cwd(), 'public', 'outputs');
-}
 
 function formatTimestamp(seconds: number): string {
   const m = Math.floor(seconds / 60);

@@ -9,15 +9,12 @@ import { spawn } from 'child_process';
 export async function checkFFmpegInstalled(): Promise<boolean> {
   return new Promise((resolve) => {
     const proc = spawn('ffmpeg', ['-version']);
-    
-    proc.on('error', () => resolve(false));
-    proc.on('close', (code) => resolve(code === 0));
-    
-    // Kill after 2 seconds if still running
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       proc.kill();
       resolve(false);
     }, 2000);
+    proc.on('error', () => { clearTimeout(timer); resolve(false); });
+    proc.on('close', (code) => { clearTimeout(timer); resolve(code === 0); });
   });
 }
 
@@ -53,74 +50,6 @@ export async function getVideoDuration(inputFile: string): Promise<number> {
         resolve(totalSeconds);
       } else {
         reject(new Error('Could not parse video duration'));
-      }
-    });
-  });
-}
-
-/**
- * Extract video metadata
- */
-export interface VideoMetadata {
-  duration: number; // seconds
-  width?: number;
-  height?: number;
-  bitrate?: number; // kb/s
-  codec?: string;
-}
-
-export async function getVideoMetadata(inputFile: string): Promise<VideoMetadata> {
-  return new Promise((resolve, reject) => {
-    const args = [
-      '-i', inputFile,
-      '-f', 'null',
-      '-'
-    ];
-    
-    const proc = spawn('ffmpeg', args);
-    let stderr = '';
-    
-    proc.stderr.on('data', (data) => {
-      stderr += data.toString();
-    });
-    
-    proc.on('close', () => {
-      try {
-        const metadata: VideoMetadata = {
-          duration: 0,
-        };
-        
-        // Parse duration
-        const durationMatch = stderr.match(/Duration: (\d{2}):(\d{2}):(\d{2}\.\d{2})/);
-        if (durationMatch) {
-          const h = parseInt(durationMatch[1]);
-          const m = parseInt(durationMatch[2]);
-          const s = parseFloat(durationMatch[3]);
-          metadata.duration = h * 3600 + m * 60 + s;
-        }
-        
-        // Parse resolution
-        const resolutionMatch = stderr.match(/(\d{3,4})x(\d{3,4})/);
-        if (resolutionMatch) {
-          metadata.width = parseInt(resolutionMatch[1]);
-          metadata.height = parseInt(resolutionMatch[2]);
-        }
-        
-        // Parse bitrate
-        const bitrateMatch = stderr.match(/bitrate: (\d+) kb\/s/);
-        if (bitrateMatch) {
-          metadata.bitrate = parseInt(bitrateMatch[1]);
-        }
-        
-        // Parse codec
-        const codecMatch = stderr.match(/Video: ([a-zA-Z0-9]+)/);
-        if (codecMatch) {
-          metadata.codec = codecMatch[1];
-        }
-        
-        resolve(metadata);
-      } catch (error) {
-        reject(new Error('Failed to parse video metadata'));
       }
     });
   });

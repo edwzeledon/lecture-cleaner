@@ -8,15 +8,6 @@ export function getDatabasePath(): string {
   return process.env.DB_PATH || path.join(process.cwd(), 'data', 'lecture-cleaner.db');
 }
 
-export function databaseExists(): boolean {
-  return fs.existsSync(getDatabasePath());
-}
-
-export function deleteDatabase(): void {
-  const p = getDatabasePath();
-  if (fs.existsSync(p)) fs.unlinkSync(p);
-}
-
 export function initializeDatabase(): Database.Database {
   const dbPath = getDatabasePath();
   const existed = fs.existsSync(dbPath);

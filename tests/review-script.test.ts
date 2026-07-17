@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { generateReviewScript, countNarrationWords, filterDuplicateScenes } from '@/lib/script/generate';
+import { generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript } from '@/lib/script/generate';
 import { validateReviewScript, validateReviewScenes } from '@/lib/script/schema';
 import { WORD_BUDGET } from '@/lib/anthropic/prompts';
 import { JsonGenerator } from '@/lib/anthropic';
@@ -153,5 +153,29 @@ describe('filterDuplicateScenes with optional source ranges', () => {
   it('never range-matches when either scene lacks a range (kept-side boundary)', () => {
     const ranged: Scene = { originalSlide: 2, narration: 'Completely different words entirely.', sourceStart: 0, sourceEnd: 100 };
     expect(filterDuplicateScenes([existing], [ranged])).toHaveLength(1);
+  });
+
+  it('keeps a scene whose range overlap is below 50% of the shorter range', () => {
+    const existing: Scene = { originalSlide: 1, narration: 'Alpha beta gamma delta.', sourceStart: 0, sourceEnd: 100 };
+    const candidate: Scene = { slideTitle: 'X', narration: 'Totally different words here entirely.', sourceStart: 80, sourceEnd: 130 };
+    // overlap = 20s; shorter range = 50s → 40% < threshold → kept
+    expect(filterDuplicateScenes([existing], [candidate])).toHaveLength(1);
+  });
+
+  it('keeps a scene with similarity below the 0.6 threshold', () => {
+    const existing: Scene = { originalSlide: 1, narration: 'Bubble sort compares adjacent elements and swaps them.' };
+    const candidate: Scene = { slideTitle: 'X', narration: 'Merge sort splits arrays and combines sorted halves recursively.' };
+    expect(filterDuplicateScenes([existing], [candidate])).toHaveLength(1);
+  });
+});
+
+describe('formatTranscript', () => {
+  it('renders [start-end] Speaker: text lines', () => {
+    const text = formatTranscript([
+      { speaker: 'Professor', start: 0, end: 40, text: 'Bubble sort compares adjacent elements.' },
+      { speaker: 'Student', start: 40, end: 45, text: 'Is it fast?' },
+    ]);
+    expect(text).toContain('[0.0-40.0] Professor: Bubble sort');
+    expect(text.split('\n')).toHaveLength(2);
   });
 });
