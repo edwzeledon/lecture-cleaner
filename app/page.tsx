@@ -2,13 +2,13 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Job } from '@/lib/types';
+import type { PublicJob } from '@/lib/db';
 
 export default function HomePage() {
   const router = useRouter();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [jobs, setJobs] = useState<Job[]>([]);
+  const [jobs, setJobs] = useState<PublicJob[]>([]);
 
   useEffect(() => {
     fetch('/api/jobs')
@@ -39,24 +39,26 @@ export default function HomePage() {
           Lecture<span className="text-[#556B2F]">Cleaner</span>
         </h1>
         <p className="text-sm text-stone-500">
-          Transcript + slides in → condensed narrated lecture out
+          Slides in → 20-minute review video out
         </p>
       </header>
 
       <div className="mx-auto max-w-2xl px-8 py-10">
         <form onSubmit={handleSubmit} className="space-y-5 rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
           <div>
-            <label htmlFor="transcript-input" className="mb-1 block text-sm font-medium">
-              Transcript <span className="text-red-600">*</span>
+            <label htmlFor="slides-input" className="mb-1 block text-sm font-medium">
+              Slides <span className="text-red-600">*</span>
             </label>
-            <input id="transcript-input" type="file" name="transcript" required accept=".vtt,.srt,.txt,.json"
-              className="block w-full text-sm" />
-            <p className="mt-1 text-xs text-stone-500">Zoom/YouTube captions: VTT, SRT, TXT, or Whisper JSON</p>
+            <input id="slides-input" type="file" name="slides" required accept=".pdf,.pptx" className="block w-full text-sm" />
+            <p className="mt-1 text-xs text-stone-500">PDF preferred (PPTX needs LibreOffice). Max 32MB / 100 pages.</p>
           </div>
           <div>
-            <label htmlFor="slides-input" className="mb-1 block text-sm font-medium">Slides (optional, recommended)</label>
-            <input id="slides-input" type="file" name="slides" accept=".pdf,.pptx" className="block w-full text-sm" />
-            <p className="mt-1 text-xs text-stone-500">PDF preferred. Without slides, clean slides are generated for you.</p>
+            <label htmlFor="transcript-input" className="mb-1 block text-sm font-medium">Transcript (optional, recommended)</label>
+            <input id="transcript-input" type="file" name="transcript" accept=".vtt,.srt,.txt,.json"
+              className="block w-full text-sm" />
+            <p className="mt-1 text-xs text-stone-500">
+              Zoom/YouTube captions (VTT, SRT, timestamped TXT, Whisper JSON) — adds instructor emphasis and the student Q&A digest. Plain prose without timestamps is not supported.
+            </p>
           </div>
           <div>
             <label htmlFor="notes-input" className="mb-1 block text-sm font-medium">Notes (optional)</label>
@@ -87,7 +89,7 @@ export default function HomePage() {
           {error && <p className="text-sm text-red-600">{error}</p>}
           <button type="submit" disabled={submitting}
             className="w-full rounded-xl bg-[#556B2F] px-5 py-2.5 font-medium text-white transition-all hover:opacity-90 disabled:opacity-50">
-            {submitting ? 'Uploading…' : 'Condense this lecture'}
+            {submitting ? 'Uploading…' : 'Create review video'}
           </button>
         </form>
 
