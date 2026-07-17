@@ -11,6 +11,7 @@
     "db:reset": "rm -f data/lecture-cleaner.db && npm run dev"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^0.112.1",
     "@google/generative-ai": "^0.21.0",
     "better-sqlite3": "^11.10.0",
     "lucide-react": "^0.562.0",
