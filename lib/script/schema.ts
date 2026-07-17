@@ -2,8 +2,8 @@ import { LectureScript, Scene, QaItem } from '@/lib/types';
 
 export interface MissingTopic {
   topic: string;
-  sourceStart: number;
-  sourceEnd: number;
+  sourceStart?: number;
+  sourceEnd?: number;
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -25,14 +25,16 @@ export function validateScenes(data: unknown): Scene[] {
   if (!Array.isArray(data)) throw new Error('Invalid script: scenes must be an array');
   return data.map((raw, i) => {
     if (!isObj(raw)) throw new Error(`Invalid script: scene ${i} is not an object`);
+    const sourceStart = num(raw.sourceStart ?? 0, `scene[${i}].sourceStart`);
+    const sourceEnd = num(raw.sourceEnd ?? 0, `scene[${i}].sourceEnd`);
+    if (sourceEnd < sourceStart)
+      throw new Error(`Invalid script: scene[${i}] sourceEnd < sourceStart`);
     const scene: Scene = {
       slideNumber: Math.max(1, Math.round(num(raw.slideNumber ?? 1, `scene[${i}].slideNumber`))),
       narration: str(raw.narration, `scene[${i}].narration`),
-      sourceStart: num(raw.sourceStart ?? 0, `scene[${i}].sourceStart`),
-      sourceEnd: num(raw.sourceEnd ?? 0, `scene[${i}].sourceEnd`),
+      sourceStart,
+      sourceEnd,
     };
-    if (scene.sourceEnd < scene.sourceStart)
-      throw new Error(`Invalid script: scene[${i}] sourceEnd < sourceStart`);
     if (typeof raw.slideTitle === 'string' && raw.slideTitle.trim() !== '') scene.slideTitle = raw.slideTitle;
     if (Array.isArray(raw.slideBullets)) scene.slideBullets = raw.slideBullets.map((b) => String(b));
     return scene;
@@ -63,10 +65,47 @@ export function validateCoverage(data: unknown): MissingTopic[] {
   if (!isObj(data) || !Array.isArray(data.missingTopics)) return [];
   return data.missingTopics.map((raw, i) => {
     if (!isObj(raw)) throw new Error(`Invalid coverage: item ${i} is not an object`);
-    return {
-      topic: str(raw.topic, `missingTopics[${i}].topic`),
-      sourceStart: num(raw.sourceStart ?? 0, `missingTopics[${i}].sourceStart`),
-      sourceEnd: num(raw.sourceEnd ?? 0, `missingTopics[${i}].sourceEnd`),
-    };
+    const item: MissingTopic = { topic: str(raw.topic, `missingTopics[${i}].topic`) };
+    if (raw.sourceStart !== undefined) item.sourceStart = num(raw.sourceStart, `missingTopics[${i}].sourceStart`);
+    if (raw.sourceEnd !== undefined) item.sourceEnd = num(raw.sourceEnd, `missingTopics[${i}].sourceEnd`);
+    return item;
   });
+}
+
+/** v4 review scenes: originalSlide (validated against the deck) XOR generated slide spec. */
+export function validateReviewScenes(data: unknown, pageCount: number): Scene[] {
+  if (!Array.isArray(data)) throw new Error('Invalid script: scenes must be an array');
+  return data.map((raw, i) => {
+    if (!isObj(raw)) throw new Error(`Invalid script: scene ${i} is not an object`);
+    const scene: Scene = { narration: str(raw.narration, `scene[${i}].narration`) };
+
+    if (raw.originalSlide !== undefined && raw.originalSlide !== null) {
+      const page = Math.round(num(raw.originalSlide, `scene[${i}].originalSlide`));
+      if (page < 1 || page > pageCount) {
+        throw new Error(`Invalid script: scene[${i}].originalSlide ${page} outside 1-${pageCount}`);
+      }
+      scene.originalSlide = page;
+    }
+    if (typeof raw.slideTitle === 'string' && raw.slideTitle.trim() !== '') scene.slideTitle = raw.slideTitle;
+    if (Array.isArray(raw.slideBullets)) scene.slideBullets = raw.slideBullets.map((b) => String(b));
+    if (scene.originalSlide === undefined && scene.slideTitle === undefined) {
+      throw new Error(`Invalid script: scene[${i}] needs originalSlide or slideTitle`);
+    }
+
+    if (raw.sourceStart !== undefined && raw.sourceStart !== null) {
+      scene.sourceStart = num(raw.sourceStart, `scene[${i}].sourceStart`);
+      scene.sourceEnd = num(raw.sourceEnd ?? raw.sourceStart, `scene[${i}].sourceEnd`);
+      if (scene.sourceEnd < scene.sourceStart) {
+        throw new Error(`Invalid script: scene[${i}] sourceEnd < sourceStart`);
+      }
+    }
+    return scene;
+  });
+}
+
+export function validateReviewScript(data: unknown, pageCount: number): LectureScript {
+  if (!isObj(data)) throw new Error('Invalid script: not an object');
+  const scenes = validateReviewScenes(data.scenes ?? undefined, pageCount);
+  if (scenes.length === 0) throw new Error('Invalid script: scenes must be non-empty');
+  return { scenes, qa: validateQa(data.qa) };
 }

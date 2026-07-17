@@ -307,7 +307,7 @@ export class ProcessingOrchestrator {
 
     for (let i = 0; i < script.scenes.length; i++) {
       const scene = script.scenes[i];
-      const png = slidePngs[Math.min(scene.slideNumber - 1, slidePngs.length - 1)];
+      const png = slidePngs[Math.min((scene.slideNumber ?? 1) - 1, slidePngs.length - 1)];
       const audio = path.join(d.audio, `scene_${String(i).padStart(3, '0')}.mp3`);
       const out = path.join(d.video, `scene_${String(i).padStart(3, '0')}.mp4`);
       if (!fs.existsSync(out)) await renderScene(png, audio, out);
