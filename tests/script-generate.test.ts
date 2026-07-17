@@ -65,7 +65,7 @@ describe('generateLectureScript', () => {
     expect(script.scenes[1].narration).toContain('Merge sort');
     expect(gemini.calls).toHaveLength(3);
     // sorted by sourceStart
-    expect(script.scenes[0].sourceStart).toBeLessThanOrEqual(script.scenes[1].sourceStart);
+    expect(script.scenes[0].sourceStart!).toBeLessThanOrEqual(script.scenes[1].sourceStart!);
   });
 
   it('drops a repair scene whose source range overlaps an existing scene', async () => {
