@@ -26,11 +26,14 @@ export interface TranscriptSegment {
 }
 
 export interface Scene {
-  slideNumber: number;      // 1-based index into the slide deck (or generated slides)
+  /** TEMPORARY (v3 compat, removed in the orchestrator task): 1-based slide index. */
+  slideNumber?: number;
+  /** 1-based deck page to display verbatim, when that page is a high-value visual. */
+  originalSlide?: number;
   narration: string;        // condensed teaching prose to be spoken
-  sourceStart: number;      // seconds into the original lecture
-  sourceEnd: number;
-  slideTitle?: string;      // present when slides are generated (no deck uploaded)
+  sourceStart?: number;     // seconds into the original lecture (transcript jobs only)
+  sourceEnd?: number;
+  slideTitle?: string;      // generated review slide (when originalSlide is absent)
   slideBullets?: string[];
 }
 

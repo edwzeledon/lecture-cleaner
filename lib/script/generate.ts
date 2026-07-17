@@ -2,6 +2,11 @@ import { LectureContext, LectureScript, Scene, TranscriptSegment } from '@/lib/t
 import { JsonGenerator } from '@/lib/gemini';
 import { buildScriptPrompt, buildCoveragePrompt, buildAdditionalScenesPrompt } from '@/lib/gemini/prompts';
 import { validateLectureScript, validateScenes, validateCoverage } from './schema';
+import { JsonGenerator as AnthropicJsonGenerator } from '@/lib/anthropic';
+import {
+  buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt, buildCompressionPrompt, WORD_BUDGET,
+} from '@/lib/anthropic/prompts';
+import { validateReviewScript, validateReviewScenes } from './schema';
 
 export interface ScriptGenInputs {
   context: LectureContext;
@@ -38,6 +43,12 @@ function tokenSet(text: string): Set<string> {
  * zero duration.
  */
 function rangeOverlapFraction(a: Scene, b: Scene): number {
+  if (
+    a.sourceStart === undefined || a.sourceEnd === undefined ||
+    b.sourceStart === undefined || b.sourceEnd === undefined
+  ) {
+    return 0; // no range on either side → only text similarity can match
+  }
   const overlap = Math.min(a.sourceEnd, b.sourceEnd) - Math.max(a.sourceStart, b.sourceStart);
   if (overlap <= 0) return 0;
   const shorter = Math.min(a.sourceEnd - a.sourceStart, b.sourceEnd - b.sourceStart);
@@ -109,9 +120,87 @@ export async function generateLectureScript(
     const deduped = filterDuplicateScenes(script.scenes, additional);
     script = {
       ...script,
-      scenes: [...script.scenes, ...deduped].sort((a, b) => a.sourceStart - b.sourceStart),
+      scenes: [...script.scenes, ...deduped].sort((a, b) => (a.sourceStart ?? 0) - (b.sourceStart ?? 0)),
     };
   }
 
   return script;
+}
+
+// ---- v4 slides-first review generation ------------------------------------
+
+export interface ReviewScriptInputs {
+  context: LectureContext;
+  deckPdf: Buffer;
+  pageCount: number;
+  segments: TranscriptSegment[] | null; // null/empty → slides-only job
+  notesText: string | null;
+}
+
+export interface ReviewScriptResult {
+  script: LectureScript;
+  warnings: string[];
+}
+
+export function countNarrationWords(scenes: Scene[]): number {
+  return scenes.reduce((sum, s) => sum + s.narration.split(/\s+/).filter(Boolean).length, 0);
+}
+
+/**
+ * One multimodal call over the deck (+ optional transcript/notes) produces the
+ * prioritized review script; a deterministic word-budget check triggers at most
+ * one compression retry (never truncation); one audit pass repairs
+ * exam-critical omissions through the duplicate filter.
+ */
+export async function generateReviewScript(
+  generator: AnthropicJsonGenerator,
+  inputs: ReviewScriptInputs
+): Promise<ReviewScriptResult> {
+  const warnings: string[] = [];
+  const transcriptText =
+    inputs.segments && inputs.segments.length > 0 ? formatTranscript(inputs.segments) : null;
+
+  const raw = await generator.generateJsonWithDocument(
+    buildReviewScriptPrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText),
+    inputs.deckPdf
+  );
+  let script = validateReviewScript(raw, inputs.pageCount);
+  if (!transcriptText && script.qa.length > 0) script = { ...script, qa: [] };
+
+  if (countNarrationWords(script.scenes) > WORD_BUDGET) {
+    const compressedRaw = await generator.generateJson(buildCompressionPrompt(script));
+    const compressed = validateReviewScript(compressedRaw, inputs.pageCount);
+    if (countNarrationWords(compressed.scenes) < countNarrationWords(script.scenes)) {
+      script = { ...script, scenes: compressed.scenes };
+    }
+    const words = countNarrationWords(script.scenes);
+    if (words > WORD_BUDGET) {
+      warnings.push(`Narration is ${words} words (budget ${WORD_BUDGET}) — output may exceed 20 minutes.`);
+    }
+  }
+
+  const auditRaw = await generator.generateJsonWithDocument(buildAuditPrompt(script), inputs.deckPdf);
+  const missing = validateCoverage(auditRaw);
+  if (missing.length > 0) {
+    const repairRaw = await generator.generateJsonWithDocument(
+      buildRepairScenesPrompt(missing),
+      inputs.deckPdf
+    );
+    const additional = validateReviewScenes(
+      (repairRaw as { scenes?: unknown })?.scenes ?? [],
+      inputs.pageCount
+    );
+    const deduped = filterDuplicateScenes(script.scenes, additional);
+    if (deduped.length > 0) {
+      const scenes = [...script.scenes, ...deduped];
+      if (transcriptText) scenes.sort((a, b) => (a.sourceStart ?? 0) - (b.sourceStart ?? 0));
+      script = { ...script, scenes };
+      const words = countNarrationWords(script.scenes);
+      if (words > WORD_BUDGET) {
+        warnings.push(`After coverage repair narration is ${words} words (budget ${WORD_BUDGET}).`);
+      }
+    }
+  }
+
+  return { script, warnings };
 }
