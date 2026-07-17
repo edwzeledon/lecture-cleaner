@@ -1,19 +1,9 @@
 import { LectureContext, LectureScript, Scene, TranscriptSegment } from '@/lib/types';
-import { JsonGenerator } from '@/lib/gemini';
-import { buildScriptPrompt, buildCoveragePrompt, buildAdditionalScenesPrompt } from '@/lib/gemini/prompts';
-import { validateLectureScript, validateScenes, validateCoverage } from './schema';
 import { JsonGenerator as AnthropicJsonGenerator } from '@/lib/anthropic';
 import {
   buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt, buildCompressionPrompt, WORD_BUDGET,
 } from '@/lib/anthropic/prompts';
-import { validateReviewScript, validateReviewScenes } from './schema';
-
-export interface ScriptGenInputs {
-  context: LectureContext;
-  segments: TranscriptSegment[];
-  slideTexts: string[] | null;
-  notesText: string | null;
-}
+import { validateReviewScript, validateReviewScenes, validateCoverage } from './schema';
 
 export function formatTranscript(segments: TranscriptSegment[]): string {
   return segments
@@ -90,41 +80,6 @@ export function filterDuplicateScenes(existing: Scene[], additional: Scene[]): S
     if (!dup) accepted.push(candidate);
   }
   return accepted;
-}
-
-/**
- * Generate the condensed lecture script, then run a coverage self-check and
- * repair any missing substantive topics (conservative-content principle).
- */
-export async function generateLectureScript(
-  gemini: JsonGenerator,
-  inputs: ScriptGenInputs
-): Promise<LectureScript> {
-  const transcriptText = formatTranscript(inputs.segments);
-
-  const raw = await gemini.generateJson(
-    buildScriptPrompt(inputs.context, transcriptText, inputs.slideTexts, inputs.notesText)
-  );
-  let script = validateLectureScript(raw);
-
-  const coverageRaw = await gemini.generateJson(buildCoveragePrompt(transcriptText, script));
-  const missing = validateCoverage(coverageRaw);
-
-  if (missing.length > 0) {
-    const additionalRaw = await gemini.generateJson(
-      buildAdditionalScenesPrompt(missing, transcriptText, inputs.slideTexts)
-    );
-    const additional = validateScenes(
-      (additionalRaw as { scenes?: unknown })?.scenes ?? []
-    );
-    const deduped = filterDuplicateScenes(script.scenes, additional);
-    script = {
-      ...script,
-      scenes: [...script.scenes, ...deduped].sort((a, b) => (a.sourceStart ?? 0) - (b.sourceStart ?? 0)),
-    };
-  }
-
-  return script;
 }
 
 // ---- v4 slides-first review generation ------------------------------------

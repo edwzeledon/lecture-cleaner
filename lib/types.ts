@@ -26,8 +26,6 @@ export interface TranscriptSegment {
 }
 
 export interface Scene {
-  /** TEMPORARY (v3 compat, removed in the orchestrator task): 1-based slide index. */
-  slideNumber?: number;
   /** 1-based deck page to display verbatim, when that page is a high-value visual. */
   originalSlide?: number;
   narration: string;        // condensed teaching prose to be spoken
