@@ -33,9 +33,16 @@ describe('POST /api/jobs', () => {
     expect((await res.json()).error).toMatch(/pdf/i);
   });
 
-  it('creates a job from a transcript and returns 201', async () => {
+  it('creates a job from a slide deck and returns 201', async () => {
     const vtt = `WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nProfessor: Hello class.\n`;
-    const res = await POST(multipart({ transcript: new File([vtt], 'lecture.vtt'), courseName: 'CS101' }));
+    // v4: slides are the required input (Task 4 finalizes the route contract).
+    const res = await POST(
+      multipart({
+        transcript: new File([vtt], 'lecture.vtt'),
+        slides: new File(['%PDF-1.4'], 'deck.pdf'),
+        courseName: 'CS101',
+      })
+    );
     expect(res.status).toBe(201);
     const body = await res.json();
     expect(body.status).toBe('UPLOADED');

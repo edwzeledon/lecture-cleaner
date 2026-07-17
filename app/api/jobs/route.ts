@@ -29,7 +29,12 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'A transcript file is required' }, { status: 400 });
     }
     const slides = await filePart(form, 'slides');
-    if (slides && !/\.(pdf|pptx)$/i.test(slides.name)) {
+    // v4: slides are the required input (Task 4 rewrites this route with the
+    // full slides-first contract; this guard keeps startJob's JobInputs typed).
+    if (!slides) {
+      return NextResponse.json({ error: 'A slide deck is required' }, { status: 400 });
+    }
+    if (!/\.(pdf|pptx)$/i.test(slides.name)) {
       return NextResponse.json(
         { error: 'Slides must be a PDF (or PPTX if LibreOffice is installed)' },
         { status: 400 }
