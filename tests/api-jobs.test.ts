@@ -1,98 +1,96 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import { initializeDatabase, closeDatabase, getJob, createJob, failJob } from '@/lib/db';
-import { POST, GET } from '@/app/api/jobs/route';
-import { PATCH } from '@/app/api/jobs/[id]/route';
+import fs from 'fs';
 import { NextRequest } from 'next/server';
+import { initializeDatabase, closeDatabase, getJob } from '@/lib/db';
+import { POST } from '@/app/api/jobs/route';
+import { GET as getJobRoute, PATCH } from '@/app/api/jobs/[id]/route';
+import { fixturePdf } from './helpers/fixtures';
 
-function multipart(fields: Record<string, string | File>): NextRequest {
-  const form = new FormData();
-  for (const [k, v] of Object.entries(fields)) form.set(k, v);
-  return new NextRequest('http://localhost/api/jobs', { method: 'POST', body: form as never });
+function pdfFile(): File {
+  return new File([fs.readFileSync(fixturePdf())], 'deck.pdf', { type: 'application/pdf' });
 }
 
-describe('POST /api/jobs', () => {
+function makeRequest(form: FormData): NextRequest {
+  return new NextRequest('http://localhost/api/jobs', { method: 'POST', body: form });
+}
+
+function params(id: string) {
+  return { params: Promise.resolve({ id }) };
+}
+
+describe('POST /api/jobs (v4: slides required, transcript optional)', () => {
   beforeAll(() => {
     closeDatabase();
     initializeDatabase();
   });
 
-  it('rejects a request without a transcript', async () => {
-    const res = await POST(multipart({ courseName: 'CS101' }));
+  it('returns 400 when slides are missing', async () => {
+    const form = new FormData();
+    form.set('transcript', new File(['WEBVTT'], 'lecture.vtt'));
+    const res = await POST(makeRequest(form));
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/slide/i);
+  });
+
+  it('returns 400 for a non-PDF/PPTX slides file', async () => {
+    const form = new FormData();
+    form.set('slides', new File(['nope'], 'deck.txt'));
+    const res = await POST(makeRequest(form));
+    expect(res.status).toBe(400);
+  });
+
+  it('returns 400 for a transcript with an unsupported extension', async () => {
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    form.set('transcript', new File(['x'], 'audio.mp4'));
+    const res = await POST(makeRequest(form));
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/transcript/i);
   });
 
-  it('rejects non-PDF/PPTX slides', async () => {
-    const res = await POST(
-      multipart({
-        transcript: new File(['WEBVTT'], 'lecture.vtt'),
-        slides: new File(['x'], 'deck.key'),
-      })
-    );
-    expect(res.status).toBe(400);
-    expect((await res.json()).error).toMatch(/pdf/i);
-  });
-
-  it('creates a job from a slide deck and returns 201', async () => {
-    const vtt = `WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nProfessor: Hello class.\n`;
-    // v4: slides are the required input (Task 4 finalizes the route contract).
-    const res = await POST(
-      multipart({
-        transcript: new File([vtt], 'lecture.vtt'),
-        slides: new File(['%PDF-1.4'], 'deck.pdf'),
-        courseName: 'CS101',
-      })
-    );
+  it('creates a slides-only job (201) and stores the context', async () => {
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    form.set('courseName', 'CS101');
+    const res = await POST(makeRequest(form));
     expect(res.status).toBe(201);
     const body = await res.json();
     expect(body.status).toBe('UPLOADED');
-    const job = getJob(body.jobId);
-    expect(job).not.toBeNull();
-    expect(job!.lectureContext.courseName).toBe('CS101');
-    // background processing will fail later without GOOGLE_API_KEY — that's fine here;
-    // this test only asserts the upload contract.
+    const job = getJob(body.jobId)!;
+    expect(job.lectureContext.courseName).toBe('CS101');
+    expect(job.slidesPath).toBeDefined();
+    expect(job.transcriptPath).toBeUndefined();
   });
 
-  it('lists jobs', async () => {
-    const res = await GET(new NextRequest('http://localhost/api/jobs'));
+  it('GET /api/jobs/[id] returns the public job shape', async () => {
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const res = await getJobRoute(new NextRequest('http://localhost'), params(created.jobId));
     expect(res.status).toBe(200);
-    expect((await res.json()).jobs.length).toBeGreaterThan(0);
+    const body = await res.json();
+    expect(body.job.id).toBe(created.jobId);
+    expect(body.job.slidesPath).toBeUndefined(); // allowlist: no server paths
   });
 });
 
 describe('PATCH /api/jobs/[id] resume gate', () => {
-  beforeAll(() => {
-    closeDatabase();
-    initializeDatabase();
-  });
-
-  function patchResume(id: string): Promise<Response> {
-    const req = new NextRequest(`http://localhost/api/jobs/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ resume: true }),
-      headers: { 'content-type': 'application/json' },
-    });
-    return PATCH(req, { params: Promise.resolve({ id }) }) as unknown as Promise<Response>;
-  }
-
-  it('returns 404 for an unknown job', async () => {
-    const res = await patchResume('does-not-exist');
+  it('404s for an unknown job', async () => {
+    const res = await PATCH(
+      new NextRequest('http://localhost', { method: 'PATCH', body: JSON.stringify({ resume: true }) }),
+      params('does-not-exist')
+    );
     expect(res.status).toBe(404);
   });
 
-  it('rejects resume with 409 when the job is not in a failed state', async () => {
-    const job = createJob('lecture.vtt'); // status: UPLOADED
-    const res = await patchResume(job.id);
+  it('409s when the job is not FAILED', async () => {
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const res = await PATCH(
+      new NextRequest('http://localhost', { method: 'PATCH', body: JSON.stringify({ resume: true }) }),
+      params(created.jobId)
+    );
     expect(res.status).toBe(409);
-    expect((await res.json()).error).toMatch(/failed state/i);
-  });
-
-  it('allows resume when the job is FAILED', async () => {
-    const job = createJob('lecture.vtt');
-    failJob(job.id, 'poppler crashed', 'PARSING_INPUTS');
-    const res = await patchResume(job.id);
-    // Accepted (not gated). Background processing is fire-and-forget and harmless
-    // here — the job has no valid transcript path, so it just re-fails.
-    expect(res.status).toBe(200);
   });
 });

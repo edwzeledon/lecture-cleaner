@@ -24,15 +24,10 @@ async function filePart(form: FormData, field: string) {
 export async function POST(request: NextRequest) {
   try {
     const form = await request.formData();
-    const transcript = await filePart(form, 'transcript');
-    if (!transcript) {
-      return NextResponse.json({ error: 'A transcript file is required' }, { status: 400 });
-    }
+
     const slides = await filePart(form, 'slides');
-    // v4: slides are the required input (Task 4 rewrites this route with the
-    // full slides-first contract; this guard keeps startJob's JobInputs typed).
     if (!slides) {
-      return NextResponse.json({ error: 'A slide deck is required' }, { status: 400 });
+      return NextResponse.json({ error: 'A slide deck (PDF or PPTX) is required' }, { status: 400 });
     }
     if (!/\.(pdf|pptx)$/i.test(slides.name)) {
       return NextResponse.json(
@@ -40,11 +35,19 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+
+    const transcript = await filePart(form, 'transcript');
+    if (transcript && !/\.(vtt|srt|txt|json)$/i.test(transcript.name)) {
+      return NextResponse.json(
+        { error: 'Transcript must be VTT, SRT, TXT, or Whisper JSON' },
+        { status: 400 }
+      );
+    }
     const notes = await filePart(form, 'notes');
 
     const jobId = await getOrchestrator().startJob({
-      transcript,
       slides,
+      transcript,
       notes,
       lectureContext: {
         courseName: form.get('courseName')?.toString() || undefined,
