@@ -30,4 +30,19 @@ describe('parseZoomTranscript', () => {
   it('returns an empty array for garbage input', () => {
     expect(parseZoomTranscript('not a transcript at all')).toEqual([]);
   });
+
+  it('does not leave an orphaned ":" when consecutive same-speaker cues share a head token', () => {
+    const vtt = `WEBVTT
+
+00:00:00.000 --> 00:00:05.000
+Professor: Welcome to class.
+
+00:00:05.000 --> 00:00:10.000
+Professor: Let's start with bubble sort.
+`;
+    const segments = parseZoomTranscript(vtt);
+    for (const s of segments) {
+      expect(s.text.startsWith(':')).toBe(false);
+    }
+  });
 });

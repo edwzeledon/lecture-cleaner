@@ -35,6 +35,9 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+    if (slides.content.length > 32 * 1024 * 1024) {
+      return NextResponse.json({ error: 'Slide deck exceeds the 32MB limit' }, { status: 400 });
+    }
 
     const transcript = await filePart(form, 'transcript');
     if (transcript && !/\.(vtt|srt|txt|json)$/i.test(transcript.name)) {

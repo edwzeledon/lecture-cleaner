@@ -123,9 +123,9 @@ function dedupeSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
     .filter(s => s.text.length > 0)
     .sort((a, b) => a.start - b.start);
 
-  // 2) Merge overlapping cues into a rolling buffer (merge any cue where
-  // next.start <= current.end). Preserve first start, max end, and
-  // concatenate text.
+  // 2) Merge overlapping cues into a rolling buffer (merge strictly
+  // overlapping cues (next.start < current.end)). Preserve first start,
+  // max end, and concatenate text.
   const merged = mergeOverlappingSegments(cleaned);
 
   // Helper: normalize & tokenize for semantic comparison
@@ -185,6 +185,9 @@ function dedupeSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
       const headToRemove = headTokens.slice(0, overlapCount).join(' ');
       const pattern = new RegExp('^\\s*' + escapeRegExp(headToRemove) + '\\s*', 'i');
       segText = segText.replace(pattern, '').trim();
+      // The prefix trim can leave an orphaned separator when consecutive
+      // same-speaker cues share their head token (e.g. ": Let's start...").
+      segText = segText.replace(/^[\s:،,–—-]+/, '');
       if (!segText) continue; // nothing left after trimming
     }
 
@@ -196,7 +199,7 @@ function dedupeSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
 }
 
 /**
- * Merge overlapping cues: consecutive cues where next.start <= current.end
+ * Merge overlapping cues: strictly overlapping cues (next.start < current.end)
  * are merged into one cue with start = first.start, end = max(end), and
  * text concatenated with a space. Keeps the speaker from the first cue.
  */

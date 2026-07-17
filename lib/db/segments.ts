@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
-import { transaction, safeAll, safeGet, safeRun, getDatabase } from './client';
+import { transaction, safeAll, safeGet, getDatabase } from './client';
 import { TranscriptSegment } from '@/lib/types';
 
 interface SegmentRow {
@@ -51,8 +51,4 @@ export function getSegments(jobId: string): TranscriptSegment[] {
 export function getSegmentCount(jobId: string): number {
   const row = safeGet<{ n: number }>('SELECT COUNT(*) as n FROM segments WHERE job_id=@jobId', { jobId });
   return row?.n ?? 0;
-}
-
-export function deleteJobSegments(jobId: string): number {
-  return safeRun('DELETE FROM segments WHERE job_id=@jobId', { jobId }).changes;
 }

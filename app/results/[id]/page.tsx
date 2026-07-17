@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
@@ -29,12 +29,13 @@ export default function ResultsPage() {
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
+  const stopped = useRef(false);
 
   const load = useCallback(async () => {
     try {
       const res = await fetch(`/api/jobs/${id}`);
       if (!res.ok) {
-        if (res.status === 404) { setError('Job not found'); return; }
+        if (res.status === 404) { setError('Job not found'); stopped.current = true; return; }
         setLoadError(`Failed to load job status (${res.status})`);
         return;
       }
@@ -52,6 +53,7 @@ export default function ResultsPage() {
   useEffect(() => {
     load();
     const interval = setInterval(() => {
+      if (stopped.current) return;
       setData((current) => {
         const status = current?.job.status;
         if (status !== 'COMPLETED' && status !== 'FAILED') load();

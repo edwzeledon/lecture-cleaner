@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { getJob, deleteJob, toPublicJob } from '@/lib/db';
 import { getOrchestrator } from '@/lib/processing';
+import { jobsDataDir, outputsDir } from '@/lib/paths';
 
 function jobResponse(id: string) {
   const job = getJob(id);
@@ -50,9 +51,7 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
   const { id } = await params;
   if (!getJob(id)) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
   deleteJob(id);
-  const jobsDir = process.env.JOBS_DATA_DIR || path.join(process.cwd(), 'data', 'jobs');
-  const outputsDir = process.env.OUTPUTS_DIR || path.join(process.cwd(), 'public', 'outputs');
-  for (const dir of [path.join(jobsDir, id), path.join(outputsDir, id)]) {
+  for (const dir of [path.join(jobsDataDir(), id), path.join(outputsDir(), id)]) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
   return NextResponse.json({ success: true });

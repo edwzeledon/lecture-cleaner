@@ -9,7 +9,13 @@ function run(cmd: string, args: string[]): Promise<{ stdout: string; stderr: str
     let stderr = '';
     proc.stdout.on('data', (d) => (stdout += d.toString()));
     proc.stderr.on('data', (d) => (stderr += d.toString()));
-    proc.on('error', reject);
+    proc.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') {
+        reject(new Error(`${cmd} is not installed. Install poppler (brew install poppler / apt install poppler-utils) and retry.`));
+      } else {
+        reject(err);
+      }
+    });
     proc.on('close', (code) => {
       if (code === 0) resolve({ stdout, stderr });
       else reject(new Error(`${cmd} exited with code ${code}: ${stderr.slice(0, 500)}`));
