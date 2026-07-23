@@ -20,19 +20,19 @@ UPLOADED ──▶ PARSING_INPUTS ──▶ SCRIPT_GENERATION ──▶ AUDIO_SY
 |-------|--------------|----------------|
 | `UPLOADED` | Input files (slides, optional transcript/notes) are saved and the job row is created. The deck is capped at 32MB up front. | `slides.pdf`/`.pptx`, optional `transcript.*`, `notes.txt` under `data/jobs/<id>/inputs/` |
 | `PARSING_INPUTS` | Poppler renders each deck page to a PNG and extracts slide text; the deck is capped at 100 pages. If a transcript was uploaded it is parsed into segments (`lib/transcript`) and stored in the `segments` table. | `slide-*.png`, `slide_texts.json`, optional `segments` rows |
-| `SCRIPT_GENERATION` | One multimodal Gemini call over the deck (+ optional transcript/notes) produces `script.json`: prioritized review scenes under the word budget, plus a `qa` list (only kept when a transcript was uploaded). A deterministic word-budget check runs at most one compression retry; an audit/repair pass fills exam-critical omissions through the duplicate filter. Generated scenes are rendered to clean PNGs (Pillow). | `script.json`, `gen-*.png` |
+| `SCRIPT_GENERATION` | One primary multimodal Gemini call over the deck (+ optional transcript/notes) produces `script.json`: prioritized review scenes under the word budget, plus a `qa` list (only kept when a transcript was uploaded). Up to three follow-up calls handle compression retry (if over word budget), audit (exam-critical omissions), and repair (new scenes for missing topics, de-duplicated). Generated scenes are rendered to clean PNGs (Pillow). | `script.json`, `gen-*.png` |
 | `AUDIO_SYNTHESIS` | Each scene's narration is synthesized to a separate MP3 via edge-tts (`en-US-AndrewMultilingualNeural`), one file per scene so failures are cheap to retry. Q&A is never narrated. | `scene_NNN.mp3` |
 | `VIDEO_RENDER` | Each scene's slide PNG + audio is composed into a clip with ffmpeg, clips are concatenated, and chapter markers are embedded. Output duration is validated against the sum of scene audio durations before the job is marked complete. A `qa_digest.md` is written when there were any questions. | `public/outputs/<id>/condensed_lecture.mp4`, optional `qa_digest.md` |
 | `COMPLETED` / `FAILED` | Terminal states. `FAILED` records `errorStage` and `errorMessage`; a resume/retry re-enters `processJob` and re-runs only incomplete stages. | — |
 
 ## SCRIPT_GENERATION in detail
 
-The heart of v4 is a single multimodal Gemini call. The deck PDF is uploaded
-**once per job** through the Gemini **Files API**, and the same uploaded file is
-referenced by all three document calls — the main generation call, the coverage
-audit, and the repair pass — via a per-`Buffer` cache inside `GeminiClient` (a
-fresh client per job means no cross-job staleness). Gemini SEES each deck page,
-not just its extracted text.
+The heart of v4 is one primary multimodal Gemini call, plus up to three
+follow-ups (compression, audit, repair). The deck PDF is uploaded **once per
+job** through the Gemini **Files API**, and the same uploaded file is referenced
+by all document calls via a per-`Buffer` cache inside `GeminiClient` (a fresh
+client per job means no cross-job staleness). Gemini SEES each deck page, not
+just its extracted text.
 
 The flow (`lib/script/generate.ts → generateReviewScript`):
 
@@ -62,8 +62,11 @@ Each scene shows exactly one image and plays one narration:
 - **generated slide** — `slideTitle` + `slideBullets`, rendered locally to a
   clean PNG by Pillow. Used for everything that isn't a must-see deck visual.
 
-A scene carries `originalSlide` **XOR** `slideTitle` — never both (the schema
-rejects a scene with neither). Deck pages keep poppler's zero-padded
+A scene must carry at least one of `originalSlide` or a generated-slide spec
+(`slideTitle`); the schema requires at least one, never neither. The prompt
+instructs the model to use "never both" (preferring `originalSlide` for must-see
+deck visuals), but if the model sets both, `originalSlide` wins at render time.
+Deck pages keep poppler's zero-padded
 `slide-NN.png` names (lexical sort == page order); generated slides are written
 as `gen-NNN.png` (padded scene index) and are deliberately excluded from the
 deck-page glob. When a transcript is present, scenes also carry `sourceStart`/
@@ -84,7 +87,7 @@ dropped, and the word-budget overflow degrades to a warning, never truncation.
 | `lib/paths.ts` | Central derivation of the job data root (`data/jobs/`) and outputs root (`public/outputs/`), both env-overridable for tests. |
 | `lib/transcript.ts` | Parses VTT/SRT/Whisper-JSON/timestamped-TXT transcripts into normalized `TranscriptSegment[]`, with caption dedup for overlapping/repeated cues. |
 | `lib/slides/` | `pdf.ts` — poppler wrapper (`pdftoppm`/`pdftotext`) for slide PDFs, plus PPTX→PDF conversion via LibreOffice. `generate.ts` — Pillow-based generated review-slide rendering (title + bullets → `gen-NNN.png`). |
-| `lib/script/` | `generate.ts` — builds the Gemini prompt from deck/transcript/notes and drives the compression retry and audit/repair passes (`filterDuplicateScenes`). `schema.ts` — validates the shape of `script.json` (scenes + qa), enforcing `originalSlide` XOR generated-slide. |
+| `lib/script/` | `generate.ts` — builds the Gemini prompt from deck/transcript/notes and drives the compression retry and audit/repair passes (`filterDuplicateScenes`). `schema.ts` — validates the shape of `script.json` (scenes + qa), requiring at least one of `originalSlide` or generated-slide spec per scene. |
 | `lib/tts/` | `TtsEngine` interface (`types.ts`) so the narration engine is swappable; `edgeTts.ts` is the current implementation (edge-tts CLI, Andrew multilingual voice). |
 | `lib/render/video.ts` | ffmpeg composition: still-image + audio → scene clip, scene concatenation, chapter-metadata embedding, and output-duration validation. |
 | `lib/processing/orchestrator.ts` | The state machine: runs the four stages in order, skips a stage if its output artifact already exists (resume), and fails a job with its current stage recorded. |
@@ -123,14 +126,16 @@ stage.
 
 `POST /api/jobs` requires a `slides` file part (PDF or PPTX); `transcript` and
 `notes` are optional. It creates the job and starts processing, returning
-`{ jobId, status: "UPLOADED" }`. `GET /api/jobs` and `GET /api/jobs/[id]` return
-a `PublicJob` — an allowlisted projection of the `jobs` row (`id`, `status`,
-`progress`, `currentStep`, `originalFilename`, durations, error fields,
-timestamps, `lectureContext`) via `toPublicJob`. The `qaDigestUrl` is populated
-only when a transcript produced questions. Server-side filesystem paths
-(`slidesPath`, `scriptPath`, `outputPath`, etc.) are never exposed to the
-client; the finished video and digest are served from `public/outputs/<id>/`
-instead.
+`{ jobId, status: "UPLOADED" }`. `GET /api/jobs` returns `{ jobs: PublicJob[] }`
+with only job metadata; `GET /api/jobs/[id]` returns
+`{ job: PublicJob, outputUrl, qaDigestUrl }`, where `PublicJob` is an
+allowlisted projection of the `jobs` row (`id`, `status`, `progress`,
+`currentStep`, `originalFilename`, durations, error fields, timestamps,
+`lectureContext`) via `toPublicJob`. The sibling `qaDigestUrl` is non-null only
+when the job is `COMPLETED` and produced a digest (transcript present). Server-side
+filesystem paths (`slidesPath`, `scriptPath`, `outputPath`, `qaDigestPath`)
+are never exposed to the client; the finished video and digest are served from
+`public/outputs/<id>/` instead.
 
 ## See also
 
