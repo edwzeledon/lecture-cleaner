@@ -21,8 +21,8 @@ describe('v5 job mode + warnings', () => {
   it('round-trips warnings as a string array', () => {
     const job = createJob('deck.pdf');
     expect(getJob(job.id)!.warnings).toBeUndefined();
-    setJobWarnings(job.id, ['Narration is 950 words (budget 900).']);
-    expect(getJob(job.id)!.warnings).toEqual(['Narration is 950 words (budget 900).']);
+    setJobWarnings(job.id, ['Narration is 950 words (budget 780).']);
+    expect(getJob(job.id)!.warnings).toEqual(['Narration is 950 words (budget 780).']);
   });
 
   it('exposes mode and warnings through toPublicJob, still no paths', () => {

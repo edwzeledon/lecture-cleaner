@@ -2,7 +2,7 @@ import { LectureContext, LectureScript, ReviewMode } from '@/lib/types';
 import { MissingTopic, Outline } from '@/lib/script/schema';
 
 /** Total narration word budgets per mode (≈140 spoken words/minute on edge-tts). */
-export const WORD_BUDGETS: Record<ReviewMode, number> = { quick: 900, standard: 2800 };
+export const WORD_BUDGETS: Record<ReviewMode, number> = { quick: 780, standard: 2450 };
 
 /** Human-readable target used in prompts and warnings. */
 export function budgetMinutes(mode: ReviewMode): number {
