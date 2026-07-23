@@ -1,9 +1,10 @@
-import { LectureContext, LectureScript, Scene, TranscriptSegment } from '@/lib/types';
+import { LectureContext, LectureScript, ReviewMode, Scene, TranscriptSegment } from '@/lib/types';
 import { JsonGenerator } from '@/lib/gemini';
 import {
-  buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt, buildCompressionPrompt, WORD_BUDGET,
+  buildOutlinePrompt, buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt,
+  buildCompressionPrompt, WORD_BUDGETS, budgetMinutes,
 } from '@/lib/gemini/prompts';
-import { validateReviewScript, validateReviewScenes, validateCoverage } from './schema';
+import { validateOutline, validateReviewScript, validateReviewScenes, validateCoverage } from './schema';
 
 export function formatTranscript(segments: TranscriptSegment[]): string {
   return segments
@@ -90,6 +91,7 @@ export interface ReviewScriptInputs {
   pageCount: number;
   segments: TranscriptSegment[] | null; // null/empty → slides-only job
   notesText: string | null;
+  mode: ReviewMode;
 }
 
 export interface ReviewScriptResult {
@@ -101,29 +103,101 @@ export function countNarrationWords(scenes: Scene[]): number {
   return scenes.reduce((sum, s) => sum + s.narration.split(/\s+/).filter(Boolean).length, 0);
 }
 
+/** Insert repair scenes at the end of their section, ordered by originalSlide (missing → last). */
+export function insertRepairScenes(scenes: Scene[], repairs: Scene[]): Scene[] {
+  const result = [...scenes];
+  const bySection = new Map<string, Scene[]>();
+  for (const r of repairs) {
+    const group = bySection.get(r.sectionTitle!) ?? [];
+    group.push(r);
+    bySection.set(r.sectionTitle!, group);
+  }
+  for (const [section, group] of bySection) {
+    group.sort((a, b) => (a.originalSlide ?? Infinity) - (b.originalSlide ?? Infinity));
+    for (let i = result.length - 1; i >= 0; i--) {
+      if (result[i].sectionTitle === section) {
+        result.splice(i + 1, 0, ...group);
+        break;
+      }
+    }
+  }
+  return result;
+}
+
 /**
- * One multimodal call over the deck (+ optional transcript/notes) produces the
- * prioritized review script; a deterministic word-budget check triggers at most
- * one compression retry (never truncation); one audit pass repairs
- * exam-critical omissions through the duplicate filter.
+ * Outline-first review generation: an outline call plans the topic sections and
+ * word allocations, a second call writes the arc-structured script following it,
+ * an audit pass repairs exam-critical omissions (inserted at the end of their
+ * body section), and a post-repair word-budget check triggers at most one
+ * compression retry (never truncation — over-budget only warns).
  */
 export async function generateReviewScript(
   generator: JsonGenerator,
   inputs: ReviewScriptInputs
 ): Promise<ReviewScriptResult> {
   const warnings: string[] = [];
+  const budget = WORD_BUDGETS[inputs.mode];
   const transcriptText =
     inputs.segments && inputs.segments.length > 0 ? formatTranscript(inputs.segments) : null;
 
+  // 1. Outline (load-bearing: invalid → stage fails).
+  const outlineRaw = await generator.generateJsonWithDocument(
+    buildOutlinePrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, budget),
+    inputs.deckPdf
+  );
+  const outline = validateOutline(outlineRaw, inputs.pageCount);
+  const allocated = outline.sections.reduce((sum, s) => sum + s.wordAllocation, 0);
+  if (allocated > budget * 1.25) {
+    warnings.push(`Outline allocates ${allocated} words (budget ${budget}).`);
+  }
+
+  // 2. Script following the outline (load-bearing: invalid → stage fails).
   const raw = await generator.generateJsonWithDocument(
-    buildReviewScriptPrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText),
+    buildReviewScriptPrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, outline, budget),
     inputs.deckPdf
   );
   let script = validateReviewScript(raw, inputs.pageCount);
   if (!transcriptText && script.qa.length > 0) script = { ...script, qa: [] };
 
-  if (countNarrationWords(script.scenes) > WORD_BUDGET) {
-    const compressedRaw = await generator.generateJson(buildCompressionPrompt(script));
+  // 3. Audit → 4. repair (both degrade gracefully).
+  const auditRaw = await generator.generateJsonWithDocument(buildAuditPrompt(script), inputs.deckPdf);
+  let missing: ReturnType<typeof validateCoverage> | null = null;
+  try {
+    missing = validateCoverage(auditRaw);
+  } catch {
+    warnings.push('Coverage audit response was invalid — skipping coverage repair.');
+  }
+  if (missing && missing.length > 0) {
+    const bodySections = new Set(script.scenes.map((s) => s.sectionTitle!));
+    bodySections.delete(script.scenes[0].sectionTitle!);
+    bodySections.delete(script.scenes[script.scenes.length - 1].sectionTitle!);
+
+    const repairRaw = await generator.generateJsonWithDocument(
+      buildRepairScenesPrompt(missing, [...bodySections], budget),
+      inputs.deckPdf
+    );
+    let additional: Scene[] | null = null;
+    try {
+      additional = validateReviewScenes((repairRaw as { scenes?: unknown })?.scenes ?? [], inputs.pageCount);
+    } catch {
+      warnings.push('Coverage repair response was invalid — no repair scenes added.');
+    }
+    if (additional) {
+      const inBody: Scene[] = [];
+      for (const cand of additional) {
+        if (bodySections.has(cand.sectionTitle!)) inBody.push(cand);
+        else warnings.push(`Repair scene for section "${cand.sectionTitle}" was dropped (not a body section).`);
+      }
+      const deduped = filterDuplicateScenes(script.scenes, inBody);
+      if (deduped.length > 0) {
+        script = { ...script, scenes: insertRepairScenes(script.scenes, deduped) };
+      }
+    }
+  }
+
+  // 5. Budget check AFTER repair: at most one compression call, warn never truncate.
+  if (countNarrationWords(script.scenes) > budget) {
+    const compressedRaw = await generator.generateJson(buildCompressionPrompt(script, budget));
     let compressed: LectureScript | null = null;
     try {
       compressed = validateReviewScript(compressedRaw, inputs.pageCount);
@@ -134,43 +208,10 @@ export async function generateReviewScript(
       script = { ...script, scenes: compressed.scenes };
     }
     const words = countNarrationWords(script.scenes);
-    if (words > WORD_BUDGET) {
-      warnings.push(`Narration is ${words} words (budget ${WORD_BUDGET}) — output may exceed 20 minutes.`);
-    }
-  }
-
-  const auditRaw = await generator.generateJsonWithDocument(buildAuditPrompt(script), inputs.deckPdf);
-  let missing: ReturnType<typeof validateCoverage> | null = null;
-  try {
-    missing = validateCoverage(auditRaw);
-  } catch {
-    warnings.push('Coverage audit response was invalid — skipping coverage repair.');
-  }
-  if (missing && missing.length > 0) {
-    const repairRaw = await generator.generateJsonWithDocument(
-      buildRepairScenesPrompt(missing),
-      inputs.deckPdf
-    );
-    let additional: Scene[] | null = null;
-    try {
-      additional = validateReviewScenes(
-        (repairRaw as { scenes?: unknown })?.scenes ?? [],
-        inputs.pageCount
+    if (words > budget) {
+      warnings.push(
+        `Narration is ${words} words (budget ${budget}) — output may exceed ${budgetMinutes(inputs.mode)} minutes.`
       );
-    } catch {
-      warnings.push('Coverage repair response was invalid — no repair scenes added.');
-    }
-    if (additional) {
-      const deduped = filterDuplicateScenes(script.scenes, additional);
-      if (deduped.length > 0) {
-        const scenes = [...script.scenes, ...deduped];
-        if (transcriptText) scenes.sort((a, b) => (a.sourceStart ?? 0) - (b.sourceStart ?? 0));
-        script = { ...script, scenes };
-        const words = countNarrationWords(script.scenes);
-        if (words > WORD_BUDGET) {
-          warnings.push(`After coverage repair narration is ${words} words (budget ${WORD_BUDGET}).`);
-        }
-      }
     }
   }
 
