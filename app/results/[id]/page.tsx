@@ -108,6 +108,17 @@ export default function ResultsPage() {
           </div>
         )}
 
+        {job.warnings && job.warnings.length > 0 && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-700">
+            <p className="mb-1 font-medium">Generation notes</p>
+            <ul className="list-disc space-y-1 pl-5">
+              {job.warnings.map((w, i) => (
+                <li key={i}>{w}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {job.status === 'FAILED' && (
           <div className="rounded-xl border border-red-200 bg-red-50 p-5">
             <p className="font-medium text-red-700">Failed during {job.errorStage}</p>
