@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript } from '@/lib/script/generate';
 import { validateReviewScript, validateReviewScenes } from '@/lib/script/schema';
-import { WORD_BUDGET } from '@/lib/anthropic/prompts';
-import { JsonGenerator } from '@/lib/anthropic';
+import { WORD_BUDGET } from '@/lib/gemini/prompts';
+import { JsonGenerator } from '@/lib/gemini';
 import { Scene } from '@/lib/types';
 
 const PAGES = 5;

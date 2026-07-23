@@ -1,10 +1,10 @@
 export {
-  AnthropicClient,
-  createAnthropicClient,
-  isAnthropicConfigured,
+  GeminiClient,
+  createGeminiClient,
+  isGeminiConfigured,
   extractJson,
   type JsonGenerator,
-  type AnthropicConfig,
+  type GeminiConfig,
 } from './client';
 export {
   REVIEW_SYSTEM_PROMPT,

@@ -7,7 +7,7 @@ import {
 } from '@/lib/db';
 import { ProcessingOrchestrator } from '@/lib/processing';
 import { parseZoomTranscript } from '@/lib/transcript';
-import { JsonGenerator } from '@/lib/anthropic';
+import { JsonGenerator } from '@/lib/gemini';
 import { TtsEngine } from '@/lib/tts/types';
 import { fixturePdf } from './helpers/fixtures';
 
@@ -71,7 +71,7 @@ function deck() {
   return { name: 'deck.pdf', content: fs.readFileSync(fixturePdf()) };
 }
 
-describe('v4 orchestrator end-to-end (fake Anthropic/TTS, real ffmpeg + Pillow)', () => {
+describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', () => {
   beforeAll(() => {
     closeDatabase();
     initializeDatabase();
