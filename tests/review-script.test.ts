@@ -135,6 +135,35 @@ describe('generateReviewScript', () => {
     const { script } = await generateReviewScript(gen, INPUTS);
     expect(script.scenes).toHaveLength(2); // duplicate dropped
   });
+
+  it('keeps the uncompressed script when the compression response is malformed', async () => {
+    const longNarration = Array(WORD_BUDGET + 200).fill('word').join(' ');
+    const overBudget = { scenes: [{ originalSlide: 1, narration: longNarration }], qa: [] };
+    const preScript = validateReviewScript(overBudget, PAGES);
+    const gen = fake({ script: overBudget, compressed: { scenes: [{ narration: 42 }] } });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(script).toEqual(preScript);
+    expect(warnings).toContain('Compression response was invalid — keeping the uncompressed script.');
+  });
+
+  it('skips coverage repair when the audit response is malformed', async () => {
+    const preScript = validateReviewScript(REVIEW_SCRIPT, PAGES);
+    const gen = fake({ missing: [{ topic: 42 }] });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(script).toEqual(preScript);
+    expect(warnings).toContain('Coverage audit response was invalid — skipping coverage repair.');
+  });
+
+  it('keeps the script unchanged when the repair response is malformed', async () => {
+    const preScript = validateReviewScript(REVIEW_SCRIPT, PAGES);
+    const gen = fake({
+      missing: [{ topic: 'caching' }],
+      repairScenes: [{ narration: 42 }],
+    });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(script).toEqual(preScript);
+    expect(warnings).toContain('Coverage repair response was invalid — no repair scenes added.');
+  });
 });
 
 describe('filterDuplicateScenes with optional source ranges', () => {

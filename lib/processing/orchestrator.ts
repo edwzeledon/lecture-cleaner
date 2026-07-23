@@ -32,7 +32,7 @@ export interface OrchestratorDeps {
   tts?: TtsEngine;
 }
 
-/** Claude-conservative deck caps (fail fast, clear message). */
+/** Deck caps (fail fast, clear message); stricter than Gemini's own limits by design. */
 const MAX_DECK_BYTES = 32 * 1024 * 1024;
 export const MAX_DECK_PAGES = 100;
 
