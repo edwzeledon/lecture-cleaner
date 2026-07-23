@@ -124,8 +124,13 @@ export async function generateReviewScript(
 
   if (countNarrationWords(script.scenes) > WORD_BUDGET) {
     const compressedRaw = await generator.generateJson(buildCompressionPrompt(script));
-    const compressed = validateReviewScript(compressedRaw, inputs.pageCount);
-    if (countNarrationWords(compressed.scenes) < countNarrationWords(script.scenes)) {
+    let compressed: LectureScript | null = null;
+    try {
+      compressed = validateReviewScript(compressedRaw, inputs.pageCount);
+    } catch {
+      warnings.push('Compression response was invalid — keeping the uncompressed script.');
+    }
+    if (compressed && countNarrationWords(compressed.scenes) < countNarrationWords(script.scenes)) {
       script = { ...script, scenes: compressed.scenes };
     }
     const words = countNarrationWords(script.scenes);
@@ -135,24 +140,36 @@ export async function generateReviewScript(
   }
 
   const auditRaw = await generator.generateJsonWithDocument(buildAuditPrompt(script), inputs.deckPdf);
-  const missing = validateCoverage(auditRaw);
-  if (missing.length > 0) {
+  let missing: ReturnType<typeof validateCoverage> | null = null;
+  try {
+    missing = validateCoverage(auditRaw);
+  } catch {
+    warnings.push('Coverage audit response was invalid — skipping coverage repair.');
+  }
+  if (missing && missing.length > 0) {
     const repairRaw = await generator.generateJsonWithDocument(
       buildRepairScenesPrompt(missing),
       inputs.deckPdf
     );
-    const additional = validateReviewScenes(
-      (repairRaw as { scenes?: unknown })?.scenes ?? [],
-      inputs.pageCount
-    );
-    const deduped = filterDuplicateScenes(script.scenes, additional);
-    if (deduped.length > 0) {
-      const scenes = [...script.scenes, ...deduped];
-      if (transcriptText) scenes.sort((a, b) => (a.sourceStart ?? 0) - (b.sourceStart ?? 0));
-      script = { ...script, scenes };
-      const words = countNarrationWords(script.scenes);
-      if (words > WORD_BUDGET) {
-        warnings.push(`After coverage repair narration is ${words} words (budget ${WORD_BUDGET}).`);
+    let additional: Scene[] | null = null;
+    try {
+      additional = validateReviewScenes(
+        (repairRaw as { scenes?: unknown })?.scenes ?? [],
+        inputs.pageCount
+      );
+    } catch {
+      warnings.push('Coverage repair response was invalid — no repair scenes added.');
+    }
+    if (additional) {
+      const deduped = filterDuplicateScenes(script.scenes, additional);
+      if (deduped.length > 0) {
+        const scenes = [...script.scenes, ...deduped];
+        if (transcriptText) scenes.sort((a, b) => (a.sourceStart ?? 0) - (b.sourceStart ?? 0));
+        script = { ...script, scenes };
+        const words = countNarrationWords(script.scenes);
+        if (words > WORD_BUDGET) {
+          warnings.push(`After coverage repair narration is ${words} words (budget ${WORD_BUDGET}).`);
+        }
       }
     }
   }
