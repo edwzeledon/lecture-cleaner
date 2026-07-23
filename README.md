@@ -6,12 +6,19 @@ optionally, a **transcript** (Zoom/YouTube captions — VTT, SRT, TXT, or Whispe
 JSON) and your **notes**, and it produces:
 
 - **`condensed_lecture.mp4`** — a narrated-slides video that reviews what the
-  deck teaches, capped at roughly **20 minutes**. That cap is a hard design
-  budget on narration length (**2,800 words**, about 20 spoken minutes): the
-  script generator writes to the budget, and if the first draft runs long it
-  makes **one** compression pass to tighten wording (never truncating content).
-  Actual runtime can still edge slightly over 20 minutes, and when it does the
-  job records a warning in its progress step rather than dropping material.
+  deck teaches. Pick one of **two speeds** at upload time:
+  - **Quick** (~5–8 min) — a **900-word** narration budget for a fast refresher.
+  - **Standard** (~20 min, the default) — a **2,800-word** narration budget for
+    a fuller review.
+
+  The word budget is a hard design target, not a runtime cap: the script
+  generator writes to the budget, and only if the narration still runs long
+  after generation does it make **one** compression pass to tighten wording
+  (never truncating content). If it is still over afterward, the job records a
+  **warning** rather than dropping material, so actual runtime can edge over the
+  target. Every video opens with a **roadmap** slide that previews the sections
+  and closes with a **key-takeaways checklist**; the embedded video chapters
+  read as a table of contents (`1. Overview — …`, `2. …`).
 - **A Q&A digest** — when (and only when) a transcript is uploaded, student
   questions and the professor's answers are pulled out into a `qa_digest.md`
   text summary with original timestamps. Q&A is **digest-only**: it is never
@@ -29,8 +36,8 @@ narration and anchors each scene to the moment it was taught.
   generated-slide rendering
 - A **`GOOGLE_API_KEY`** (Gemini) in `.env.local` — required for script
   generation. The free tier is enough; a job makes one Files-API deck upload
-  plus 2–4 Gemini generation calls (main + audit always; compression and repair
-  only when needed).
+  plus 3–5 Gemini generation calls (outline + script + audit always; repair and
+  compression only when needed).
 
 See [`docs/SETUP.md`](docs/SETUP.md) for OS-specific install commands and
 troubleshooting.
@@ -55,8 +62,9 @@ pipeline stages to a finished video.
 
 ## About v2 and v3
 
-This is LectureCleaner **v4**: slides in (transcript optional), a ≤20-minute
-narrated review video out. Earlier approaches live in git history:
+This is LectureCleaner **v4**: slides in (transcript optional), a short
+narrated review video out (quick or standard length). Earlier approaches live
+in git history:
 
 - **v3** (transcript-first: transcript required, slides optional, condensed
   narrated-slides video out) predates the slides-first pivot.
