@@ -28,7 +28,9 @@ narration and anchors each scene to the moment it was taught.
 - **python3** with `pip3 install edge-tts pillow` — narration synthesis and
   generated-slide rendering
 - A **`GOOGLE_API_KEY`** (Gemini) in `.env.local` — required for script
-  generation. The free tier is enough; a job makes 3–5 Gemini requests.
+  generation. The free tier is enough; a job makes one Files-API deck upload
+  plus 2–4 Gemini generation calls (main + audit always; compression and repair
+  only when needed).
 
 See [`docs/SETUP.md`](docs/SETUP.md) for OS-specific install commands and
 troubleshooting.
