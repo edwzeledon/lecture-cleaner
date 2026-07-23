@@ -94,3 +94,29 @@ describe('PATCH /api/jobs/[id] resume gate', () => {
     expect(res.status).toBe(409);
   });
 });
+
+describe('POST /api/jobs mode validation', () => {
+  beforeAll(() => {
+    closeDatabase();
+    initializeDatabase();
+  });
+
+  it('rejects an invalid mode with 400', async () => {
+    const form = new FormData();
+    form.append('slides', pdfFile());
+    form.append('mode', 'leisurely');
+    const res = await POST(makeRequest(form));
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/mode/i);
+  });
+
+  it('accepts mode=quick and stores it on the job', async () => {
+    const form = new FormData();
+    form.append('slides', pdfFile());
+    form.append('mode', 'quick');
+    const res = await POST(makeRequest(form));
+    expect(res.status).toBe(201);
+    const { jobId } = await res.json();
+    expect(getJob(jobId)!.mode).toBe('quick');
+  });
+});

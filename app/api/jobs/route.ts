@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAllJobs, toPublicJob } from '@/lib/db';
 import { getOrchestrator } from '@/lib/processing';
-import { AudienceLevel, JobStage } from '@/lib/types';
+import { AudienceLevel, JobStage, ReviewMode } from '@/lib/types';
 
 export async function GET(request: NextRequest) {
   try {
@@ -48,10 +48,16 @@ export async function POST(request: NextRequest) {
     }
     const notes = await filePart(form, 'notes');
 
+    const modeRaw = form.get('mode')?.toString();
+    if (modeRaw && modeRaw !== 'quick' && modeRaw !== 'standard') {
+      return NextResponse.json({ error: "mode must be 'quick' or 'standard'" }, { status: 400 });
+    }
+
     const jobId = await getOrchestrator().startJob({
       slides,
       transcript,
       notes,
+      mode: (modeRaw as ReviewMode) || 'standard',
       lectureContext: {
         courseName: form.get('courseName')?.toString() || undefined,
         lectureTopic: form.get('lectureTopic')?.toString() || undefined,

@@ -39,7 +39,7 @@ export default function HomePage() {
           Lecture<span className="text-[#556B2F]">Cleaner</span>
         </h1>
         <p className="text-sm text-stone-500">
-          Slides in → 20-minute review video out
+          Slides in → short review video out
         </p>
       </header>
 
@@ -63,6 +63,17 @@ export default function HomePage() {
           <div>
             <label htmlFor="notes-input" className="mb-1 block text-sm font-medium">Notes (optional)</label>
             <input id="notes-input" type="file" name="notes" accept=".txt,.md" className="block w-full text-sm" />
+          </div>
+          <div>
+            <span className="mb-1 block text-sm font-medium">Length</span>
+            <div className="flex gap-5 text-sm">
+              <label className="flex items-center gap-2">
+                <input type="radio" name="mode" value="standard" defaultChecked /> Standard (~20 min)
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="radio" name="mode" value="quick" /> Quick (~5–8 min)
+              </label>
+            </div>
           </div>
           <div className="grid grid-cols-2 gap-4">
             <div>
