@@ -101,6 +101,31 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(fs.existsSync(genSlidePath(jobId, 2))).toBe(true);
     // no qa audio was synthesized
     expect(fs.existsSync(path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'audio', 'qa.mp3'))).toBe(false);
+    // v5: chapters are section-aware and read as a table of contents
+    const chaptersTxt = fs.readFileSync(
+      path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'video', 'chapters.txt'), 'utf-8'
+    );
+    expect(chaptersTxt).toContain('1. Overview — Overview');
+    expect(chaptersTxt).toContain('2. Merge sort — Slide 2');
+    expect(chaptersTxt).toContain('3. Key takeaways — If you remember nothing else');
+  }, 180_000);
+
+  it('persists generation warnings on the job row', async () => {
+    const longNarration = Array(3000).fill('word').join(' ');
+    const overBudget = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: longNarration },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
+      ],
+      qa: [],
+    };
+    const orch = new ProcessingOrchestrator({ generator: fakeGenerator(overBudget), tts: fakeTts });
+    const jobId = await orch.prepareJob({ slides: deck(), lectureContext: { audienceLevel: 'undergraduate' } });
+    await orch.processJob(jobId);
+    const job = getJob(jobId)!;
+    expect(job.status).toBe('COMPLETED');
+    expect(job.warnings).toBeDefined();
+    expect(job.warnings!.some((w) => w.includes('budget 2800'))).toBe(true);
   }, 180_000);
 
   it('runs a slides+transcript job to COMPLETED with a Q&A digest', async () => {

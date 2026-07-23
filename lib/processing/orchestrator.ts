@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import {
   createJob, getJob, updateJobProgress, updateJobPaths, updateJobDuration,
-  failJob, completeJob, saveArtifact,
+  failJob, completeJob, saveArtifact, setJobWarnings,
   createSegmentsFromTranscript, getSegments, getSegmentCount,
 } from '@/lib/db';
 import { parseZoomTranscript } from '@/lib/transcript';
@@ -18,13 +18,14 @@ import {
 } from '@/lib/render/video';
 import { getVideoDuration } from '@/lib/ffmpeg';
 import { jobsDataDir, outputsDir } from '@/lib/paths';
-import { Job, JobStage, LectureContext, LectureScript, Scene } from '@/lib/types';
+import { Job, JobStage, LectureContext, LectureScript, ReviewMode, Scene } from '@/lib/types';
 
 export interface JobInputs {
   slides: { name: string; content: Buffer };
   transcript?: { name: string; content: Buffer } | null;
   notes?: { name: string; content: Buffer } | null;
   lectureContext: Partial<LectureContext>;
+  mode?: ReviewMode;
 }
 
 export interface OrchestratorDeps {
@@ -62,7 +63,7 @@ export class ProcessingOrchestrator {
     if (inputs.slides.content.length > MAX_DECK_BYTES) {
       throw new Error('Slide deck exceeds the 32MB limit. Export a smaller PDF and re-upload.');
     }
-    const job = createJob(inputs.slides.name || 'slides.pdf', inputs.lectureContext);
+    const job = createJob(inputs.slides.name || 'slides.pdf', inputs.lectureContext, inputs.mode ?? 'standard');
     const d = this.dirs(job.id);
     for (const dir of Object.values(d)) fs.mkdirSync(dir, { recursive: true });
 
@@ -246,6 +247,7 @@ export class ProcessingOrchestrator {
       mode: job.mode,
     });
     for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
+    if (warnings.length > 0) setJobWarnings(jobId, warnings);
 
     updateJobProgress(jobId, 'SCRIPT_GENERATION', 38, 'Rendering review slides');
     for (let i = 0; i < script.scenes.length; i++) {
@@ -321,6 +323,13 @@ export class ProcessingOrchestrator {
     const chapters: { title: string; start: number; end: number }[] = [];
     let t = 0;
 
+    const sectionIndex = new Map<string, number>();
+    for (const s of script.scenes) {
+      if (s.sectionTitle && !sectionIndex.has(s.sectionTitle)) {
+        sectionIndex.set(s.sectionTitle, sectionIndex.size + 1);
+      }
+    }
+
     for (let i = 0; i < script.scenes.length; i++) {
       const scene = script.scenes[i];
       const png = this.scenePng(jobId, scene, i, slidePngs);
@@ -328,8 +337,9 @@ export class ProcessingOrchestrator {
       const out = path.join(d.video, `scene_${String(i).padStart(3, '0')}.mp4`);
       if (!fs.existsSync(out)) await renderScene(png, audio, out);
       const dur = await getVideoDuration(out);
+      const label = scene.slideTitle ?? (scene.originalSlide ? `Slide ${scene.originalSlide}` : `Part ${i + 1}`);
       chapters.push({
-        title: scene.slideTitle ?? (scene.originalSlide ? `Slide ${scene.originalSlide}` : `Part ${i + 1}`),
+        title: scene.sectionTitle ? `${sectionIndex.get(scene.sectionTitle)}. ${scene.sectionTitle} — ${label}` : label,
         start: t,
         end: t + dur,
       });
