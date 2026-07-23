@@ -6,6 +6,41 @@ export interface MissingTopic {
   sourceEnd?: number;
 }
 
+export interface OutlineSection {
+  title: string;
+  deckPages: [number, number];
+  priority: number;
+  wordAllocation: number;
+}
+
+export interface Outline {
+  sections: OutlineSection[];
+}
+
+/** Structural checks only — allocation-sum vs budget is the caller's warning, not a failure. */
+export function validateOutline(data: unknown, pageCount: number): Outline {
+  if (!isObj(data) || !Array.isArray(data.sections) || data.sections.length === 0) {
+    throw new Error('Invalid outline: sections must be a non-empty array');
+  }
+  const sections = data.sections.map((raw, i): OutlineSection => {
+    if (!isObj(raw)) throw new Error(`Invalid outline: section ${i} is not an object`);
+    const title = str(raw.title, `sections[${i}].title`);
+    const pagesRaw = raw.deckPages;
+    if (!Array.isArray(pagesRaw) || pagesRaw.length !== 2) {
+      throw new Error(`Invalid outline: sections[${i}].deckPages must be [first, last]`);
+    }
+    const first = Math.round(num(pagesRaw[0], `sections[${i}].deckPages[0]`));
+    const last = Math.round(num(pagesRaw[1], `sections[${i}].deckPages[1]`));
+    if (first < 1 || last > pageCount || last < first) {
+      throw new Error(`Invalid outline: sections[${i}].deckPages [${first}, ${last}] outside 1-${pageCount}`);
+    }
+    const wordAllocation = Math.round(num(raw.wordAllocation, `sections[${i}].wordAllocation`));
+    if (wordAllocation < 0) throw new Error(`Invalid outline: sections[${i}].wordAllocation must be >= 0`);
+    return { title, deckPages: [first, last], priority: num(raw.priority ?? 2, `sections[${i}].priority`), wordAllocation };
+  });
+  return { sections };
+}
+
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null;
 }
@@ -51,6 +86,7 @@ export function validateReviewScenes(data: unknown, pageCount: number): Scene[] 
   return data.map((raw, i) => {
     if (!isObj(raw)) throw new Error(`Invalid script: scene ${i} is not an object`);
     const scene: Scene = { narration: str(raw.narration, `scene[${i}].narration`) };
+    scene.sectionTitle = str(raw.sectionTitle, `scene[${i}].sectionTitle`);
 
     if (raw.originalSlide !== undefined && raw.originalSlide !== null) {
       const page = Math.round(num(raw.originalSlide, `scene[${i}].originalSlide`));
@@ -80,5 +116,20 @@ export function validateReviewScript(data: unknown, pageCount: number): LectureS
   if (!isObj(data)) throw new Error('Invalid script: not an object');
   const scenes = validateReviewScenes(data.scenes ?? undefined, pageCount);
   if (scenes.length === 0) throw new Error('Invalid script: scenes must be non-empty');
+  // v5 arc: contiguous sections; roadmap (first) and checklist (last) are generated slides.
+  const seen = new Set<string>();
+  let prev: string | null = null;
+  for (const [i, s] of scenes.entries()) {
+    const t = s.sectionTitle!;
+    if (t !== prev) {
+      if (seen.has(t)) throw new Error(`Invalid script: section "${t}" is not contiguous (scene ${i})`);
+      seen.add(t);
+      prev = t;
+    }
+  }
+  if (!scenes[0].slideTitle) throw new Error('Invalid script: first scene must be a generated roadmap slide');
+  if (!scenes[scenes.length - 1].slideTitle) {
+    throw new Error('Invalid script: last scene must be a generated checklist slide');
+  }
   return { scenes, qa: validateQa(data.qa) };
 }
