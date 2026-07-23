@@ -11,6 +11,8 @@ export type JobStage =
 
 export type AudienceLevel = 'high_school' | 'undergraduate' | 'graduate' | 'professional';
 
+export type ReviewMode = 'quick' | 'standard';
+
 export interface LectureContext {
   courseName?: string;
   lectureTopic?: string;
@@ -33,6 +35,8 @@ export interface Scene {
   sourceEnd?: number;
   slideTitle?: string;      // generated review slide (when originalSlide is absent)
   slideBullets?: string[];
+  /** Topic section this scene belongs to (v5: validator-required; optional in TS for legacy scripts). */
+  sectionTitle?: string;
 }
 
 export interface QaItem {
@@ -54,6 +58,8 @@ export interface Job {
   originalFilename: string;
   originalDuration?: number; // seconds, derived from last transcript segment
   lectureContext: LectureContext;
+  mode: ReviewMode;
+  warnings?: string[];
   transcriptPath?: string;
   slidesPath?: string;
   notesPath?: string;

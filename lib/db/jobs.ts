@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { safeRun, safeGet, safeAll } from './client';
-import { Job, JobStage, LectureContext } from '@/lib/types';
+import { Job, JobStage, LectureContext, ReviewMode } from '@/lib/types';
 
 interface JobRow {
   id: string;
@@ -12,6 +12,8 @@ interface JobRow {
   course_name: string | null;
   lecture_topic: string | null;
   audience_level: string;
+  mode: string;
+  warnings: string | null;
   transcript_path: string | null;
   slides_path: string | null;
   notes_path: string | null;
@@ -27,6 +29,16 @@ interface JobRow {
   completed_at: string | null;
 }
 
+function parseWarnings(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function rowToJob(row: JobRow): Job {
   return {
     id: row.id,
@@ -40,6 +52,8 @@ function rowToJob(row: JobRow): Job {
       lectureTopic: row.lecture_topic ?? undefined,
       audienceLevel: (row.audience_level as Job['lectureContext']['audienceLevel']) || 'undergraduate',
     },
+    mode: (row.mode as ReviewMode) || 'standard',
+    warnings: parseWarnings(row.warnings),
     transcriptPath: row.transcript_path ?? undefined,
     slidesPath: row.slides_path ?? undefined,
     notesPath: row.notes_path ?? undefined,
@@ -56,22 +70,36 @@ function rowToJob(row: JobRow): Job {
   };
 }
 
-export function createJob(originalFilename: string, lectureContext?: Partial<LectureContext>): Job {
+export function createJob(
+  originalFilename: string,
+  lectureContext?: Partial<LectureContext>,
+  mode: ReviewMode = 'standard'
+): Job {
   const id = uuidv4();
   safeRun(
-    `INSERT INTO jobs (id, original_filename, course_name, lecture_topic, audience_level)
-     VALUES (@id, @filename, @course, @topic, @audience)`,
+    `INSERT INTO jobs (id, original_filename, course_name, lecture_topic, audience_level, mode)
+     VALUES (@id, @filename, @course, @topic, @audience, @mode)`,
     {
       id,
       filename: originalFilename,
       course: lectureContext?.courseName ?? null,
       topic: lectureContext?.lectureTopic ?? null,
       audience: lectureContext?.audienceLevel ?? 'undergraduate',
+      mode,
     }
   );
   const job = getJob(id);
   if (!job) throw new Error('Failed to create job');
   return job;
+}
+
+/** Best-effort: a warnings write must never fail a job. */
+export function setJobWarnings(id: string, warnings: string[]): void {
+  try {
+    safeRun('UPDATE jobs SET warnings=@w WHERE id=@id', { id, w: JSON.stringify(warnings) });
+  } catch (err) {
+    console.warn(`[db] failed to persist warnings for ${id}:`, err);
+  }
 }
 
 export function getJob(id: string): Job | null {
@@ -100,6 +128,8 @@ export function toPublicJob(job: Job) {
     updatedAt: job.updatedAt,
     completedAt: job.completedAt,
     lectureContext: job.lectureContext,
+    mode: job.mode,
+    warnings: job.warnings,
   };
 }
 
