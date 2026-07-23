@@ -3,8 +3,9 @@
 ## Overview
 
 v4 regenerates a review instead of cutting a lecture: a slide deck (required)
-plus optional transcript and notes go in; a ≤20-minute narrated review video
-and, when a transcript is present, a Q&A digest come out. No source video is
+plus optional transcript and notes go in; a short narrated review video
+(Quick ~7 min or Standard ~20 min, chosen per job) and, when a transcript is
+present, a Q&A digest come out. No source video is
 required or produced. The full design rationale lives in the design spec under
 `docs/superpowers/specs/` (local planning documents, not committed to the
 repo) — this document covers the pipeline as built.
