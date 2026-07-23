@@ -7,8 +7,8 @@ JSON) and your **notes**, and it produces:
 
 - **`condensed_lecture.mp4`** — a narrated-slides video that reviews what the
   deck teaches. Pick one of **two speeds** at upload time:
-  - **Quick** (~5–8 min) — a **900-word** narration budget for a fast refresher.
-  - **Standard** (~20 min, the default) — a **2,800-word** narration budget for
+  - **Quick** (~5–8 min) — a **780-word** narration budget for a fast refresher.
+  - **Standard** (~20 min, the default) — a **2,450-word** narration budget for
     a fuller review.
 
   The word budget is a hard design target, not a runtime cap: the script

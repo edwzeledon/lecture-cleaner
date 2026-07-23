@@ -60,6 +60,7 @@ function narrationSimilarity(a: Scene, b: Scene): number {
 
 function isDuplicate(candidate: Scene, other: Scene): boolean {
   return (
+    (candidate.originalSlide !== undefined && candidate.originalSlide === other.originalSlide) ||
     rangeOverlapFraction(candidate, other) > OVERLAP_THRESHOLD ||
     narrationSimilarity(candidate, other) > SIMILARITY_THRESHOLD
   );
@@ -67,10 +68,11 @@ function isDuplicate(candidate: Scene, other: Scene): boolean {
 
 /**
  * Drop repair scenes that duplicate an existing scene or an already-accepted
- * repair scene. Duplicate = source-range overlap > 50% of the shorter range OR
- * narration Jaccard similarity > 0.6. Genuinely-new scenes are kept, preserving
- * the conservative-content principle (only remove restatements, never new
- * teaching content).
+ * repair scene. Duplicate = both scenes share the same `originalSlide` (same
+ * deck page already covered) OR source-range overlap > 50% of the shorter
+ * range OR narration Jaccard similarity > 0.6. Genuinely-new scenes are kept,
+ * preserving the conservative-content principle (only remove restatements,
+ * never new teaching content).
  */
 export function filterDuplicateScenes(existing: Scene[], additional: Scene[]): Scene[] {
   const accepted: Scene[] = [];
