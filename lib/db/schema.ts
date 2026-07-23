@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 export function getDatabasePath(): string {
   return process.env.DB_PATH || path.join(process.cwd(), 'data', 'lecture-cleaner.db');
@@ -16,11 +16,16 @@ export function initializeDatabase(): Database.Database {
   db.pragma('foreign_keys = ON');
 
   const version = db.pragma('user_version', { simple: true }) as number;
-  if (existed && version !== SCHEMA_VERSION) {
+  if (existed && version === 3) {
+    // v5 additive migration: no data rewrite.
+    db.exec(`ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard';`);
+    db.exec(`ALTER TABLE jobs ADD COLUMN warnings TEXT;`);
+    db.pragma(`user_version = ${SCHEMA_VERSION}`);
+  } else if (existed && version !== SCHEMA_VERSION) {
     db.close();
     throw new Error(
       `Database schema is v${version}, expected v${SCHEMA_VERSION}. ` +
-        `This is a v3 breaking change — run: npm run db:reset`
+        `Run: npm run db:reset`
     );
   }
 
@@ -35,6 +40,8 @@ export function initializeDatabase(): Database.Database {
       course_name TEXT,
       lecture_topic TEXT,
       audience_level TEXT NOT NULL DEFAULT 'undergraduate',
+      mode TEXT NOT NULL DEFAULT 'standard',
+      warnings TEXT,
       transcript_path TEXT,
       slides_path TEXT,
       notes_path TEXT,
