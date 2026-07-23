@@ -211,7 +211,7 @@ describe('generateReviewScript', () => {
   });
 
   it('uses the quick budget in quick mode', async () => {
-    const narration = Array(1200).fill('word').join(' '); // > 900, < 2800
+    const narration = Array(1200).fill('word').join(' '); // > 780, < 2450
     const overQuick = {
       scenes: [
         { sectionTitle: 'Overview', slideTitle: 'O', narration },
@@ -222,7 +222,7 @@ describe('generateReviewScript', () => {
     const gen = fake({ script: overQuick, compressed: overQuick });
     const { warnings } = await generateReviewScript(gen, { ...INPUTS, mode: 'quick' });
     expect(gen.calls.filter((c) => c.kind === 'text')).toHaveLength(1); // compression fired for quick
-    expect(warnings.some((w) => w.includes('budget 900'))).toBe(true);
+    expect(warnings.some((w) => w.includes('budget 780'))).toBe(true);
   });
 
   it('repairs missing topics through the dedup filter', async () => {
@@ -354,6 +354,24 @@ describe('filterDuplicateScenes with optional source ranges', () => {
     const existing: Scene = { sectionTitle: 'A', originalSlide: 1, narration: 'Bubble sort compares adjacent elements and swaps them.' };
     const candidate: Scene = { sectionTitle: 'A', slideTitle: 'X', narration: 'Merge sort splits arrays and combines sorted halves recursively.' };
     expect(filterDuplicateScenes([existing], [candidate])).toHaveLength(1);
+  });
+
+  it('drops a repair scene sharing originalSlide with an existing scene, even with completely different narration', () => {
+    const existing: Scene = { sectionTitle: 'A', originalSlide: 11, narration: 'The deck page discusses caching layers and eviction policy.' };
+    const repair: Scene = { sectionTitle: 'A', originalSlide: 11, narration: 'Totally unrelated words about giraffes and volcanoes.' };
+    expect(filterDuplicateScenes([existing], [repair])).toHaveLength(0);
+  });
+
+  it('keeps a repair scene with a different originalSlide and different narration', () => {
+    const existing: Scene = { sectionTitle: 'A', originalSlide: 11, narration: 'The deck page discusses caching layers and eviction policy.' };
+    const repair: Scene = { sectionTitle: 'A', originalSlide: 12, narration: 'Totally unrelated words about giraffes and volcanoes.' };
+    expect(filterDuplicateScenes([existing], [repair])).toHaveLength(1);
+  });
+
+  it('leaves two generated scenes without originalSlide unaffected by the same-slide arm (kept when textually distinct)', () => {
+    const existing: Scene = { sectionTitle: 'A', slideTitle: 'L', narration: 'Latency is the delay before data arrives.' };
+    const fresh: Scene = { sectionTitle: 'A', slideTitle: 'T', narration: 'Throughput measures completed operations per unit time.' };
+    expect(filterDuplicateScenes([existing], [fresh])).toHaveLength(1);
   });
 });
 

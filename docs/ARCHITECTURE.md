@@ -33,7 +33,7 @@ through the Gemini **Files API**, and the same uploaded file is referenced by
 every document call via a per-`Buffer` cache inside `GeminiClient` (a fresh
 client per job means no cross-job staleness). Gemini SEES each deck page, not
 just its extracted text. The narration word budget comes from the job's **mode**
-— `WORD_BUDGETS` is `{ quick: 900, standard: 2800 }` (`lib/gemini/prompts.ts`).
+— `WORD_BUDGETS` is `{ quick: 780, standard: 2450 }` (`lib/gemini/prompts.ts`).
 
 The flow (`lib/script/generate.ts → generateReviewScript`) — always the outline,
 script, and audit calls; the repair and compression calls only when needed:
