@@ -20,42 +20,57 @@ UPLOADED ──▶ PARSING_INPUTS ──▶ SCRIPT_GENERATION ──▶ AUDIO_SY
 |-------|--------------|----------------|
 | `UPLOADED` | Input files (slides, optional transcript/notes) are saved and the job row is created. The deck is capped at 32MB up front. | `slides.pdf`/`.pptx`, optional `transcript.*`, `notes.txt` under `data/jobs/<id>/inputs/` |
 | `PARSING_INPUTS` | Poppler renders each deck page to a PNG and extracts slide text; the deck is capped at 100 pages. If a transcript was uploaded it is parsed into segments (`lib/transcript`) and stored in the `segments` table. | `slide-*.png`, `slide_texts.json`, optional `segments` rows |
-| `SCRIPT_GENERATION` | One primary multimodal Gemini call over the deck (+ optional transcript/notes) produces `script.json`: prioritized review scenes under the word budget, plus a `qa` list (only kept when a transcript was uploaded). Up to three follow-up calls handle compression retry (if over word budget), audit (exam-critical omissions), and repair (new scenes for missing topics, de-duplicated). Generated scenes are rendered to clean PNGs (Pillow). | `script.json`, `gen-*.png` |
+| `SCRIPT_GENERATION` | Outline-first, multimodal over the deck (+ optional transcript/notes): an **outline** call plans topic sections and per-section word allocations, then a **script** call writes the arc-structured `script.json` (roadmap first, body sections, key-takeaways checklist last) under the mode's word budget, plus a `qa` list (only kept when a transcript was uploaded). An **audit** call lists exam-critical omissions; if any, a **repair** call writes new scenes that are de-duplicated and inserted into their body section. A post-repair word count triggers **at most one compression** call if still over budget. Generated scenes are rendered to clean PNGs (Pillow). | `script.json`, `gen-*.png` |
 | `AUDIO_SYNTHESIS` | Each scene's narration is synthesized to a separate MP3 via edge-tts (`en-US-AndrewMultilingualNeural`), one file per scene so failures are cheap to retry. Q&A is never narrated. | `scene_NNN.mp3` |
 | `VIDEO_RENDER` | Each scene's slide PNG + audio is composed into a clip with ffmpeg, clips are concatenated, and chapter markers are embedded. Output duration is validated against the sum of scene audio durations before the job is marked complete. A `qa_digest.md` is written when there were any questions. | `public/outputs/<id>/condensed_lecture.mp4`, optional `qa_digest.md` |
 | `COMPLETED` / `FAILED` | Terminal states. `FAILED` records `errorStage` and `errorMessage`; a resume/retry re-enters `processJob` and re-runs only incomplete stages. | — |
 
 ## SCRIPT_GENERATION in detail
 
-The heart of v4 is one primary multimodal Gemini call, plus up to three
-follow-ups (compression, audit, repair). The deck PDF is uploaded **once per
-job** through the Gemini **Files API**, and the same uploaded file is referenced
-by all document calls via a per-`Buffer` cache inside `GeminiClient` (a fresh
+Generation is **outline-first**: a planning call decides the section structure
+before any narration is written. The deck PDF is uploaded **once per job**
+through the Gemini **Files API**, and the same uploaded file is referenced by
+every document call via a per-`Buffer` cache inside `GeminiClient` (a fresh
 client per job means no cross-job staleness). Gemini SEES each deck page, not
-just its extracted text.
+just its extracted text. The narration word budget comes from the job's **mode**
+— `WORD_BUDGETS` is `{ quick: 900, standard: 2800 }` (`lib/gemini/prompts.ts`).
 
-The flow (`lib/script/generate.ts → generateReviewScript`):
+The flow (`lib/script/generate.ts → generateReviewScript`) — always the outline,
+script, and audit calls; the repair and compression calls only when needed:
 
-1. **Main call** — `generateJsonWithDocument` sends the deck plus a prompt built
-   from the lecture context, page count, and (optional) transcript/notes, and
-   returns prioritized review scenes. If no transcript was uploaded, any `qa`
-   the model volunteers is discarded (Q&A is a transcript-only feature).
-2. **Compression retry** — a deterministic word count checks the total narration
-   against `WORD_BUDGET` (**2,800 words**, ~20 spoken minutes). If it's over, one
-   compression call rewrites the script to tighten wording only. If it's still
-   over afterward, the job records a **warning** in its progress step — narration
-   is never truncated.
-3. **Audit + repair** — an audit call lists exam-critical concepts missing from
-   the draft; if any, a repair call writes new scenes for them, which pass
-   through `filterDuplicateScenes` (source-range overlap > 50% of the shorter
-   range OR narration Jaccard similarity > 0.6) so only genuinely-new teaching
-   content is appended. With a transcript, the merged scenes are re-sorted by
-   `sourceStart`.
+1. **Outline** — `generateJsonWithDocument` returns 3–8 topic sections in
+   teaching order, each with a deck page range, a priority, and a `wordAllocation`.
+   `validateOutline` checks structure only (each `deckPages` within `1..pageCount`,
+   `wordAllocation >= 0`); if the allocations sum to more than **1.25×** the
+   budget the caller records a warning, but an over-allocation is never a failure.
+2. **Script** — a second `generateJsonWithDocument` call writes the arc-structured
+   scenes following the approved outline: a **roadmap** scene first (generated
+   "Overview" slide), the body sections in outline order, and a **key-takeaways
+   checklist** scene last. If no transcript was uploaded, any `qa` the model
+   volunteers is discarded (Q&A is a transcript-only feature).
+3. **Audit → repair** — an audit call lists exam-critical concepts entirely
+   absent from the draft. If any, a repair call writes new scenes constrained to
+   the existing **body** sections (never the roadmap/checklist). Repair scenes
+   pass through `filterDuplicateScenes` (source-range overlap > 50% of the
+   shorter range OR narration Jaccard similarity > 0.6) so only genuinely-new
+   teaching content survives, then `insertRepairScenes` appends each to the end
+   of its section, ordered by `originalSlide` (scenes with no page number sort
+   last). A malformed audit or repair response degrades to a warning and is
+   skipped — it never fails the job.
+4. **Post-repair budget check** — a deterministic word count of the final scene
+   set. Only if it exceeds the budget does one compression call rewrite the
+   script to tighten wording (and its result is kept only if it is actually
+   shorter). If narration is still over budget afterward, the job records a
+   **warning** — narration is never truncated.
 
 ## Scene model
 
-Each scene shows exactly one image and plays one narration:
+Each scene shows exactly one image and plays one narration, and belongs to a
+named section:
 
+- **`sectionTitle`** — required on every scene (`validateReviewScenes` throws if
+  missing). It groups scenes into the topic sections planned by the outline and
+  drives the video's chapter labels.
 - **`originalSlide`** — a deck page number, shown **verbatim**. Chosen only for
   genuinely high-value visuals (a diagram/chart worth seeing as-authored). The
   page number is validated against the rendered deck (`1..pageCount`).
@@ -66,11 +81,28 @@ A scene must carry at least one of `originalSlide` or a generated-slide spec
 (`slideTitle`); the schema requires at least one, never neither. The prompt
 instructs the model to use "never both" (preferring `originalSlide` for must-see
 deck visuals), but if the model sets both, `originalSlide` wins at render time.
-Deck pages keep poppler's zero-padded
-`slide-NN.png` names (lexical sort == page order); generated slides are written
-as `gen-NNN.png` (padded scene index) and are deliberately excluded from the
-deck-page glob. When a transcript is present, scenes also carry `sourceStart`/
-`sourceEnd` timestamps anchoring them to the original delivery.
+
+Beyond the per-scene checks, `validateReviewScript` enforces the review **arc**
+across the whole script: sections must be **contiguous** (a section title, once
+left, may not reappear later — throws otherwise), the **first** scene must be a
+generated slide (has `slideTitle`, so it can serve as the roadmap), and the
+**last** scene must be a generated slide (the key-takeaways checklist). The
+validator checks these structural properties; the roadmap/checklist *wording* is
+what the script prompt asks the model to produce.
+
+Deck pages keep poppler's zero-padded `slide-NN.png` names (lexical sort == page
+order); generated slides are written as `gen-NNN.png` (padded scene index) and
+are deliberately excluded from the deck-page glob. When a transcript is present,
+scenes also carry `sourceStart`/`sourceEnd` timestamps anchoring them to the
+original delivery.
+
+## Video chapters
+
+Each scene becomes one embedded chapter. Chapter titles are prefixed with a
+1-based section number so the chapter list reads as a table of contents —
+`` `${n}. ${sectionTitle} — ${label}` `` (e.g. `1. Overview — …`,
+`2. Bubble Sort — …`), where `label` is the scene's `slideTitle`, or
+`Slide N` for an `originalSlide` scene (`orchestrator.ts → runVideoRender`).
 
 ## Conservative-content principle
 
@@ -87,11 +119,11 @@ dropped, and the word-budget overflow degrades to a warning, never truncation.
 | `lib/paths.ts` | Central derivation of the job data root (`data/jobs/`) and outputs root (`public/outputs/`), both env-overridable for tests. |
 | `lib/transcript.ts` | Parses VTT/SRT/Whisper-JSON/timestamped-TXT transcripts into normalized `TranscriptSegment[]`, with caption dedup for overlapping/repeated cues. |
 | `lib/slides/` | `pdf.ts` — poppler wrapper (`pdftoppm`/`pdftotext`) for slide PDFs, plus PPTX→PDF conversion via LibreOffice. `generate.ts` — Pillow-based generated review-slide rendering (title + bullets → `gen-NNN.png`). |
-| `lib/script/` | `generate.ts` — builds the Gemini prompt from deck/transcript/notes and drives the compression retry and audit/repair passes (`filterDuplicateScenes`). `schema.ts` — validates the shape of `script.json` (scenes + qa), requiring at least one of `originalSlide` or generated-slide spec per scene. |
+| `lib/script/` | `generate.ts` — drives the outline → script → audit → repair → post-repair-compression flow (`filterDuplicateScenes`, `insertRepairScenes`). `schema.ts` — validates the outline (`validateOutline`) and `script.json` (scenes + qa): every scene needs a `sectionTitle` and at least one of `originalSlide`/generated-slide spec, and the whole script must have contiguous sections with a generated first (roadmap) and last (checklist) scene. |
 | `lib/tts/` | `TtsEngine` interface (`types.ts`) so the narration engine is swappable; `edgeTts.ts` is the current implementation (edge-tts CLI, Andrew multilingual voice). |
 | `lib/render/video.ts` | ffmpeg composition: still-image + audio → scene clip, scene concatenation, chapter-metadata embedding, and output-duration validation. |
 | `lib/processing/orchestrator.ts` | The state machine: runs the four stages in order, skips a stage if its output artifact already exists (resume), and fails a job with its current stage recorded. |
-| `lib/db/` | SQLite persistence (`better-sqlite3`): jobs, segments, checksummed artifacts; cascade deletes; schema-version guard (`npm run db:reset` on mismatch). |
+| `lib/db/` | SQLite persistence (`better-sqlite3`): jobs, segments, checksummed artifacts; cascade deletes; **schema v4** (`schema.ts`). A pre-existing **v3** database migrates automatically on first run — an additive `ALTER TABLE` adds the `mode` and `warnings` columns, no data rewrite; any other version mismatch still errors with `npm run db:reset`. `jobs.ts` persists `warnings` (JSON, best-effort via `setJobWarnings`) and exposes `mode`/`warnings` through `toPublicJob`. |
 | `lib/gemini/` | `client.ts` — Gemini API wrapper (`@google/genai`) with retry/backoff, JSON-mode parsing, and the Files-API deck upload/cache (model overridable via `GEMINI_MODEL`, default `gemini-2.5-flash`). `prompts.ts` — system prompt and the generation/audit/repair/compression prompts. |
 
 ## Resume semantics
@@ -125,13 +157,16 @@ stage.
 ## API surface
 
 `POST /api/jobs` requires a `slides` file part (PDF or PPTX); `transcript` and
-`notes` are optional. It creates the job and starts processing, returning
+`notes` are optional. It also accepts an optional `mode` field (`quick` or
+`standard`; anything else is a 400, and an omitted/empty value defaults to
+`standard`). It creates the job and starts processing, returning
 `{ jobId, status: "UPLOADED" }`. `GET /api/jobs` returns `{ jobs: PublicJob[] }`
 with only job metadata; `GET /api/jobs/[id]` returns
 `{ job: PublicJob, outputUrl, qaDigestUrl }`, where `PublicJob` is an
 allowlisted projection of the `jobs` row (`id`, `status`, `progress`,
 `currentStep`, `originalFilename`, durations, error fields, timestamps,
-`lectureContext`) via `toPublicJob`. The sibling `qaDigestUrl` is non-null only
+`lectureContext`, `mode`, and `warnings` — the persisted warning strings, or
+`undefined` when none) via `toPublicJob`. The sibling `qaDigestUrl` is non-null only
 when the job is `COMPLETED` and produced a digest (transcript present). Server-side
 filesystem paths (`slidesPath`, `scriptPath`, `outputPath`, `qaDigestPath`)
 are never exposed to the client; the finished video and digest are served from

@@ -98,6 +98,10 @@ schema is created on next request. Existing job files under `data/jobs/` and
 `public/outputs/` are not touched by this command — remove them by hand if you
 want a fully clean slate.
 
+A database from an earlier v3 install migrates automatically on first run — no
+reset needed: v5 adds the `mode` and `warnings` columns via an additive
+`ALTER TABLE`, leaving existing job rows intact.
+
 ## Usage
 
 1. Upload a slide deck (PDF, or PPTX with LibreOffice installed) — required.
