@@ -1,11 +1,12 @@
-# LectureCleaner v3 — Setup Guide
+# LectureCleaner v4 — Setup Guide
 
 ## Overview
 
-LectureCleaner v3 turns a transcript (plus optional slides and notes) into a
-condensed, narrated-slides video with student Q&A split into its own chapter.
-It's local-first: everything runs on your machine except calls to the Gemini
-API (script generation) and Microsoft's edge-tts service (narration).
+LectureCleaner v4 turns a slide deck (plus an optional transcript and notes)
+into a short, narrated review video, capped at roughly 20 minutes of narration,
+with student Q&A written to a separate text digest when a transcript is
+provided. It's local-first: everything runs on your machine except calls to the
+Gemini API (script generation) and Microsoft's edge-tts service (narration).
 
 ## Prerequisites
 
@@ -14,13 +15,16 @@ API (script generation) and Microsoft's edge-tts service (narration).
 - **poppler** (`pdftoppm`, `pdftotext`) — renders slide PDFs to PNGs and
   extracts slide text
 - **python3** with the `edge-tts` and `pillow` packages — narration synthesis
-  and fallback slide generation when no deck is uploaded
+  and generated review-slide rendering
 - **LibreOffice** (optional) — only needed if you want to upload `.pptx`
   slide decks directly; `soffice --convert-to pdf` converts them to PDF
   before the normal PDF pipeline runs. Without it, PPTX uploads are rejected
   with a message asking for a PDF instead.
 - A **Gemini API key** — required for script generation (there is no
-  heuristic fallback in v3; Gemini is the only script generator)
+  heuristic fallback; Gemini is the only script generator)
+
+Uploaded decks are capped at **32MB** and **100 pages**; larger decks are
+rejected with a clear message so you can split or re-export them.
 
 ## Installation
 
@@ -68,8 +72,8 @@ Edit `.env.local`:
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `GOOGLE_API_KEY` | Yes | — | Gemini API key for script generation. Get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). |
-| `GEMINI_MODEL` | No | `gemini-2.5-flash` | Overrides the Gemini model used for script generation and the coverage self-check. |
+| `GOOGLE_API_KEY` | Yes | — | Gemini API key for script generation. Get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). The free tier is enough; a job makes 3–5 requests. |
+| `GEMINI_MODEL` | No | `gemini-2.5-flash` | Overrides the Gemini model used for script generation, the coverage audit, and the repair pass. |
 | `PYTHON` | No | `python3` | Python executable path, if not on `PATH`. |
 
 ### 5. Start the app
@@ -82,29 +86,28 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ## Resetting the database
 
-v3's schema is a breaking change from v2 (new job stages, new columns,
-`segments` dropped its classification columns). If you have an old v2
-database, or the app reports a schema-version mismatch on startup, reset it:
+If the app reports a schema-version mismatch on startup, or you want a clean
+slate, reset the database:
 
 ```bash
 npm run db:reset
 ```
 
 This deletes `data/lecture-cleaner.db` and restarts the dev server; a fresh
-v3 schema is created on next request. Existing job files under
-`data/jobs/` and `public/outputs/` are not touched by this command — remove
-them by hand if you want a fully clean slate.
+schema is created on next request. Existing job files under `data/jobs/` and
+`public/outputs/` are not touched by this command — remove them by hand if you
+want a fully clean slate.
 
 ## Usage
 
-1. Upload a transcript (VTT, SRT, TXT, or Whisper JSON) — required.
-2. Optionally upload slides (PDF, or PPTX with LibreOffice installed) and
-   notes.
+1. Upload a slide deck (PDF, or PPTX with LibreOffice installed) — required.
+2. Optionally upload a transcript (VTT, SRT, TXT, or Whisper JSON) and notes.
+   A transcript sharpens the narration and is what produces the Q&A digest.
 3. Fill in course name, topic, and audience level (all optional, but they
    sharpen the generated script).
 4. Submit — the job runs automatically through all four stages with no
    review step. The results page polls progress and shows the finished
-   video plus the Q&A digest when done.
+   video plus the Q&A digest (if a transcript was uploaded) when done.
 
 ## Troubleshooting: `/api/health`
 
@@ -120,10 +123,13 @@ per-service breakdown. The four checks that map to install steps above:
 | `gemini` | `GOOGLE_API_KEY` unset or still the placeholder value | Set a real key in `.env.local` and restart `npm run dev` |
 
 Other things worth checking if a job fails partway through:
-- **"Could not parse transcript"** — the file isn't recognizable VTT/SRT/JSON;
-  check it opens as plain text and has real timestamp lines.
+- **"A slide deck (PDF or PPTX) is required"** — every job needs a deck; the
+  transcript is optional.
 - **"Slide PDF rendered zero pages"** — the uploaded PDF is empty or corrupt;
   re-export it.
+- **"Could not parse transcript"** — the transcript isn't recognizable
+  VTT/SRT/JSON/timestamped TXT; check it opens as plain text with real
+  timestamp lines.
 - **Database schema mismatch on startup** — run `npm run db:reset` (see
   above).
 - Processing logs (including Gemini retries and ffmpeg output) print to the
