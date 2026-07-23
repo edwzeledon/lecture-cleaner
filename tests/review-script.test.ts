@@ -1,17 +1,28 @@
 import { describe, it, expect } from 'vitest';
-import { generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript } from '@/lib/script/generate';
-import { validateReviewScript, validateReviewScenes } from '@/lib/script/schema';
-import { WORD_BUDGET } from '@/lib/gemini/prompts';
+import {
+  generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes,
+} from '@/lib/script/generate';
+import { validateReviewScript, validateReviewScenes, validateOutline } from '@/lib/script/schema';
+import { WORD_BUDGETS } from '@/lib/gemini/prompts';
 import { JsonGenerator } from '@/lib/gemini';
 import { Scene } from '@/lib/types';
 
 const PAGES = 5;
-const PDF = Buffer.from('%PDF-fake'); // never parsed by fakes
+const PDF = Buffer.from('%PDF-fake');
+
+const OUTLINE = {
+  sections: [
+    { title: 'Layers', deckPages: [1, 3], priority: 1, wordAllocation: 400 },
+    { title: 'Performance', deckPages: [4, 5], priority: 2, wordAllocation: 400 },
+  ],
+};
 
 const REVIEW_SCRIPT = {
   scenes: [
-    { originalSlide: 2, narration: 'This architecture diagram shows the three layers.', sourceStart: 10, sourceEnd: 60 },
-    { slideTitle: 'Key Definitions', slideBullets: ['latency', 'throughput'], narration: 'Latency is delay; throughput is volume per second.', sourceStart: 60, sourceEnd: 120 },
+    { sectionTitle: 'Overview', slideTitle: 'Overview', slideBullets: ['Layers', 'Performance'], narration: 'This review covers the system layers, then latency and throughput.' },
+    { sectionTitle: 'Layers', originalSlide: 2, narration: 'This architecture diagram shows the three layers.', sourceStart: 10, sourceEnd: 60 },
+    { sectionTitle: 'Performance', slideTitle: 'Key Definitions', slideBullets: ['latency', 'throughput'], narration: 'Latency is delay; throughput is volume per second.', sourceStart: 60, sourceEnd: 120 },
+    { sectionTitle: 'Key takeaways', slideTitle: 'If you remember nothing else', slideBullets: ['Latency = delay'], narration: 'Remember: latency is delay and throughput is rate.' },
   ],
   qa: [{ question: 'Is latency the same as lag?', answer: 'Colloquially yes.', timestamp: 90 }],
 };
@@ -21,6 +32,7 @@ interface FakeOpts {
   repairScenes?: object[];
   script?: object;
   compressed?: object;
+  outline?: object;
 }
 
 function fake(opts: FakeOpts = {}): JsonGenerator & { calls: { kind: 'doc' | 'text'; prompt: string }[] } {
@@ -36,6 +48,7 @@ function fake(opts: FakeOpts = {}): JsonGenerator & { calls: { kind: 'doc' | 'te
       calls.push({ kind: 'doc', prompt });
       if (prompt.startsWith('The review script is missing')) return { scenes: opts.repairScenes ?? [] };
       if (prompt.includes('missingTopics')) return { missingTopics: opts.missing ?? [] };
+      if (prompt.startsWith('Plan a review-video OUTLINE')) return opts.outline ?? OUTLINE;
       return opts.script ?? REVIEW_SCRIPT;
     },
   };
@@ -45,38 +58,94 @@ const INPUTS = {
   context: { audienceLevel: 'undergraduate' as const },
   deckPdf: PDF,
   pageCount: PAGES,
-  segments: [
-    { speaker: 'Professor', start: 0, end: 120, text: 'Layers, latency, throughput.' },
-  ],
+  segments: [{ speaker: 'Professor', start: 0, end: 120, text: 'Layers, latency, throughput.' }],
   notesText: null,
+  mode: 'standard' as const,
 };
 
 describe('validateReviewScript', () => {
   it('accepts originalSlide scenes and generated-spec scenes', () => {
     const script = validateReviewScript(REVIEW_SCRIPT, PAGES);
-    expect(script.scenes).toHaveLength(2);
-    expect(script.scenes[0].originalSlide).toBe(2);
-    expect(script.scenes[1].slideTitle).toBe('Key Definitions');
+    expect(script.scenes).toHaveLength(4);
+    expect(script.scenes[1].originalSlide).toBe(2);
+    expect(script.scenes[2].slideTitle).toBe('Key Definitions');
   });
 
   it('rejects originalSlide outside 1..pageCount', () => {
-    const bad = { scenes: [{ originalSlide: 9, narration: 'x', }], qa: [] };
+    const bad = { scenes: [{ sectionTitle: 'A', slideTitle: 'T', narration: 'x' }, { sectionTitle: 'A', originalSlide: 9, narration: 'x' }], qa: [] };
     expect(() => validateReviewScript(bad, PAGES)).toThrow(/originalSlide/i);
   });
 
   it('rejects a scene with neither originalSlide nor slideTitle', () => {
-    const bad = { scenes: [{ narration: 'floating narration' }], qa: [] };
+    const bad = { scenes: [{ sectionTitle: 'A', narration: 'floating narration' }], qa: [] };
     expect(() => validateReviewScript(bad, PAGES)).toThrow(/slideTitle|originalSlide/i);
   });
 
   it('rejects sourceEnd < sourceStart when both present', () => {
-    const bad = { scenes: [{ originalSlide: 1, narration: 'x', sourceStart: 50, sourceEnd: 10 }], qa: [] };
+    const bad = { scenes: [{ sectionTitle: 'A', slideTitle: 'T', narration: 'x', sourceStart: 50, sourceEnd: 10 }], qa: [] };
     expect(() => validateReviewScript(bad, PAGES)).toThrow(/sourceEnd/i);
   });
 
   it('defaults qa to [] when missing', () => {
-    const script = validateReviewScript({ scenes: [{ originalSlide: 1, narration: 'x' }] }, PAGES);
+    const script = validateReviewScript({ scenes: [{ sectionTitle: 'A', slideTitle: 'T', narration: 'x' }] }, PAGES);
     expect(script.qa).toEqual([]);
+  });
+
+  it('rejects a scene without sectionTitle', () => {
+    const bad = { scenes: [{ sectionTitle: 'A', slideTitle: 'T', narration: 'x' }, { originalSlide: 1, narration: 'y' }], qa: [] };
+    expect(() => validateReviewScript(bad, PAGES)).toThrow(/sectionTitle/i);
+  });
+
+  it('rejects non-contiguous sections', () => {
+    const bad = {
+      scenes: [
+        { sectionTitle: 'A', slideTitle: 'T', narration: 'x' },
+        { sectionTitle: 'B', slideTitle: 'T', narration: 'y' },
+        { sectionTitle: 'A', slideTitle: 'T', narration: 'z' },
+      ],
+      qa: [],
+    };
+    expect(() => validateReviewScript(bad, PAGES)).toThrow(/contiguous/i);
+  });
+
+  it('rejects a script whose first or last scene is an original deck page', () => {
+    const bad = { scenes: [{ sectionTitle: 'A', originalSlide: 1, narration: 'x' }], qa: [] };
+    expect(() => validateReviewScript(bad, PAGES)).toThrow(/roadmap/i);
+  });
+});
+
+describe('validateOutline', () => {
+  it('accepts a valid outline', () => {
+    const outline = validateOutline(OUTLINE, PAGES);
+    expect(outline.sections).toHaveLength(2);
+    expect(outline.sections[0].deckPages).toEqual([1, 3]);
+  });
+
+  it('throws when sections is empty', () => {
+    expect(() => validateOutline({ sections: [] }, PAGES)).toThrow(/outline/i);
+  });
+
+  it('throws when a page range falls outside 1..pageCount', () => {
+    const bad = { sections: [{ title: 'X', deckPages: [1, 99], priority: 1, wordAllocation: 100 }] };
+    expect(() => validateOutline(bad, PAGES)).toThrow(/deckPages/i);
+  });
+});
+
+describe('insertRepairScenes', () => {
+  it('inserts repairs at the end of their section ordered by originalSlide (missing last)', () => {
+    const scenes: Scene[] = [
+      { sectionTitle: 'Overview', slideTitle: 'O', narration: 'a' },
+      { sectionTitle: 'Layers', originalSlide: 1, narration: 'b' },
+      { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'c' },
+    ];
+    const repairs: Scene[] = [
+      { sectionTitle: 'Layers', slideTitle: 'R2', narration: 'no slide' },
+      { sectionTitle: 'Layers', originalSlide: 3, narration: 'slide 3' },
+    ];
+    const result = insertRepairScenes(scenes, repairs);
+    const narrations = result.map((s) => s.narration);
+    // repairs land right after the last Layers scene, sorted by originalSlide (3 before missing)
+    expect(narrations).toEqual(['a', 'b', 'slide 3', 'no slide', 'c']);
   });
 });
 
@@ -84,10 +153,11 @@ describe('generateReviewScript', () => {
   it('returns the validated script and no warnings on the happy path', async () => {
     const gen = fake();
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
-    expect(script.scenes).toHaveLength(2);
+    expect(script.scenes).toHaveLength(4);
+    expect(script.scenes[1].originalSlide).toBe(2);
     expect(warnings).toEqual([]);
-    // main call + audit call, both with the document; no compression, no repair
-    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc']);
+    // outline call, script call, audit call — all with the document; no compression, no repair
+    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc']);
   });
 
   it('drops qa when no transcript was provided', async () => {
@@ -96,51 +166,140 @@ describe('generateReviewScript', () => {
     expect(script.qa).toEqual([]);
   });
 
+  it('fails the stage when the outline is structurally invalid', async () => {
+    const gen = fake({ outline: { sections: [] } });
+    await expect(generateReviewScript(gen, INPUTS)).rejects.toThrow(/outline/i);
+  });
+
   it('runs one compression retry when over budget, then warns if still over', async () => {
-    const longNarration = Array(WORD_BUDGET + 200).fill('word').join(' ');
-    const overBudget = { scenes: [{ originalSlide: 1, narration: longNarration }], qa: [] };
+    const longNarration = Array(WORD_BUDGETS.standard + 200).fill('word').join(' ');
+    const overBudget = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: longNarration },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
+      ],
+      qa: [],
+    };
     const gen = fake({ script: overBudget, compressed: overBudget });
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(gen.calls.filter((c) => c.kind === 'text')).toHaveLength(1); // exactly one compression call
     expect(warnings.length).toBeGreaterThan(0);
-    expect(warnings[0]).toMatch(/budget/i);
-    expect(countNarrationWords(script.scenes)).toBeGreaterThan(WORD_BUDGET); // never truncated
+    expect(warnings.some((w) => /budget/i.test(w))).toBe(true);
+    expect(countNarrationWords(script.scenes)).toBeGreaterThan(WORD_BUDGETS.standard); // never truncated
   });
 
   it('accepts the compressed script when it fits the budget', async () => {
-    const longNarration = Array(WORD_BUDGET + 200).fill('word').join(' ');
-    const overBudget = { scenes: [{ originalSlide: 1, narration: longNarration }], qa: [] };
-    const fits = { scenes: [{ originalSlide: 1, narration: 'short version' }], qa: [] };
+    const longNarration = Array(WORD_BUDGETS.standard + 200).fill('word').join(' ');
+    const overBudget = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: longNarration },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
+      ],
+      qa: [],
+    };
+    const fits = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: 'short version' },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
+      ],
+      qa: [],
+    };
     const gen = fake({ script: overBudget, compressed: fits });
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
-    expect(countNarrationWords(script.scenes)).toBeLessThanOrEqual(WORD_BUDGET);
+    expect(countNarrationWords(script.scenes)).toBeLessThanOrEqual(WORD_BUDGETS.standard);
     expect(warnings).toEqual([]);
+  });
+
+  it('uses the quick budget in quick mode', async () => {
+    const narration = Array(1200).fill('word').join(' '); // > 900, < 2800
+    const overQuick = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
+      ],
+      qa: [],
+    };
+    const gen = fake({ script: overQuick, compressed: overQuick });
+    const { warnings } = await generateReviewScript(gen, { ...INPUTS, mode: 'quick' });
+    expect(gen.calls.filter((c) => c.kind === 'text')).toHaveLength(1); // compression fired for quick
+    expect(warnings.some((w) => w.includes('budget 900'))).toBe(true);
   });
 
   it('repairs missing topics through the dedup filter', async () => {
     const gen = fake({
       missing: [{ topic: 'caching' }],
-      repairScenes: [{ slideTitle: 'Caching', slideBullets: ['hit', 'miss'], narration: 'Caching stores hot data close to the consumer.' }],
+      repairScenes: [{ sectionTitle: 'Layers', slideTitle: 'Caching', slideBullets: ['hit', 'miss'], narration: 'Caching stores hot data close to the consumer.' }],
     });
     const { script } = await generateReviewScript(gen, INPUTS);
-    expect(script.scenes).toHaveLength(3);
+    expect(script.scenes).toHaveLength(5);
+    // inserted immediately after the last 'Layers' scene (index 1), NOT at the end
+    expect(script.scenes[2].narration).toContain('Caching');
     expect(script.scenes.some((s) => s.narration.includes('Caching'))).toBe(true);
   });
 
   it('drops repair scenes that duplicate existing narration', async () => {
     const gen = fake({
       missing: [{ topic: 'latency again' }],
-      repairScenes: [{ slideTitle: 'Latency', narration: 'Latency is delay; throughput is volume per second.' }],
+      repairScenes: [{ sectionTitle: 'Performance', slideTitle: 'Latency', narration: 'Latency is delay; throughput is volume per second.' }],
     });
     const { script } = await generateReviewScript(gen, INPUTS);
-    expect(script.scenes).toHaveLength(2); // duplicate dropped
+    expect(script.scenes).toHaveLength(4); // duplicate dropped
+  });
+
+  it('compresses AFTER repair when repairs overflow the budget', async () => {
+    const base = Array(WORD_BUDGETS.standard - 20).fill('word').join(' ');
+    const underBudget = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: base },
+        { sectionTitle: 'Layers', slideTitle: 'L', narration: 'layers here.' },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
+      ],
+      qa: [],
+    };
+    // Compression trims some, but the result still exceeds the budget → warn (never truncate).
+    const stillOver = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: Array(WORD_BUDGETS.standard + 5).fill('word').join(' ') },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
+      ],
+      qa: [],
+    };
+    const gen = fake({
+      script: underBudget,
+      compressed: stillOver,
+      missing: [{ topic: 'caching' }],
+      repairScenes: [{ sectionTitle: 'Layers', slideTitle: 'Caching', narration: Array(60).fill('cache').join(' ') }],
+    });
+    const { warnings } = await generateReviewScript(gen, INPUTS);
+    expect(gen.calls.filter((c) => c.kind === 'text')).toHaveLength(1); // one compression, post-repair
+    expect(warnings.some((w) => w.includes('budget'))).toBe(true);
+  });
+
+  it('drops repair scenes targeting roadmap, checklist, or unknown sections', async () => {
+    const gen = fake({
+      missing: [{ topic: 'x' }, { topic: 'y' }, { topic: 'z' }],
+      repairScenes: [
+        { sectionTitle: 'Overview', slideTitle: 'A', narration: 'aimed at the roadmap section.' },
+        { sectionTitle: 'Key takeaways', slideTitle: 'B', narration: 'aimed at the checklist section.' },
+        { sectionTitle: 'Nonexistent', slideTitle: 'C', narration: 'aimed at nothing.' },
+      ],
+    });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(script.scenes).toHaveLength(4); // nothing inserted
+    expect(warnings.filter((w) => w.includes('was dropped (not a body section)'))).toHaveLength(3);
   });
 
   it('keeps the uncompressed script when the compression response is malformed', async () => {
-    const longNarration = Array(WORD_BUDGET + 200).fill('word').join(' ');
-    const overBudget = { scenes: [{ originalSlide: 1, narration: longNarration }], qa: [] };
+    const longNarration = Array(WORD_BUDGETS.standard + 200).fill('word').join(' ');
+    const overBudget = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: longNarration },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
+      ],
+      qa: [],
+    };
     const preScript = validateReviewScript(overBudget, PAGES);
-    const gen = fake({ script: overBudget, compressed: { scenes: [{ narration: 42 }] } });
+    const gen = fake({ script: overBudget, compressed: { scenes: [{ sectionTitle: 'A', narration: 42 }] } });
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(script).toEqual(preScript);
     expect(warnings).toContain('Compression response was invalid — keeping the uncompressed script.');
@@ -167,33 +326,33 @@ describe('generateReviewScript', () => {
 });
 
 describe('filterDuplicateScenes with optional source ranges', () => {
-  const existing: Scene = { originalSlide: 1, narration: 'Latency is the delay before data arrives.' };
+  const existing: Scene = { sectionTitle: 'A', originalSlide: 1, narration: 'Latency is the delay before data arrives.' };
 
   it('uses text similarity when ranges are absent', () => {
-    const dup: Scene = { slideTitle: 'L', narration: 'Latency is the delay before the data arrives.' };
+    const dup: Scene = { sectionTitle: 'A', slideTitle: 'L', narration: 'Latency is the delay before the data arrives.' };
     expect(filterDuplicateScenes([existing], [dup])).toHaveLength(0);
   });
 
   it('keeps textually distinct scenes when ranges are absent', () => {
-    const fresh: Scene = { slideTitle: 'T', narration: 'Throughput measures completed operations per unit time.' };
+    const fresh: Scene = { sectionTitle: 'A', slideTitle: 'T', narration: 'Throughput measures completed operations per unit time.' };
     expect(filterDuplicateScenes([existing], [fresh])).toHaveLength(1);
   });
 
   it('never range-matches when either scene lacks a range (kept-side boundary)', () => {
-    const ranged: Scene = { originalSlide: 2, narration: 'Completely different words entirely.', sourceStart: 0, sourceEnd: 100 };
+    const ranged: Scene = { sectionTitle: 'A', originalSlide: 2, narration: 'Completely different words entirely.', sourceStart: 0, sourceEnd: 100 };
     expect(filterDuplicateScenes([existing], [ranged])).toHaveLength(1);
   });
 
   it('keeps a scene whose range overlap is below 50% of the shorter range', () => {
-    const existing: Scene = { originalSlide: 1, narration: 'Alpha beta gamma delta.', sourceStart: 0, sourceEnd: 100 };
-    const candidate: Scene = { slideTitle: 'X', narration: 'Totally different words here entirely.', sourceStart: 80, sourceEnd: 130 };
+    const existing: Scene = { sectionTitle: 'A', originalSlide: 1, narration: 'Alpha beta gamma delta.', sourceStart: 0, sourceEnd: 100 };
+    const candidate: Scene = { sectionTitle: 'A', slideTitle: 'X', narration: 'Totally different words here entirely.', sourceStart: 80, sourceEnd: 130 };
     // overlap = 20s; shorter range = 50s → 40% < threshold → kept
     expect(filterDuplicateScenes([existing], [candidate])).toHaveLength(1);
   });
 
   it('keeps a scene with similarity below the 0.6 threshold', () => {
-    const existing: Scene = { originalSlide: 1, narration: 'Bubble sort compares adjacent elements and swaps them.' };
-    const candidate: Scene = { slideTitle: 'X', narration: 'Merge sort splits arrays and combines sorted halves recursively.' };
+    const existing: Scene = { sectionTitle: 'A', originalSlide: 1, narration: 'Bubble sort compares adjacent elements and swaps them.' };
+    const candidate: Scene = { sectionTitle: 'A', slideTitle: 'X', narration: 'Merge sort splits arrays and combines sorted halves recursively.' };
     expect(filterDuplicateScenes([existing], [candidate])).toHaveLength(1);
   });
 });

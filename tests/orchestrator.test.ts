@@ -23,8 +23,9 @@ function genSlidePath(jobId: string, index: number): string {
 // fixturePdf() is a 2-page deck, so originalSlide: 2 is valid.
 const SCRIPT = {
   scenes: [
-    { originalSlide: 2, narration: 'This diagram shows the merge step.', sourceStart: 45, sourceEnd: 90 },
-    { slideTitle: 'Bubble Sort', slideBullets: ['compare', 'swap'], narration: 'Bubble sort compares neighbors.', sourceStart: 0, sourceEnd: 40 },
+    { sectionTitle: 'Overview', slideTitle: 'Overview', slideBullets: ['Sorting'], narration: 'This review covers sorting.', sourceStart: 0, sourceEnd: 10 },
+    { sectionTitle: 'Merge sort', originalSlide: 2, narration: 'This diagram shows the merge step.', sourceStart: 45, sourceEnd: 90 },
+    { sectionTitle: 'Key takeaways', slideTitle: 'If you remember nothing else', slideBullets: ['compare', 'swap'], narration: 'Bubble sort compares neighbors.', sourceStart: 0, sourceEnd: 40 },
   ],
   qa: [{ question: 'Is bubble sort fast?', answer: 'No, quadratic time.', timestamp: 40 }],
 };
@@ -41,6 +42,9 @@ function fakeGenerator(script: object = SCRIPT): JsonGenerator & { scriptCalls: 
     async generateJsonWithDocument(prompt: string) {
       if (prompt.startsWith('The review script is missing')) return { scenes: [] };
       if (prompt.includes('missingTopics')) return { missingTopics: [] };
+      if (prompt.startsWith('Plan a review-video OUTLINE')) {
+        return { sections: [{ title: 'Merge sort', deckPages: [1, 2], priority: 1, wordAllocation: 100 }] };
+      }
       scriptCalls++;
       return script;
     },
@@ -91,9 +95,10 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(getSegmentCount(jobId)).toBe(0);           // no transcript → no segments
     expect(job.qaDigestPath).toBeUndefined();         // digest only for transcript jobs
     expect(fs.existsSync(job.outputPath!)).toBe(true);
-    // scene 0 shows deck page 2 verbatim; scene 1 gets a generated slide
-    expect(fs.existsSync(genSlidePath(jobId, 0))).toBe(false);
-    expect(fs.existsSync(genSlidePath(jobId, 1))).toBe(true);
+    // scenes 0 and 2 get generated slides; scene 1 shows deck page 2 verbatim
+    expect(fs.existsSync(genSlidePath(jobId, 0))).toBe(true);
+    expect(fs.existsSync(genSlidePath(jobId, 1))).toBe(false);
+    expect(fs.existsSync(genSlidePath(jobId, 2))).toBe(true);
     // no qa audio was synthesized
     expect(fs.existsSync(path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'audio', 'qa.mp3'))).toBe(false);
   }, 180_000);

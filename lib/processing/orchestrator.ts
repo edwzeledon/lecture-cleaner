@@ -243,6 +243,7 @@ export class ProcessingOrchestrator {
       pageCount,
       segments: segments.length > 0 ? segments : null,
       notesText,
+      mode: job.mode,
     });
     for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
 
