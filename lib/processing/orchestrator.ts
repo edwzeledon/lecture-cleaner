@@ -10,7 +10,7 @@ import { renderPdfToPngs, extractPdfText, convertPptxToPdf } from '@/lib/slides/
 import { renderGeneratedSlide } from '@/lib/slides/generate';
 import { generateReviewScript } from '@/lib/script/generate';
 import { validateReviewScript } from '@/lib/script/schema';
-import { createAnthropicClient, JsonGenerator, REVIEW_SYSTEM_PROMPT } from '@/lib/anthropic';
+import { createGeminiClient, JsonGenerator, REVIEW_SYSTEM_PROMPT } from '@/lib/gemini';
 import { EdgeTtsEngine } from '@/lib/tts/edgeTts';
 import { TtsEngine } from '@/lib/tts/types';
 import {
@@ -227,9 +227,9 @@ export class ProcessingOrchestrator {
     if (job.scriptPath && fs.existsSync(job.scriptPath)) return; // resume
 
     updateJobProgress(jobId, 'SCRIPT_GENERATION', 25, 'Writing the review script');
-    const generator = this.deps.generator ?? createAnthropicClient(REVIEW_SYSTEM_PROMPT);
+    const generator = this.deps.generator ?? createGeminiClient(REVIEW_SYSTEM_PROMPT);
     if (!generator) {
-      throw new Error('ANTHROPIC_API_KEY is not configured — script generation requires the Anthropic API.');
+      throw new Error('GOOGLE_API_KEY is not configured — script generation requires the Gemini API.');
     }
     const deckPdf = fs.readFileSync(job.slidesPath!);
     const pageCount = this.sortedSlidePngs(jobId).length;

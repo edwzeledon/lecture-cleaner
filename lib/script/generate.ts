@@ -1,8 +1,8 @@
 import { LectureContext, LectureScript, Scene, TranscriptSegment } from '@/lib/types';
-import { JsonGenerator as AnthropicJsonGenerator } from '@/lib/anthropic';
+import { JsonGenerator } from '@/lib/gemini';
 import {
   buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt, buildCompressionPrompt, WORD_BUDGET,
-} from '@/lib/anthropic/prompts';
+} from '@/lib/gemini/prompts';
 import { validateReviewScript, validateReviewScenes, validateCoverage } from './schema';
 
 export function formatTranscript(segments: TranscriptSegment[]): string {
@@ -108,7 +108,7 @@ export function countNarrationWords(scenes: Scene[]): number {
  * exam-critical omissions through the duplicate filter.
  */
 export async function generateReviewScript(
-  generator: AnthropicJsonGenerator,
+  generator: JsonGenerator,
   inputs: ReviewScriptInputs
 ): Promise<ReviewScriptResult> {
   const warnings: string[] = [];

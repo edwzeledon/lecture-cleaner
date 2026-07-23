@@ -3,7 +3,7 @@ import { getDatabase } from '@/lib/db';
 import { checkFFmpegInstalled } from '@/lib/ffmpeg';
 import { checkPopplerInstalled } from '@/lib/slides/pdf';
 import { checkEdgeTtsInstalled } from '@/lib/tts/edgeTts';
-import { isAnthropicConfigured } from '@/lib/anthropic';
+import { isGeminiConfigured } from '@/lib/gemini';
 
 export async function GET() {
   const services = {
@@ -11,7 +11,7 @@ export async function GET() {
     ffmpeg: false,
     poppler: false,
     edgeTts: false,
-    anthropic: isAnthropicConfigured(),
+    gemini: isGeminiConfigured(),
   };
   try {
     getDatabase();
@@ -22,6 +22,6 @@ export async function GET() {
   try { services.edgeTts = await checkEdgeTtsInstalled(); } catch { /* leave false */ }
 
   const critical = services.database && services.ffmpeg && services.poppler && services.edgeTts;
-  const status = !critical ? 'unhealthy' : services.anthropic ? 'healthy' : 'degraded';
+  const status = !critical ? 'unhealthy' : services.gemini ? 'healthy' : 'degraded';
   return NextResponse.json({ status, services }, { status: status === 'unhealthy' ? 503 : 200 });
 }
