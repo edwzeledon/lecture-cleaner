@@ -256,13 +256,16 @@ describe('generateReviewScript', () => {
 
   it('hands the script prompt a clamped outline with rescaled allocations', async () => {
     const gen = fake({ outline: { ...OUTLINE, totalWords: 200 } }); // standard → clamped up to 1000
-    await generateReviewScript(gen, INPUTS);
+    const { warnings } = await generateReviewScript(gen, INPUTS);
     const scriptCall = gen.calls.find((c) => c.prompt.includes('approved outline EXACTLY'))!;
     expect(scriptCall.prompt).toContain('"totalWords":1000');
     expect(scriptCall.prompt).not.toContain('"totalWords":200');
-    // allocations rescaled: 700 → 3500, 500 → 2500 (×5), summing to the clamped total
-    expect(scriptCall.prompt).toContain('"wordAllocation":3500');
-    expect(scriptCall.prompt).toContain('"wordAllocation":2500');
+    // allocations rescaled from the 1200 actually allocated (700/500), not the outline's own
+    // (overridden, unused) totalWords: 700*1000/1200=583, 500*1000/1200=417
+    expect(scriptCall.prompt).toContain('"wordAllocation":583');
+    expect(scriptCall.prompt).toContain('"wordAllocation":417');
+    // exactly one length warning: the clamp warning, no allocation warning (700+500=1200 <= 1000*1.25)
+    expect(warnings.filter((w) => /clamped to 1000|Outline allocates/.test(w))).toHaveLength(1);
   });
 
   it('clamps an oversized proposal to the mode maximum, per mode', async () => {
@@ -344,6 +347,23 @@ describe('generateReviewScript', () => {
     const titles = script.scenes.map((s) => s.slideTitle);
     expect(titles).toContain('Caching');  // repair survived the trim
     expect(titles).not.toContain('L1');   // the unprotected giant was dropped instead
+  });
+
+  it('warns when the script uses a body section the outline never named', async () => {
+    // outline says 'Layers'; script renames that body scene's section to 'Layerz' —
+    // an untrimmable, silently-invented section the outline can't budget or trim.
+    const driftedScript = {
+      ...REVIEW_SCRIPT,
+      scenes: REVIEW_SCRIPT.scenes.map((s) =>
+        s.sectionTitle === 'Layers' ? { ...s, sectionTitle: 'Layerz' } : s
+      ),
+    };
+    const gen = fake({ script: driftedScript });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(script.scenes).toHaveLength(4); // generation still succeeds
+    expect(
+      warnings.some((w) => /invented sections not in the outline/.test(w) && w.includes('Layerz'))
+    ).toBe(true);
   });
 });
 

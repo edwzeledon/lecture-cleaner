@@ -149,13 +149,14 @@ export function trimToTarget(
   target: number,
   protectedScenes: Set<Scene> = new Set()
 ): { scenes: Scene[]; dropped: Scene[] } {
-  if (countNarrationWords(scenes) <= target * TRIM_TOLERANCE) return { scenes, dropped: [] };
+  if (countNarrationWords(scenes) <= target * TRIM_TOLERANCE) return { scenes: [...scenes], dropped: [] };
 
   const priorityOf = new Map(outline.sections.map((s) => [s.title, s.priority]));
   const kept = [...scenes];
   const dropped: Scene[] = [];
 
-  // Recomputed each round: lowest priority first, then tail→head. O(n²) on ~30 scenes.
+  // Recomputed each round: lowest priority first, then tail→head.
+  // O(n²) per round, O(n³) worst case — immaterial at n≈30.
   const nextCandidate = () =>
     kept
       .map((s, i) => ({ s, i, p: priorityOf.get(s.sectionTitle!) }))
@@ -209,13 +210,12 @@ export async function generateReviewScript(
     );
   }
   const allocated = outline.sections.reduce((sum, s) => sum + s.wordAllocation, 0);
-  if (allocated > target * 1.25) {
+  if (target === outline.totalWords && allocated > target * 1.25) {
     warnings.push(`Outline allocates ${allocated} words (target ${target}).`);
   }
-
-  // When the clamp fired, don't hand the script model a self-contradicting
-  // outline (sections summing to the unclamped proposal alongside a target
-  // that says otherwise) — rescale it to match the enforced target.
+  // When clamped, hand the script prompt an internally consistent outline:
+  // clamped total, allocations rescaled from what the model ACTUALLY allocated
+  // (robust even when its allocations don't sum to its own totalWords).
   const promptOutline: Outline =
     target === outline.totalWords
       ? outline
@@ -224,7 +224,8 @@ export async function generateReviewScript(
           totalWords: target,
           sections: outline.sections.map((s) => ({
             ...s,
-            wordAllocation: Math.round((s.wordAllocation * target) / outline.totalWords),
+            wordAllocation:
+              allocated > 0 ? Math.round((s.wordAllocation * target) / allocated) : s.wordAllocation,
           })),
         };
 
@@ -235,6 +236,22 @@ export async function generateReviewScript(
   );
   let script = validateReviewScript(raw, inputs.pageCount);
   if (!transcriptText && script.qa.length > 0) script = { ...script, qa: [] };
+
+  // Section-rename drift: scenes whose sectionTitle the outline never named
+  // are untrimmable (trimToTarget can't budget or drop what it doesn't know).
+  const outlineSections = new Set(outline.sections.map((s) => s.title));
+  const roadmapSection = script.scenes[0].sectionTitle!;
+  const checklistSection = script.scenes[script.scenes.length - 1].sectionTitle!;
+  const unknownSections = [
+    ...new Set(
+      script.scenes
+        .map((s) => s.sectionTitle!)
+        .filter((t) => t !== roadmapSection && t !== checklistSection && !outlineSections.has(t))
+    ),
+  ];
+  if (unknownSections.length > 0) {
+    warnings.push(`Script invented sections not in the outline (exempt from trimming): ${unknownSections.join(', ')}.`);
+  }
 
   // 3. Audit → 4. repair (both degrade gracefully). Accepted repairs are
   // exam-critical by construction → protected from the trim below.
