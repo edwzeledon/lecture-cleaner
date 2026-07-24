@@ -1,21 +1,66 @@
 @import "tailwindcss";
 
+/*
+ * v7 identity tokens — "Warm Academic, Evolved"
+ * Semantic vars only; dark values via prefers-color-scheme (no toggle).
+ */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --bg: #FDFBF5;
+  --surface: #FFFFFF;
+  --ink: #1F2417;
+  --muted: #6B7059;
+  --line: #E4E0D2;
+  --accent: #55672E;
+  --accent-2: #B45309;
+  --warn-text: #C2410C;
+  --warn-bg: #FEF3E7;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+    --bg: #191C14;
+    --surface: #22261C;
+    --ink: #F2EFE6;
+    --muted: #A8AC9A;
+    --line: #3A3F2E;
+    --accent: #97B06B;
+    --accent-2: #E08A4C;
+    --warn-text: #E8A25B;
+    --warn-bg: #2C2418;
   }
 }
 
+/*
+ * Wire tokens into Tailwind v4 utilities.
+ * Produces: bg-bg/text-bg/border-bg, bg-surface/text-surface/border-surface,
+ * bg-ink/text-ink/border-ink, bg-muted/text-muted/border-muted,
+ * bg-line/text-line/border-line, bg-accent/text-accent/border-accent,
+ * bg-accent-2/text-accent-2/border-accent-2, bg-warn/text-warn/border-warn,
+ * bg-warn-bg/text-warn-bg/border-warn-bg, plus font-display.
+ */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-2: var(--accent-2);
+  --color-warn: var(--warn-text);
+  --color-warn-bg: var(--warn-bg);
+
+  --font-display: var(--font-fraunces);
+  --font-sans: var(--font-source-sans);
+}
+
 body {
-  color: var(--foreground);
-  background: var(--background);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-2);
+  outline-offset: 2px;
 }
 
 @layer utilities {
@@ -24,22 +69,22 @@ body {
   }
 }
 
-/* Custom scrollbar */
+/* Custom scrollbar, recolored to tokens */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #f1f1f1;
+  background: var(--surface);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #888;
+  background: var(--muted);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #555;
+  background: var(--accent);
 }
