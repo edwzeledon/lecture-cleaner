@@ -36,7 +36,6 @@ function fakeGenerator(script: object = SCRIPT): JsonGenerator & { scriptCalls: 
   return {
     scriptCalls: () => scriptCalls,
     async generateJson(prompt: string) {
-      if (prompt.startsWith('Rewrite the following review script')) return script;
       throw new Error(`unexpected text call: ${prompt.slice(0, 60)}`);
     },
     async generateJsonWithDocument(prompt: string) {
@@ -129,7 +128,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     const job = getJob(jobId)!;
     expect(job.status).toBe('COMPLETED');
     expect(job.warnings).toBeDefined();
-    expect(job.warnings!.some((w) => w.includes('budget 2450'))).toBe(true);
+    expect(job.warnings!.some((w) => w.includes('target 1000'))).toBe(true);
   }, 180_000);
 
   it('runs a slides+transcript job to COMPLETED with a Q&A digest', async () => {

@@ -3,7 +3,7 @@ import {
   generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes, trimToTarget,
 } from '@/lib/script/generate';
 import { validateReviewScript, validateReviewScenes, validateOutline, Outline } from '@/lib/script/schema';
-import { WORD_BUDGETS } from '@/lib/gemini/prompts';
+import { BUDGET_RANGE } from '@/lib/gemini/prompts';
 import { JsonGenerator } from '@/lib/gemini';
 import { Scene } from '@/lib/types';
 
@@ -33,7 +33,6 @@ interface FakeOpts {
   missing?: object[];
   repairScenes?: object[];
   script?: object;
-  compressed?: object;
   outline?: object;
 }
 
@@ -43,7 +42,6 @@ function fake(opts: FakeOpts = {}): JsonGenerator & { calls: { kind: 'doc' | 'te
     calls,
     async generateJson(prompt: string) {
       calls.push({ kind: 'text', prompt });
-      if (prompt.startsWith('Rewrite the following review script')) return opts.compressed ?? opts.script ?? REVIEW_SCRIPT;
       throw new Error(`unexpected text call: ${prompt.slice(0, 60)}`);
     },
     async generateJsonWithDocument(prompt: string) {
@@ -172,13 +170,15 @@ describe('insertRepairScenes', () => {
 });
 
 describe('generateReviewScript', () => {
-  it('returns the validated script and no warnings on the happy path', async () => {
+  it('returns the validated script, target, and no warnings on the happy path', async () => {
     const gen = fake();
-    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    const { script, warnings, targetWords, targetRationale } = await generateReviewScript(gen, INPUTS);
     expect(script.scenes).toHaveLength(4);
     expect(script.scenes[1].originalSlide).toBe(2);
     expect(warnings).toEqual([]);
-    // outline call, script call, audit call — all with the document; no compression, no repair
+    expect(targetWords).toBe(1200); // outline proposal, in the standard range → unclamped
+    expect(targetRationale).toMatch(/exam-critical/);
+    // outline, script, audit — all doc calls; compression no longer exists
     expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc']);
   });
 
@@ -191,60 +191,6 @@ describe('generateReviewScript', () => {
   it('fails the stage when the outline is structurally invalid', async () => {
     const gen = fake({ outline: { sections: [] } });
     await expect(generateReviewScript(gen, INPUTS)).rejects.toThrow(/outline/i);
-  });
-
-  it('runs one compression retry when over budget, then warns if still over', async () => {
-    const longNarration = Array(WORD_BUDGETS.standard + 200).fill('word').join(' ');
-    const overBudget = {
-      scenes: [
-        { sectionTitle: 'Overview', slideTitle: 'O', narration: longNarration },
-        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
-      ],
-      qa: [],
-    };
-    const gen = fake({ script: overBudget, compressed: overBudget });
-    const { script, warnings } = await generateReviewScript(gen, INPUTS);
-    expect(gen.calls.filter((c) => c.kind === 'text')).toHaveLength(1); // exactly one compression call
-    expect(warnings.length).toBeGreaterThan(0);
-    expect(warnings.some((w) => /budget/i.test(w))).toBe(true);
-    expect(countNarrationWords(script.scenes)).toBeGreaterThan(WORD_BUDGETS.standard); // never truncated
-  });
-
-  it('accepts the compressed script when it fits the budget', async () => {
-    const longNarration = Array(WORD_BUDGETS.standard + 200).fill('word').join(' ');
-    const overBudget = {
-      scenes: [
-        { sectionTitle: 'Overview', slideTitle: 'O', narration: longNarration },
-        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
-      ],
-      qa: [],
-    };
-    const fits = {
-      scenes: [
-        { sectionTitle: 'Overview', slideTitle: 'O', narration: 'short version' },
-        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
-      ],
-      qa: [],
-    };
-    const gen = fake({ script: overBudget, compressed: fits });
-    const { script, warnings } = await generateReviewScript(gen, INPUTS);
-    expect(countNarrationWords(script.scenes)).toBeLessThanOrEqual(WORD_BUDGETS.standard);
-    expect(warnings).toEqual([]);
-  });
-
-  it('uses the quick budget in quick mode', async () => {
-    const narration = Array(1200).fill('word').join(' '); // > 780, < 2450
-    const overQuick = {
-      scenes: [
-        { sectionTitle: 'Overview', slideTitle: 'O', narration },
-        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
-      ],
-      qa: [],
-    };
-    const gen = fake({ script: overQuick, compressed: overQuick });
-    const { warnings } = await generateReviewScript(gen, { ...INPUTS, mode: 'quick' });
-    expect(gen.calls.filter((c) => c.kind === 'text')).toHaveLength(1); // compression fired for quick
-    expect(warnings.some((w) => w.includes('budget 780'))).toBe(true);
   });
 
   it('repairs missing topics through the dedup filter', async () => {
@@ -268,35 +214,6 @@ describe('generateReviewScript', () => {
     expect(script.scenes).toHaveLength(4); // duplicate dropped
   });
 
-  it('compresses AFTER repair when repairs overflow the budget', async () => {
-    const base = Array(WORD_BUDGETS.standard - 20).fill('word').join(' ');
-    const underBudget = {
-      scenes: [
-        { sectionTitle: 'Overview', slideTitle: 'O', narration: base },
-        { sectionTitle: 'Layers', slideTitle: 'L', narration: 'layers here.' },
-        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
-      ],
-      qa: [],
-    };
-    // Compression trims some, but the result still exceeds the budget → warn (never truncate).
-    const stillOver = {
-      scenes: [
-        { sectionTitle: 'Overview', slideTitle: 'O', narration: Array(WORD_BUDGETS.standard + 5).fill('word').join(' ') },
-        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
-      ],
-      qa: [],
-    };
-    const gen = fake({
-      script: underBudget,
-      compressed: stillOver,
-      missing: [{ topic: 'caching' }],
-      repairScenes: [{ sectionTitle: 'Layers', slideTitle: 'Caching', narration: Array(60).fill('cache').join(' ') }],
-    });
-    const { warnings } = await generateReviewScript(gen, INPUTS);
-    expect(gen.calls.filter((c) => c.kind === 'text')).toHaveLength(1); // one compression, post-repair
-    expect(warnings.some((w) => w.includes('budget'))).toBe(true);
-  });
-
   it('drops repair scenes targeting roadmap, checklist, or unknown sections', async () => {
     const gen = fake({
       missing: [{ topic: 'x' }, { topic: 'y' }, { topic: 'z' }],
@@ -309,22 +226,6 @@ describe('generateReviewScript', () => {
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(script.scenes).toHaveLength(4); // nothing inserted
     expect(warnings.filter((w) => w.includes('was dropped (not a body section)'))).toHaveLength(3);
-  });
-
-  it('keeps the uncompressed script when the compression response is malformed', async () => {
-    const longNarration = Array(WORD_BUDGETS.standard + 200).fill('word').join(' ');
-    const overBudget = {
-      scenes: [
-        { sectionTitle: 'Overview', slideTitle: 'O', narration: longNarration },
-        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'done.' },
-      ],
-      qa: [],
-    };
-    const preScript = validateReviewScript(overBudget, PAGES);
-    const gen = fake({ script: overBudget, compressed: { scenes: [{ sectionTitle: 'A', narration: 42 }] } });
-    const { script, warnings } = await generateReviewScript(gen, INPUTS);
-    expect(script).toEqual(preScript);
-    expect(warnings).toContain('Compression response was invalid — keeping the uncompressed script.');
   });
 
   it('skips coverage repair when the audit response is malformed', async () => {
@@ -344,6 +245,94 @@ describe('generateReviewScript', () => {
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(script).toEqual(preScript);
     expect(warnings).toContain('Coverage repair response was invalid — no repair scenes added.');
+  });
+
+  it('clamps a lowball outline proposal to the mode minimum and warns', async () => {
+    const gen = fake({ outline: { ...OUTLINE, totalWords: 200 } });
+    const { targetWords, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(targetWords).toBe(BUDGET_RANGE.standard.min);
+    expect(warnings.some((w) => /clamped to 1000/.test(w))).toBe(true);
+  });
+
+  it('clamps an oversized proposal to the mode maximum, per mode', async () => {
+    const gen = fake({ outline: { ...OUTLINE, totalWords: 5000 } });
+    const { targetWords } = await generateReviewScript(gen, { ...INPUTS, mode: 'quick' });
+    expect(targetWords).toBe(BUDGET_RANGE.quick.max); // 1600, not standard's 4000
+  });
+
+  it('ships over-target scripts inside the tolerance band unchanged, with a warning', async () => {
+    // 1230 + 5 = 1235 words vs target 1200: over, but <= 1320 → no trim
+    const nearMiss = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: Array(1230).fill('word').join(' ') },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: Array(5).fill('word').join(' ') },
+      ],
+      qa: [],
+    };
+    const gen = fake({ script: nearMiss });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(countNarrationWords(script.scenes)).toBe(1235);
+    expect(warnings.some((w) => w.includes('target 1200'))).toBe(true);
+    expect(gen.calls.every((c) => c.kind === 'doc')).toBe(true); // no compression call
+  });
+
+  it('trims low-priority scenes past the tolerance band and warns with sections', async () => {
+    const outline = {
+      totalWords: 1200,
+      rationale: 'test',
+      sections: [
+        { title: 'Layers', deckPages: [1, 3], priority: 1, wordAllocation: 700 },
+        { title: 'Performance', deckPages: [4, 5], priority: 3, wordAllocation: 500 },
+      ],
+    };
+    const w = (n: number) => Array(n).fill('word').join(' ');
+    const over = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: w(20) },
+        { sectionTitle: 'Layers', slideTitle: 'L1', narration: w(700) },
+        { sectionTitle: 'Layers', slideTitle: 'L2', narration: w(500) },
+        { sectionTitle: 'Performance', slideTitle: 'P1', narration: w(300) },
+        { sectionTitle: 'Performance', slideTitle: 'P2', narration: w(200) },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: w(10) },
+      ],
+      qa: [],
+    };
+    const gen = fake({ outline, script: over }); // 1730 > 1320
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    // P2 (priority 3, tail) → 1530; P1 last-of-section → kept; L2 (priority 1 tail) → 1030
+    expect(script.scenes.map((s) => s.slideTitle)).toEqual(['O', 'L1', 'P1', 'K']);
+    expect(warnings.some((word) => /Trimmed 2 scene/.test(word))).toBe(true);
+  });
+
+  it('protects audit-repair scenes from the trim', async () => {
+    const outline = {
+      totalWords: 1200,
+      rationale: 'test',
+      sections: [
+        { title: 'Layers', deckPages: [1, 3], priority: 1, wordAllocation: 900 },
+        { title: 'Performance', deckPages: [4, 5], priority: 2, wordAllocation: 300 },
+      ],
+    };
+    const w = (n: number) => Array(n).fill('word').join(' ');
+    const over = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: w(10) },
+        { sectionTitle: 'Layers', slideTitle: 'L1', narration: w(1400) },
+        { sectionTitle: 'Performance', slideTitle: 'P1', narration: w(300) },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: w(10) },
+      ],
+      qa: [],
+    };
+    const gen = fake({
+      outline,
+      script: over,
+      missing: [{ topic: 'caching' }],
+      repairScenes: [{ sectionTitle: 'Layers', slideTitle: 'Caching', slideBullets: ['hit'], narration: 'Caching stores hot data close to the consumer for speed.' }],
+    });
+    const { script } = await generateReviewScript(gen, INPUTS);
+    const titles = script.scenes.map((s) => s.slideTitle);
+    expect(titles).toContain('Caching');  // repair survived the trim
+    expect(titles).not.toContain('L1');   // the unprotected giant was dropped instead
   });
 });
 
