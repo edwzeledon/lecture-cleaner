@@ -13,6 +13,11 @@ const STAGES: { stage: JobStage; label: string }[] = [
   { stage: 'VIDEO_RENDER', label: 'Rendering video' },
 ];
 const ORDER: JobStage[] = ['UPLOADED', ...STAGES.map((s) => s.stage), 'COMPLETED'];
+// Syllabus timeline nodes: the four processing stages plus the finish line.
+const TIMELINE: { stage: JobStage; label: string }[] = [
+  ...STAGES,
+  { stage: 'COMPLETED', label: 'Ready' },
+];
 
 function fmt(seconds?: number): string {
   if (seconds === undefined) return '—';
@@ -85,42 +90,111 @@ export default function ResultsPage() {
     }
   }
 
-  if (error) return <main className="p-10 text-red-600">{error}</main>;
-  if (!data) return <main className="p-10 text-stone-500">Loading…</main>;
+  if (error) return <main className="min-h-screen bg-bg p-10 text-accent-2">{error}</main>;
+  if (!data) return <main className="min-h-screen bg-bg p-10 text-muted">Loading…</main>;
   const { job, outputUrl, qaDigestUrl } = data;
   const stageIndex = ORDER.indexOf(job.status);
 
+  // Sequential index-tab numbering, computed from cards actually rendered.
+  let cardIndex = 0;
+  const indexTab = () => (
+    <span className="absolute right-4 top-4 rounded-md border border-line bg-bg px-2 py-0.5 font-display text-xs text-accent">
+      {String(++cardIndex).padStart(2, '0')}
+    </span>
+  );
+
+  // Timeline reference index: the current node's ORDER position.
+  // COMPLETED pushes past every node (all done); FAILED anchors on the failed stage.
+  const failed = job.status === 'FAILED';
+  const failedIdx = failed ? ORDER.indexOf((job.errorStage ?? '') as JobStage) : -1;
+  const refIndex = failed
+    ? failedIdx
+    : job.status === 'COMPLETED'
+      ? ORDER.length
+      : stageIndex;
+
   return (
-    <main className="min-h-screen bg-[#FDFCF8] text-stone-900">
-      <header className="flex items-center justify-between border-b border-stone-200 px-8 py-4">
+    <main className="min-h-screen bg-bg text-ink">
+      <header className="flex items-center justify-between border-b border-line px-8 py-4">
         <div>
-          <h1 className="font-semibold">{job.originalFilename}</h1>
-          <p className="text-sm text-stone-500">
-            Original {fmt(job.originalDuration)} → Condensed {fmt(job.outputDuration)}
+          <h1 className="font-display text-lg font-semibold leading-tight">{job.originalFilename}</h1>
+          <p className="text-sm text-muted">
+            Original {fmt(job.originalDuration)} → {fmt(job.outputDuration)} review
           </p>
         </div>
-        <a href="/" className="text-sm text-[#556B2F] hover:underline">← New lecture</a>
+        <a href="/" className="text-sm text-accent hover:underline">← New lecture</a>
       </header>
 
       <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
         {loadError && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-700">
+          <div className="rounded-xl border border-line bg-warn-bg p-3 text-sm text-warn">
             {loadError}
           </div>
         )}
 
+        {/* Syllabus timeline — pure render from status/progress/currentStep.
+            Degrades on narrow screens via horizontal scroll (min-width inner rail). */}
+        <section aria-label="Progress">
+          <div className="overflow-x-auto pb-1">
+            <ol className="flex min-w-[520px] items-start">
+              {TIMELINE.map((node, p) => {
+                const idx = ORDER.indexOf(node.stage);
+                const state =
+                  failed && idx === failedIdx ? 'failed'
+                    : idx < refIndex ? 'done'
+                    : idx === refIndex ? 'current'
+                    : 'pending';
+                const circleClass =
+                  state === 'done' ? 'border-2 border-accent bg-accent'
+                    : state === 'current' ? 'border-2 border-accent bg-gradient-to-r from-accent from-50% to-transparent to-50%'
+                    : state === 'failed' ? 'border-2 border-accent-2 bg-surface text-accent-2'
+                    : 'border-2 border-line bg-surface';
+                const labelClass =
+                  state === 'current' ? 'text-ink font-medium'
+                    : state === 'failed' ? 'text-accent-2 font-medium'
+                    : 'text-muted';
+                const leftSolid = idx <= refIndex;
+                const rightSolid = idx < refIndex;
+                return (
+                  <li key={node.stage} className="flex min-w-0 flex-1 flex-col items-center gap-2">
+                    <div className="flex w-full items-center">
+                      {p > 0
+                        ? <span className={`flex-1 border-t ${leftSolid ? 'border-line' : 'border-dashed border-line'}`} />
+                        : <span className="flex-1" />}
+                      <span aria-hidden="true" className={`grid h-5 w-5 shrink-0 place-items-center rounded-full ${circleClass}`}>
+                        {state === 'failed' && <span className="text-[10px] font-bold leading-none">✕</span>}
+                      </span>
+                      {p < TIMELINE.length - 1
+                        ? <span className={`flex-1 border-t ${rightSolid ? 'border-line' : 'border-dashed border-line'}`} />
+                        : <span className="flex-1" />}
+                    </div>
+                    <span className={`px-1 text-center text-xs ${labelClass}`}>{node.label}</span>
+                    {state === 'current' && job.currentStep && (
+                      <span className="px-1 text-center text-[11px] text-muted">{job.currentStep}</span>
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
+        </section>
+
         {job.targetWords != null && (
-          <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm shadow-sm">
-            <p className="font-medium">
+          <div className="relative rounded-xl border border-line bg-surface p-5 text-sm">
+            {indexTab()}
+            <p className="pr-10 font-medium text-ink">
               Targeted ~{estimateMinutes(job.targetWords)} min ({job.targetWords.toLocaleString()} words)
             </p>
-            {job.targetRationale && <p className="mt-1 text-stone-500">“{job.targetRationale}”</p>}
+            {job.targetRationale && (
+              <p className="mt-2 font-display italic text-muted">“{job.targetRationale}”</p>
+            )}
           </div>
         )}
 
         {job.warnings && job.warnings.length > 0 && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-700">
-            <p className="mb-1 font-medium">Generation notes</p>
+          <div className="relative rounded-xl border border-line bg-warn-bg p-4 text-sm text-warn">
+            {indexTab()}
+            <p className="mb-1 pr-10 font-medium">Generation notes</p>
             <ul className="list-disc space-y-1 pl-5">
               {job.warnings.map((w, i) => (
                 <li key={i}>{w}</li>
@@ -130,61 +204,41 @@ export default function ResultsPage() {
         )}
 
         {job.status === 'FAILED' && (
-          <div className="rounded-xl border border-red-200 bg-red-50 p-5">
-            <p className="font-medium text-red-700">Failed during {job.errorStage}</p>
-            <p className="mt-1 text-sm text-red-600">{job.errorMessage}</p>
+          <div className="relative rounded-xl border border-line bg-surface p-5">
+            {indexTab()}
+            <p className="pr-10 font-display font-semibold text-accent-2">Failed during {job.errorStage}</p>
+            <p className="mt-1 text-sm text-muted">{job.errorMessage}</p>
             <button onClick={retry} disabled={retrying}
-              className="mt-3 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
+              className="mt-4 rounded-xl border border-accent-2 px-4 py-2 text-sm font-medium text-accent-2 transition-colors hover:bg-accent-2 hover:text-surface disabled:opacity-50">
               {retrying ? 'Retrying…' : 'Retry from last checkpoint'}
             </button>
           </div>
         )}
 
-        {job.status !== 'COMPLETED' && job.status !== 'FAILED' && (
-          <section className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
-            <div className="mb-4 h-2 overflow-hidden rounded-full bg-stone-200">
-              <div className="h-full bg-[#556B2F] transition-all" style={{ width: `${job.progress}%` }} />
-            </div>
-            <ul className="space-y-2 text-sm">
-              {STAGES.map((s, i) => {
-                const idx = ORDER.indexOf(s.stage);
-                const state = idx < stageIndex ? 'done' : idx === stageIndex ? 'active' : 'pending';
-                return (
-                  <li key={s.stage} className={
-                    state === 'done' ? 'text-green-700'
-                      : state === 'active' ? 'font-medium text-stone-900'
-                      : 'text-stone-400'
-                  }>
-                    {state === 'done' ? '✓' : state === 'active' ? '●' : '○'} {s.label}
-                    {state === 'active' && <span className="ml-2 text-stone-500">{job.currentStep}</span>}
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        )}
-
         {job.status === 'COMPLETED' && outputUrl && (
           <>
-            <section>
-              <video src={outputUrl} controls className="aspect-video w-full rounded-xl bg-black" />
-              <div className="mt-3 flex gap-3">
+            <section className="relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8">
+              {indexTab()}
+              <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
+              <video src={outputUrl} controls className="aspect-video w-full rounded-lg bg-black" />
+              <div className="mt-4 flex gap-3">
                 <a href={outputUrl} download
-                  className="rounded-xl bg-[#556B2F] px-5 py-2.5 text-sm font-medium text-white">
+                  className="rounded-xl bg-accent px-5 py-2.5 text-sm font-medium text-bg transition-colors hover:bg-ink">
                   Download video
                 </a>
                 {qaDigestUrl && (
                   <a href={qaDigestUrl} download
-                    className="rounded-xl border border-stone-300 px-5 py-2.5 text-sm font-medium">
+                    className="rounded-xl border border-line px-5 py-2.5 text-sm font-medium text-ink transition-colors hover:border-accent">
                     Download Q&A digest
                   </a>
                 )}
               </div>
             </section>
             {digest && (
-              <section className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
-                <h2 className="mb-3 font-semibold">Student Q&A</h2>
-                <pre className="whitespace-pre-wrap text-sm text-stone-700">{digest}</pre>
+              <section className="relative rounded-xl border border-line bg-surface p-6">
+                {indexTab()}
+                <h2 className="mb-3 pr-10 font-display font-semibold text-ink">Student Q&A</h2>
+                <pre className="whitespace-pre-wrap text-sm text-ink">{digest}</pre>
               </section>
             )}
           </>
