@@ -36,6 +36,14 @@ JSON) and your **notes**, and it produces:
 The slides are the source of truth; a transcript, when provided, sharpens the
 narration and anchors each scene to the moment it was taught.
 
+## The App
+
+![LectureCleaner upload screen showing a drag-and-drop interface for slides and transcript files](docs/screenshots/upload.png)
+
+![Results page showing the finished condensed_lecture.mp4 alongside metadata and download links](docs/screenshots/results.png)
+
+The app ships in light and dark modes (preview [dark mode](docs/screenshots/upload-dark.png)). Generated video slides share the same design identity; see [slide-roadmap.png](docs/screenshots/slide-roadmap.png) for an example of the opening roadmap slide the renderer produces.
+
 ## Prerequisites
 
 - **Node.js 18+**
