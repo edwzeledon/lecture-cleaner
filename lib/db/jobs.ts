@@ -14,6 +14,8 @@ interface JobRow {
   audience_level: string;
   mode: string;
   warnings: string | null;
+  target_words: number | null;
+  target_rationale: string | null;
   transcript_path: string | null;
   slides_path: string | null;
   notes_path: string | null;
@@ -54,6 +56,8 @@ function rowToJob(row: JobRow): Job {
     },
     mode: (row.mode as ReviewMode) || 'standard',
     warnings: parseWarnings(row.warnings),
+    targetWords: row.target_words ?? undefined,
+    targetRationale: row.target_rationale ?? undefined,
     transcriptPath: row.transcript_path ?? undefined,
     slidesPath: row.slides_path ?? undefined,
     notesPath: row.notes_path ?? undefined,
@@ -102,6 +106,17 @@ export function setJobWarnings(id: string, warnings: string[]): void {
   }
 }
 
+/** Best-effort: a target write must never fail a job. */
+export function setJobTarget(id: string, targetWords: number, targetRationale: string): void {
+  try {
+    safeRun('UPDATE jobs SET target_words=@w, target_rationale=@r WHERE id=@id', {
+      id, w: targetWords, r: targetRationale,
+    });
+  } catch (err) {
+    console.warn(`[db] failed to persist target for ${id}:`, err);
+  }
+}
+
 export function getJob(id: string): Job | null {
   const row = safeGet<JobRow>('SELECT * FROM jobs WHERE id = @id', { id });
   return row ? rowToJob(row) : null;
@@ -130,6 +145,8 @@ export function toPublicJob(job: Job) {
     lectureContext: job.lectureContext,
     mode: job.mode,
     warnings: job.warnings,
+    targetWords: job.targetWords,
+    targetRationale: job.targetRationale,
   };
 }
 
