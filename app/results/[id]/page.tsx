@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
+import { estimateMinutes } from '@/lib/gemini/prompts';
 
 const STAGES: { stage: JobStage; label: string }[] = [
   { stage: 'PARSING_INPUTS', label: 'Parsing slides & transcript' },
@@ -105,6 +106,15 @@ export default function ResultsPage() {
         {loadError && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-700">
             {loadError}
+          </div>
+        )}
+
+        {job.targetWords != null && (
+          <div className="rounded-xl border border-stone-200 bg-white p-4 text-sm shadow-sm">
+            <p className="font-medium">
+              Targeted ~{estimateMinutes(job.targetWords)} min ({job.targetWords.toLocaleString()} words)
+            </p>
+            {job.targetRationale && <p className="mt-1 text-stone-500">“{job.targetRationale}”</p>}
           </div>
         )}
 
