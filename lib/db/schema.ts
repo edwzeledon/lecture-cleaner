@@ -17,17 +17,22 @@ export function initializeDatabase(): Database.Database {
 
   let version = db.pragma('user_version', { simple: true }) as number;
   if (existed && version === 3) {
-    // v5 additive migration: no data rewrite.
-    db.exec(`ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard';`);
-    db.exec(`ALTER TABLE jobs ADD COLUMN warnings TEXT;`);
+    db.transaction(() => {
+      // schema v4 hop (shipped in product v5): mode + warnings. No data rewrite.
+      db.exec(`ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard';`);
+      db.exec(`ALTER TABLE jobs ADD COLUMN warnings TEXT;`);
+      db.pragma('user_version = 4');
+    })();
     version = 4;
   }
   if (existed && version === 4) {
-    // v6 additive migration: agent-chosen length target. No data rewrite.
-    db.exec(`ALTER TABLE jobs ADD COLUMN target_words INTEGER;`);
-    db.exec(`ALTER TABLE jobs ADD COLUMN target_rationale TEXT;`);
+    db.transaction(() => {
+      // schema v5 hop (shipped in product v6): agent-chosen length target. No data rewrite.
+      db.exec(`ALTER TABLE jobs ADD COLUMN target_words INTEGER;`);
+      db.exec(`ALTER TABLE jobs ADD COLUMN target_rationale TEXT;`);
+      db.pragma(`user_version = ${SCHEMA_VERSION}`);
+    })();
     version = SCHEMA_VERSION;
-    db.pragma(`user_version = ${SCHEMA_VERSION}`);
   }
   if (existed && version !== SCHEMA_VERSION) {
     db.close();
