@@ -140,6 +140,10 @@ silently dropped, those repair scenes are protected from the length trim, and
 any length overshoot that trimming can't resolve degrades to a warning, never
 a failure.
 
+## Design system
+
+The app UI and Pillow-rendered video slides share one design identity: **Warm Academic**, using Fraunces for headings and Source Sans 3 for body text, with a cream/olive semantic token palette. Video slide fonts are vendored as OFL-licensed TTFs in `assets/fonts/` with a system-font fallback chain. The web app supports dark mode via `prefers-color-scheme` CSS media query, with all colors defined as semantic CSS custom properties to keep light and dark variants in sync.
+
 ## Module map
 
 | Module | Responsibility |
