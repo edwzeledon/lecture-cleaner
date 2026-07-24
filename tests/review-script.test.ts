@@ -11,9 +11,11 @@ const PAGES = 5;
 const PDF = Buffer.from('%PDF-fake');
 
 const OUTLINE = {
+  totalWords: 1200,
+  rationale: 'Two dense sections with worked examples; latency definitions are exam-critical.',
   sections: [
-    { title: 'Layers', deckPages: [1, 3], priority: 1, wordAllocation: 400 },
-    { title: 'Performance', deckPages: [4, 5], priority: 2, wordAllocation: 400 },
+    { title: 'Layers', deckPages: [1, 3], priority: 1, wordAllocation: 700 },
+    { title: 'Performance', deckPages: [4, 5], priority: 2, wordAllocation: 500 },
   ],
 };
 
@@ -128,6 +130,26 @@ describe('validateOutline', () => {
   it('throws when a page range falls outside 1..pageCount', () => {
     const bad = { sections: [{ title: 'X', deckPages: [1, 99], priority: 1, wordAllocation: 100 }] };
     expect(() => validateOutline(bad, PAGES)).toThrow(/deckPages/i);
+  });
+
+  it('returns totalWords and rationale', () => {
+    const outline = validateOutline(OUTLINE, PAGES);
+    expect(outline.totalWords).toBe(1200);
+    expect(outline.rationale).toMatch(/exam-critical/);
+  });
+
+  it('throws when totalWords is missing or non-numeric', () => {
+    const { totalWords: _drop, ...noTotal } = OUTLINE;
+    expect(() => validateOutline(noTotal, PAGES)).toThrow(/totalWords/i);
+    expect(() => validateOutline({ ...OUTLINE, totalWords: 'lots' }, PAGES)).toThrow(/totalWords/i);
+  });
+
+  it('throws when totalWords is zero or negative', () => {
+    expect(() => validateOutline({ ...OUTLINE, totalWords: 0 }, PAGES)).toThrow(/totalWords/i);
+  });
+
+  it('throws when rationale is missing or empty', () => {
+    expect(() => validateOutline({ ...OUTLINE, rationale: '' }, PAGES)).toThrow(/rationale/i);
   });
 });
 
