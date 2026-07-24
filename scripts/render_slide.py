@@ -17,6 +17,7 @@ BG = (253, 251, 245)      # cream #FDFBF5
 INK = (31, 36, 23)        # ink #1F2417
 OLIVE = (85, 103, 46)     # olive #55672E
 BORDER = (228, 224, 210)  # #E4E0D2
+MUTED = (107, 112, 89)    # muted #6B7059 -- used for the bullet-overflow marker line
 
 SPINE_W = 14              # full-height olive spine at the left edge
 
@@ -57,7 +58,7 @@ def load_serif(size, weight=600):
         try:
             f.set_variation_by_axes([144, weight, 0, 0])
         except Exception:  # noqa: BLE001 -- non-variable build or old Pillow
-            pass
+            print(f'warn: variation axes unavailable for {_SERIF}', file=sys.stderr)
         return f
     except OSError:
         return _fallback_font(size)
@@ -70,7 +71,7 @@ def load_sans(size, weight=400):
         try:
             f.set_variation_by_axes([weight])
         except Exception:  # noqa: BLE001
-            pass
+            print(f'warn: variation axes unavailable for {_SANS}', file=sys.stderr)
         return f
     except OSError:
         return _fallback_font(size)
@@ -185,6 +186,44 @@ FLOOR_TITLE = 48
 FLOOR_BULLET = 24
 
 
+def _overflow_marker(n):
+    return f'… +{n} more'
+
+
+def drop_overflowing_bullets(draw, title, bullets, title_size, bullet_size, avail):
+    """At the type-scale floor, the horizontal fit is guaranteed by ellipsizing, but a
+    long bullet LIST can still blow the vertical budget (e.g. 14+ single-line bullets),
+    which would otherwise render rows off the bottom of the canvas.
+
+    Drop trailing bullets one at a time until the block fits, then replace the last
+    surviving bullet with a "... +N more" marker so the truncation is visible rather
+    than silently clipped. Returns the possibly-shortened bullets list.
+    """
+    non_empty = [i for i, b in enumerate(bullets) if b.strip()]
+    if len(non_empty) < 2:
+        return bullets  # nothing sensible to drop -- leave the single bullet be
+
+    kept = list(bullets)
+    dropped = 0
+    while True:
+        rows, total_h, _tf, _bf = build_layout(draw, title, kept, title_size, bullet_size)
+        if total_h <= avail:
+            break
+        last_idx = next((i for i in range(len(kept) - 1, -1, -1) if kept[i].strip()), None)
+        # Always keep at least one bullet slot standing so the marker has somewhere to live.
+        if last_idx is None or dropped >= len(non_empty) - 1:
+            break
+        kept[last_idx] = ''
+        dropped += 1
+
+    if dropped == 0:
+        return kept
+
+    marker_idx = next(i for i in range(len(kept) - 1, -1, -1) if kept[i].strip())
+    kept[marker_idx] = _overflow_marker(dropped + 1)  # +1 for the replaced slot itself
+    return kept
+
+
 def fit_layout(draw, title, bullets):
     """Shrink the type scale until the block fits BOTH the vertical budget and the
     horizontal column widths; at the floor, truncate overflowing lines with an ellipsis.
@@ -205,6 +244,12 @@ def fit_layout(draw, title, bullets):
     # Floor reached (or exhausted): keep the block from clipping by ellipsizing wide lines.
     rows, total_h, tf, bf = build_layout(draw, title, bullets, FLOOR_TITLE, FLOOR_BULLET)
     rows = truncate_rows(draw, rows, tf, bf)
+    if total_h > avail:
+        # Horizontal ellipsizing alone doesn't help a too-tall bullet list -- fall back
+        # to dropping trailing bullets so nothing renders off the bottom of the canvas.
+        bullets = drop_overflowing_bullets(draw, title, bullets, FLOOR_TITLE, FLOOR_BULLET, avail)
+        rows, total_h, tf, bf = build_layout(draw, title, bullets, FLOOR_TITLE, FLOOR_BULLET)
+        rows = truncate_rows(draw, rows, tf, bf)
     return rows, total_h, tf, bf, FLOOR_TITLE, FLOOR_BULLET
 
 
@@ -261,12 +306,14 @@ def main():
         elif kind == 'bullet':
             _, text, ry, lh, first = row
             ry_abs = y0 + ry
+            is_overflow_marker = text.startswith('… +')
             if first:
                 # Olive marker vertically centered on the first line's cap height.
                 cy = ry_abs + int(bullet_size * 0.46)
                 r = max(5, int(bullet_size * 0.15))
-                d.ellipse([CONTENT_LEFT, cy - r, CONTENT_LEFT + 2 * r, cy + r], fill=OLIVE)
-            d.text((BULLET_TEXT_X, ry_abs), text, font=bullet_font, fill=INK)
+                d.ellipse([CONTENT_LEFT, cy - r, CONTENT_LEFT + 2 * r, cy + r],
+                          fill=MUTED if is_overflow_marker else OLIVE)
+            d.text((BULLET_TEXT_X, ry_abs), text, font=bullet_font, fill=MUTED if is_overflow_marker else INK)
 
     if args.index is not None:
         draw_index_tab(d, args.index)
