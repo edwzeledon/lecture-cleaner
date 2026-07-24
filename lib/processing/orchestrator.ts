@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import {
   createJob, getJob, updateJobProgress, updateJobPaths, updateJobDuration,
-  failJob, completeJob, saveArtifact, setJobWarnings,
+  failJob, completeJob, saveArtifact, setJobWarnings, setJobTarget,
   createSegmentsFromTranscript, getSegments, getSegmentCount,
 } from '@/lib/db';
 import { parseZoomTranscript } from '@/lib/transcript';
@@ -238,7 +238,7 @@ export class ProcessingOrchestrator {
     const notesText =
       job.notesPath && fs.existsSync(job.notesPath) ? fs.readFileSync(job.notesPath, 'utf-8') : null;
 
-    const { script, warnings } = await generateReviewScript(generator, {
+    const { script, warnings, targetWords, targetRationale } = await generateReviewScript(generator, {
       context: job.lectureContext,
       deckPdf,
       pageCount,
@@ -246,6 +246,7 @@ export class ProcessingOrchestrator {
       notesText,
       mode: job.mode,
     });
+    setJobTarget(jobId, targetWords, targetRationale);
     for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
     if (warnings.length > 0) setJobWarnings(jobId, warnings);
 

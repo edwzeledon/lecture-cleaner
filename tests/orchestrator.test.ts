@@ -111,6 +111,9 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(chaptersTxt).toContain('1. Overview — Overview');
     expect(chaptersTxt).toContain('2. Merge sort — Slide 2');
     expect(chaptersTxt).toContain('3. Key takeaways — If you remember nothing else');
+    // agent-chosen target persisted from the outline
+    expect(job.targetWords).toBe(1000);
+    expect(job.targetRationale).toBe('One core algorithm section.');
   }, 180_000);
 
   it('persists generation warnings on the job row', async () => {
