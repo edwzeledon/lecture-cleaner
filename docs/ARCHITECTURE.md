@@ -1,4 +1,4 @@
-# LectureCleaner v4 — Architecture
+# LectureCleaner — Architecture
 
 ## Overview
 
