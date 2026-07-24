@@ -16,6 +16,13 @@ describe('renderGeneratedSlide (requires Pillow)', () => {
     expect(fs.existsSync(out)).toBe(true);
   });
 
+  it('renders an index tab when a scene number is passed', async () => {
+    const out = path.resolve('.test-artifacts', 'gen-slide-indexed.png');
+    // A scene number drives the --index arg to render_slide.py (top-right tab).
+    await renderGeneratedSlide('Roadmap', ['One', 'Two', 'Three'], out, 3);
+    expect(fs.statSync(out).size).toBeGreaterThan(1000);
+  });
+
   it('rejects with a useful error when the python interpreter is missing', async () => {
     const saved = process.env.PYTHON;
     process.env.PYTHON = '/nonexistent/python3';
