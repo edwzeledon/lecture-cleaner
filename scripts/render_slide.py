@@ -1,24 +1,45 @@
 #!/usr/bin/env python3
-"""Render a simple title + bullets slide to a 1280x720 PNG. Used when no slide deck is uploaded."""
+"""Render a review slide (title + bullets) to a 1280x720 PNG.
+
+Used when no original deck page is displayed. v7 identity: cream frame, olive
+spine bar, vertically centered content block, Fraunces title + Source Sans 3
+bullets, thin olive rule, olive bullet markers, and an optional index tab.
+"""
 import argparse
 import json
+import os
 import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
 WIDTH, HEIGHT = 1280, 720
-BG = (253, 252, 248)      # matches app off-white
-FG = (23, 23, 23)
-ACCENT = (85, 107, 47)    # app olive green
+BG = (253, 251, 245)      # cream #FDFBF5
+INK = (31, 36, 23)        # ink #1F2417
+OLIVE = (85, 103, 46)     # olive #55672E
+BORDER = (228, 224, 210)  # #E4E0D2
+
+SPINE_W = 14              # full-height olive spine at the left edge
+
+# Content block geometry (measured from the left edge of the frame).
+CONTENT_LEFT = 96
+TITLE_MAX_W = WIDTH - CONTENT_LEFT - 150   # right breathing room for the title
+BULLET_TEXT_X = CONTENT_LEFT + 44          # text indent past the marker
+BULLET_MAX_W = WIDTH - BULLET_TEXT_X - 210  # cap bullets so text never crowds the edge
+TOP_BOTTOM_PAD = 64      # min padding above/below the centered block
+
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'assets', 'fonts')
+_SERIF = os.path.join(FONT_DIR, 'Fraunces.ttf')
+_SANS = os.path.join(FONT_DIR, 'SourceSans3.ttf')
+
+_FALLBACKS = [
+    '/System/Library/Fonts/Helvetica.ttc',
+    '/System/Library/Fonts/Supplemental/Arial.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+]
 
 
-def load_font(size):
-    candidates = [
-        '/System/Library/Fonts/Helvetica.ttc',
-        '/System/Library/Fonts/Supplemental/Arial.ttf',
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-    ]
-    for p in candidates:
+def _fallback_font(size):
+    for p in _FALLBACKS:
         try:
             return ImageFont.truetype(p, size)
         except OSError:
@@ -29,19 +50,124 @@ def load_font(size):
         return ImageFont.load_default()
 
 
+def load_serif(size, weight=600):
+    """Fraunces display serif. Axis order: [Optical Size, Weight, Softness, Wonky]."""
+    try:
+        f = ImageFont.truetype(_SERIF, size)
+        try:
+            f.set_variation_by_axes([144, weight, 0, 0])
+        except Exception:  # noqa: BLE001 -- non-variable build or old Pillow
+            pass
+        return f
+    except OSError:
+        return _fallback_font(size)
+
+
+def load_sans(size, weight=400):
+    """Source Sans 3. Axis order: [Weight]."""
+    try:
+        f = ImageFont.truetype(_SANS, size)
+        try:
+            f.set_variation_by_axes([weight])
+        except Exception:  # noqa: BLE001
+            pass
+        return f
+    except OSError:
+        return _fallback_font(size)
+
+
 def wrap(draw, text, font, max_width):
     words, lines, cur = text.split(), [], ''
     for w in words:
         trial = (cur + ' ' + w).strip()
-        if draw.textlength(trial, font=font) <= max_width:
+        if draw.textlength(trial, font=font) <= max_width or not cur:
             cur = trial
         else:
-            if cur:
-                lines.append(cur)
+            lines.append(cur)
             cur = w
     if cur:
         lines.append(cur)
     return lines
+
+
+def build_layout(draw, title, bullets, title_size, bullet_size):
+    """Build a list of positioned rows (relative to y=0) and the total block height.
+
+    Rows: ('title', text, y, line_h) | ('rule', y) | ('bullet', text, y, line_h, first)
+    """
+    title_font = load_serif(title_size)
+    bullet_font = load_sans(bullet_size)
+
+    title_lh = int(title_size * 1.14)
+    bullet_lh = int(bullet_size * 1.32)
+    rule_gap_top = int(title_size * 0.42)   # space between title and rule
+    rule_gap_bot = int(title_size * 0.52)   # space between rule and first bullet
+    bullet_gap = int(bullet_size * 0.5)     # space between separate bullets
+
+    rows = []
+    y = 0
+    for line in wrap(draw, title, title_font, TITLE_MAX_W):
+        rows.append(('title', line, y, title_lh))
+        y += title_lh
+
+    has_bullets = any(b.strip() for b in bullets)
+    if has_bullets:
+        y += rule_gap_top
+        rows.append(('rule', y))
+        y += rule_gap_bot
+        for b in bullets:
+            if not b.strip():
+                continue
+            wrapped = wrap(draw, b, bullet_font, BULLET_MAX_W)
+            for k, line in enumerate(wrapped):
+                rows.append(('bullet', line, y, bullet_lh, k == 0))
+                y += bullet_lh
+            y += bullet_gap
+        if rows and rows[-1][0] == 'bullet':
+            y -= bullet_gap  # trim trailing gap
+    else:
+        # title-only slide: add the rule as a quiet flourish
+        y += rule_gap_top
+        rows.append(('rule', y))
+        y += 2
+
+    return rows, y, title_font, bullet_font
+
+
+def fit_layout(draw, title, bullets):
+    """Shrink the type scale until the block fits the vertical budget."""
+    title_size, bullet_size = 88, 44
+    avail = HEIGHT - 2 * TOP_BOTTOM_PAD
+    for _ in range(24):
+        rows, total_h, tf, bf = build_layout(draw, title, bullets, title_size, bullet_size)
+        if total_h <= avail:
+            return rows, total_h, tf, bf, title_size, bullet_size
+        title_size = max(48, int(title_size * 0.92))
+        bullet_size = max(26, int(bullet_size * 0.92))
+        if title_size == 48 and bullet_size == 26:
+            rows, total_h, tf, bf = build_layout(draw, title, bullets, title_size, bullet_size)
+            return rows, total_h, tf, bf, title_size, bullet_size
+    return rows, total_h, tf, bf, title_size, bullet_size
+
+
+def draw_index_tab(d, number):
+    """Small rounded cream tab, top-right, olive Fraunces numeral (zero-padded)."""
+    label = f'{number:02d}'
+    font = load_serif(34, weight=600)
+    tw = d.textlength(label, font=font)
+    pad_x, pad_y = 20, 12
+    box_w = int(tw + 2 * pad_x)
+    box_h = 58
+    x1 = WIDTH - 40
+    x0 = x1 - box_w
+    y0 = 34
+    y1 = y0 + box_h
+    d.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=BG, outline=BORDER, width=1)
+    # Vertically center the numeral in the tab using its bounding box.
+    bbox = d.textbbox((0, 0), label, font=font)
+    tx = x0 + (box_w - (bbox[2] - bbox[0])) / 2 - bbox[0]
+    ty = y0 + (box_h - (bbox[3] - bbox[1])) / 2 - bbox[1]
+    d.text((tx, ty), label, font=font, fill=OLIVE)
 
 
 def main():
@@ -49,28 +175,43 @@ def main():
     ap.add_argument('--title', required=True)
     ap.add_argument('--bullets', default='[]', help='JSON array of bullet strings')
     ap.add_argument('--output', required=True)
+    ap.add_argument('--index', type=int, default=None,
+                    help='1-based scene number; renders the top-right index tab when set')
     args = ap.parse_args()
     bullets = json.loads(args.bullets)
 
     im = Image.new('RGB', (WIDTH, HEIGHT), BG)
     d = ImageDraw.Draw(im)
-    title_font = load_font(52)
-    bullet_font = load_font(32)
 
-    d.rectangle([0, 0, WIDTH, 8], fill=ACCENT)
-    y = 80
-    for line in wrap(d, args.title, title_font, WIDTH - 160):
-        d.text((80, y), line, font=title_font, fill=FG)
-        y += 66
-    y += 30
-    for b in bullets[:6]:
-        d.ellipse([80, y + 14, 92, y + 26], fill=ACCENT)
-        for j, line in enumerate(wrap(d, b, bullet_font, WIDTH - 220)):
-            d.text((110, y), line, font=bullet_font, fill=FG)
-            y += 42
-        y += 12
-        if y > HEIGHT - 80:
-            break
+    # Full-height olive spine at the left edge.
+    d.rectangle([0, 0, SPINE_W, HEIGHT], fill=OLIVE)
+
+    rows, total_h, title_font, bullet_font, title_size, bullet_size = fit_layout(d, args.title, bullets)
+
+    y0 = max(TOP_BOTTOM_PAD, (HEIGHT - total_h) // 2)
+    rule_w = min(TITLE_MAX_W, 520)
+
+    for row in rows:
+        kind = row[0]
+        if kind == 'title':
+            _, text, ry, _lh = row
+            d.text((CONTENT_LEFT, y0 + ry), text, font=title_font, fill=INK)
+        elif kind == 'rule':
+            _, ry = row
+            ry_abs = y0 + ry
+            d.rectangle([CONTENT_LEFT, ry_abs, CONTENT_LEFT + rule_w, ry_abs + 2], fill=OLIVE)
+        elif kind == 'bullet':
+            _, text, ry, lh, first = row
+            ry_abs = y0 + ry
+            if first:
+                # Olive marker vertically centered on the first line's cap height.
+                cy = ry_abs + int(bullet_size * 0.46)
+                r = max(5, int(bullet_size * 0.15))
+                d.ellipse([CONTENT_LEFT, cy - r, CONTENT_LEFT + 2 * r, cy + r], fill=OLIVE)
+            d.text((BULLET_TEXT_X, ry_abs), text, font=bullet_font, fill=INK)
+
+    if args.index is not None:
+        draw_index_tab(d, args.index)
 
     im.save(args.output)
     print(f'wrote {args.output}')
