@@ -65,15 +65,18 @@ export default function HomePage() {
             <input id="notes-input" type="file" name="notes" accept=".txt,.md" className="block w-full text-sm" />
           </div>
           <div>
-            <span className="mb-1 block text-sm font-medium">Length</span>
+            <span className="mb-1 block text-sm font-medium">Review depth</span>
             <div className="flex gap-5 text-sm">
               <label className="flex items-center gap-2">
-                <input type="radio" name="mode" value="standard" defaultChecked /> Standard (~20 min)
+                <input type="radio" name="mode" value="standard" defaultChecked /> Standard — thorough review
               </label>
               <label className="flex items-center gap-2">
-                <input type="radio" name="mode" value="quick" /> Quick (~5–8 min)
+                <input type="radio" name="mode" value="quick" /> Quick — essentials only
               </label>
             </div>
+            <p className="mt-1 text-xs text-stone-500">
+              Length is chosen per lecture from how much the deck actually covers.
+            </p>
           </div>
           <div className="grid grid-cols-2 gap-4">
             <div>
