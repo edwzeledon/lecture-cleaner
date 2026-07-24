@@ -118,11 +118,13 @@ export default function ResultsPage() {
       <header className="flex items-center justify-between border-b border-line px-8 py-4">
         <div>
           <h1 className="font-display text-lg font-semibold leading-tight">{job.originalFilename}</h1>
-          <p className="text-sm text-muted">
-            {job.originalDuration !== undefined
-              ? `Original ${fmt(job.originalDuration)} → ${fmt(job.outputDuration)} review`
-              : `${fmt(job.outputDuration)} review`}
-          </p>
+          {job.outputDuration !== undefined && (
+            <p className="text-sm text-muted">
+              {job.originalDuration !== undefined
+                ? `Original ${fmt(job.originalDuration)} → ${fmt(job.outputDuration)} review`
+                : `${fmt(job.outputDuration)} review`}
+            </p>
+          )}
         </div>
         <a href="/" className="text-sm text-accent hover:underline">← New lecture</a>
       </header>
