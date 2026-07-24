@@ -110,8 +110,10 @@ export default function HomePage() {
             01
           </span>
 
-          {/* Drop-zone */}
-          <div className="relative">
+          {/* Drop-zone — top margin clears the absolute "01" index tab so its
+              dashed border doesn't collide with the tab (tab bottom ≈ 36px from
+              card top; zone now starts at 24px padding + 24px margin = 48px). */}
+          <div className="relative mt-6">
             <div
               role="button"
               tabIndex={0}
