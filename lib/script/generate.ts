@@ -2,8 +2,9 @@ import { LectureContext, LectureScript, ReviewMode, Scene, TranscriptSegment } f
 import { JsonGenerator } from '@/lib/gemini';
 import {
   buildOutlinePrompt, buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt,
-  BUDGET_RANGE, estimateMinutes,
+  BUDGET_RANGE,
 } from '@/lib/gemini/prompts';
+import { estimateMinutes } from '@/lib/duration';
 import { validateOutline, validateReviewScript, validateReviewScenes, validateCoverage, Outline } from './schema';
 
 export function formatTranscript(segments: TranscriptSegment[]): string {

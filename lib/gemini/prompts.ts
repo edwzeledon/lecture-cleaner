@@ -7,14 +7,6 @@ export const BUDGET_RANGE: Record<ReviewMode, { min: number; max: number }> = {
   standard: { min: 1000, max: 4000 },
 };
 
-/** Measured edge-tts speaking rate midpoint (observed 102-132 wpm across runs). */
-export const SPOKEN_WPM = 115;
-
-/** Human-readable duration estimate used in warnings and UI copy. */
-export function estimateMinutes(words: number): number {
-  return Math.round(words / SPOKEN_WPM);
-}
-
 /** Editorial stance each mode hands to the outline call — mode no longer fixes a length. */
 export const MODE_STANCE: Record<ReviewMode, string> = {
   quick:

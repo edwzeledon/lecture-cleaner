@@ -9,8 +9,6 @@ export {
 export {
   REVIEW_SYSTEM_PROMPT,
   BUDGET_RANGE,
-  SPOKEN_WPM,
-  estimateMinutes,
   MODE_STANCE,
   buildOutlinePrompt,
   buildReviewScriptPrompt,

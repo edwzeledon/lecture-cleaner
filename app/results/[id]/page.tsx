@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
-import { estimateMinutes } from '@/lib/gemini/prompts';
+import { estimateMinutes } from '@/lib/duration';
 
 const STAGES: { stage: JobStage; label: string }[] = [
   { stage: 'PARSING_INPUTS', label: 'Parsing slides & transcript' },
