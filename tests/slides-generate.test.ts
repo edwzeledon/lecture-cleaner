@@ -41,6 +41,16 @@ describe('renderGeneratedSlide (requires Pillow)', () => {
     expect(fs.statSync(out).size).toBeGreaterThan(1000);
   });
 
+  it('renders a slide with many single-line bullets without crashing (vertical overflow guard)', async () => {
+    // 16 short bullets at the type-scale floor overflow the 720px canvas vertically.
+    // fit_layout's floor branch must drop trailing bullets and swap in an
+    // "... +N more" marker rather than let rows render off-canvas or crash.
+    const out = path.resolve('.test-artifacts', 'gen-slide-overflow-bullets.png');
+    const bullets = Array.from({ length: 16 }, (_, i) => `Point number ${i + 1} in the list`);
+    await renderGeneratedSlide('A Lecture With Many Takeaways', bullets, out);
+    expect(fs.statSync(out).size).toBeGreaterThan(1000);
+  });
+
   it('rejects with a useful error when the python interpreter is missing', async () => {
     const saved = process.env.PYTHON;
     process.env.PYTHON = '/nonexistent/python3';
