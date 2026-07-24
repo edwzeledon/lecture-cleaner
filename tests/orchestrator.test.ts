@@ -43,7 +43,11 @@ function fakeGenerator(script: object = SCRIPT): JsonGenerator & { scriptCalls: 
       if (prompt.startsWith('The review script is missing')) return { scenes: [] };
       if (prompt.includes('missingTopics')) return { missingTopics: [] };
       if (prompt.startsWith('Plan a review-video OUTLINE')) {
-        return { sections: [{ title: 'Merge sort', deckPages: [1, 2], priority: 1, wordAllocation: 100 }] };
+        return {
+          totalWords: 1000,
+          rationale: 'One core algorithm section.',
+          sections: [{ title: 'Merge sort', deckPages: [1, 2], priority: 1, wordAllocation: 1000 }],
+        };
       }
       scriptCalls++;
       return script;
