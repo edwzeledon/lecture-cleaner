@@ -134,20 +134,78 @@ def build_layout(draw, title, bullets, title_size, bullet_size):
     return rows, y, title_font, bullet_font
 
 
+def _row_max_width(kind):
+    return TITLE_MAX_W if kind == 'title' else BULLET_MAX_W
+
+
+def max_overflow(draw, rows, title_font, bullet_font):
+    """Largest amount (px) by which any text line exceeds its max width; 0 if all fit.
+
+    wrap() only breaks on spaces, so overflow appears only for a single token
+    longer than its column (e.g. a 70-char unbroken title at full scale).
+    """
+    worst = 0
+    for row in rows:
+        if row[0] == 'title':
+            w = draw.textlength(row[1], font=title_font)
+        elif row[0] == 'bullet':
+            w = draw.textlength(row[1], font=bullet_font)
+        else:
+            continue
+        worst = max(worst, w - _row_max_width(row[0]))
+    return worst
+
+
+def _ellipsize(draw, text, font, max_w):
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    ell = '…'
+    s = text
+    while s and draw.textlength(s + ell, font=font) > max_w:
+        s = s[:-1]
+    return (s + ell) if s else ell
+
+
+def truncate_rows(draw, rows, title_font, bullet_font):
+    """At the type-scale floor, ellipsize any line still wider than its column."""
+    out = []
+    for row in rows:
+        if row[0] == 'title':
+            out.append((row[0], _ellipsize(draw, row[1], title_font, TITLE_MAX_W), row[2], row[3]))
+        elif row[0] == 'bullet':
+            out.append((row[0], _ellipsize(draw, row[1], bullet_font, BULLET_MAX_W), row[2], row[3], row[4]))
+        else:
+            out.append(row)
+    return out
+
+
+# Type-scale floor: 55% of base. Below this we ellipsize rather than shrink further,
+# so text stays legible and the block never collapses.
+FLOOR_TITLE = 48
+FLOOR_BULLET = 24
+
+
 def fit_layout(draw, title, bullets):
-    """Shrink the type scale until the block fits the vertical budget."""
+    """Shrink the type scale until the block fits BOTH the vertical budget and the
+    horizontal column widths; at the floor, truncate overflowing lines with an ellipsis.
+    Never crashes: always returns a renderable layout."""
     title_size, bullet_size = 88, 44
     avail = HEIGHT - 2 * TOP_BOTTOM_PAD
-    for _ in range(24):
+    for _ in range(40):
         rows, total_h, tf, bf = build_layout(draw, title, bullets, title_size, bullet_size)
-        if total_h <= avail:
+        fits_v = total_h <= avail
+        fits_h = max_overflow(draw, rows, tf, bf) <= 0
+        if fits_v and fits_h:
             return rows, total_h, tf, bf, title_size, bullet_size
-        title_size = max(48, int(title_size * 0.92))
-        bullet_size = max(26, int(bullet_size * 0.92))
-        if title_size == 48 and bullet_size == 26:
-            rows, total_h, tf, bf = build_layout(draw, title, bullets, title_size, bullet_size)
-            return rows, total_h, tf, bf, title_size, bullet_size
-    return rows, total_h, tf, bf, title_size, bullet_size
+        at_floor = title_size <= FLOOR_TITLE and bullet_size <= FLOOR_BULLET
+        if at_floor:
+            break
+        title_size = max(FLOOR_TITLE, int(title_size * 0.92))
+        bullet_size = max(FLOOR_BULLET, int(bullet_size * 0.92))
+    # Floor reached (or exhausted): keep the block from clipping by ellipsizing wide lines.
+    rows, total_h, tf, bf = build_layout(draw, title, bullets, FLOOR_TITLE, FLOOR_BULLET)
+    rows = truncate_rows(draw, rows, tf, bf)
+    return rows, total_h, tf, bf, FLOOR_TITLE, FLOOR_BULLET
 
 
 def draw_index_tab(d, number):
