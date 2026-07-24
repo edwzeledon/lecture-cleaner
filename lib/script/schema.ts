@@ -15,6 +15,10 @@ export interface OutlineSection {
 
 export interface Outline {
   sections: OutlineSection[];
+  /** The agent's self-chosen total narration word count (pre-clamp). */
+  totalWords: number;
+  /** One-sentence justification for the chosen length. */
+  rationale: string;
 }
 
 /** Structural checks only — allocation-sum vs budget is the caller's warning, not a failure. */
@@ -38,7 +42,10 @@ export function validateOutline(data: unknown, pageCount: number): Outline {
     if (wordAllocation < 0) throw new Error(`Invalid outline: sections[${i}].wordAllocation must be >= 0`);
     return { title, deckPages: [first, last], priority: num(raw.priority ?? 2, `sections[${i}].priority`), wordAllocation };
   });
-  return { sections };
+  const totalWords = Math.round(num(data.totalWords, 'totalWords'));
+  if (totalWords <= 0) throw new Error('Invalid outline: totalWords must be > 0');
+  const rationale = str(data.rationale, 'rationale');
+  return { sections, totalWords, rationale };
 }
 
 function isObj(v: unknown): v is Record<string, unknown> {
