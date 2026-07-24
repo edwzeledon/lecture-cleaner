@@ -119,7 +119,9 @@ export default function ResultsPage() {
         <div>
           <h1 className="font-display text-lg font-semibold leading-tight">{job.originalFilename}</h1>
           <p className="text-sm text-muted">
-            Original {fmt(job.originalDuration)} → {fmt(job.outputDuration)} review
+            {job.originalDuration !== undefined
+              ? `Original ${fmt(job.originalDuration)} → ${fmt(job.outputDuration)} review`
+              : `${fmt(job.outputDuration)} review`}
           </p>
         </div>
         <a href="/" className="text-sm text-accent hover:underline">← New lecture</a>
