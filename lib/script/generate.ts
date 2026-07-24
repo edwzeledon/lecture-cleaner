@@ -213,9 +213,24 @@ export async function generateReviewScript(
     warnings.push(`Outline allocates ${allocated} words (target ${target}).`);
   }
 
+  // When the clamp fired, don't hand the script model a self-contradicting
+  // outline (sections summing to the unclamped proposal alongside a target
+  // that says otherwise) — rescale it to match the enforced target.
+  const promptOutline: Outline =
+    target === outline.totalWords
+      ? outline
+      : {
+          ...outline,
+          totalWords: target,
+          sections: outline.sections.map((s) => ({
+            ...s,
+            wordAllocation: Math.round((s.wordAllocation * target) / outline.totalWords),
+          })),
+        };
+
   // 2. Script following the outline (load-bearing: invalid → stage fails).
   const raw = await generator.generateJsonWithDocument(
-    buildReviewScriptPrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, outline, target),
+    buildReviewScriptPrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, promptOutline, target),
     inputs.deckPdf
   );
   let script = validateReviewScript(raw, inputs.pageCount);
