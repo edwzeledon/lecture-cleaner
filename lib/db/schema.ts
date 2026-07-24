@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 export function getDatabasePath(): string {
   return process.env.DB_PATH || path.join(process.cwd(), 'data', 'lecture-cleaner.db');
@@ -15,13 +15,21 @@ export function initializeDatabase(): Database.Database {
   const db = new Database(dbPath);
   db.pragma('foreign_keys = ON');
 
-  const version = db.pragma('user_version', { simple: true }) as number;
+  let version = db.pragma('user_version', { simple: true }) as number;
   if (existed && version === 3) {
     // v5 additive migration: no data rewrite.
     db.exec(`ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard';`);
     db.exec(`ALTER TABLE jobs ADD COLUMN warnings TEXT;`);
+    version = 4;
+  }
+  if (existed && version === 4) {
+    // v6 additive migration: agent-chosen length target. No data rewrite.
+    db.exec(`ALTER TABLE jobs ADD COLUMN target_words INTEGER;`);
+    db.exec(`ALTER TABLE jobs ADD COLUMN target_rationale TEXT;`);
+    version = SCHEMA_VERSION;
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
-  } else if (existed && version !== SCHEMA_VERSION) {
+  }
+  if (existed && version !== SCHEMA_VERSION) {
     db.close();
     throw new Error(
       `Database schema is v${version}, expected v${SCHEMA_VERSION}. ` +
@@ -42,6 +50,8 @@ export function initializeDatabase(): Database.Database {
       audience_level TEXT NOT NULL DEFAULT 'undergraduate',
       mode TEXT NOT NULL DEFAULT 'standard',
       warnings TEXT,
+      target_words INTEGER,
+      target_rationale TEXT,
       transcript_path TEXT,
       slides_path TEXT,
       notes_path TEXT,
