@@ -36,9 +36,8 @@ function countNarrationWords(scenes: LectureScript['scenes']): number {
 }
 
 function formatDuration(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = Math.round(seconds % 60);
-  return `${m}:${String(s).padStart(2, '0')}`;
+  const total = Math.round(seconds);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
 function main(): void {
@@ -49,6 +48,17 @@ function main(): void {
   }
 
   const db = new Database(dbPath, { readonly: true });
+
+  // Check schema version before querying
+  const schemaVersion = db.pragma('user_version', { simple: true }) as number;
+  if (schemaVersion !== 5) {
+    console.log(
+      `Database schema is v${schemaVersion}, expected v5 — start the app once to migrate, or run: npm run db:reset`
+    );
+    db.close();
+    process.exit(0);
+  }
+
   let jobs: JobRow[];
   try {
     jobs = db
