@@ -254,6 +254,17 @@ describe('generateReviewScript', () => {
     expect(warnings.some((w) => /clamped to 1000/.test(w))).toBe(true);
   });
 
+  it('hands the script prompt a clamped outline with rescaled allocations', async () => {
+    const gen = fake({ outline: { ...OUTLINE, totalWords: 200 } }); // standard → clamped up to 1000
+    await generateReviewScript(gen, INPUTS);
+    const scriptCall = gen.calls.find((c) => c.prompt.includes('approved outline EXACTLY'))!;
+    expect(scriptCall.prompt).toContain('"totalWords":1000');
+    expect(scriptCall.prompt).not.toContain('"totalWords":200');
+    // allocations rescaled: 700 → 3500, 500 → 2500 (×5), summing to the clamped total
+    expect(scriptCall.prompt).toContain('"wordAllocation":3500');
+    expect(scriptCall.prompt).toContain('"wordAllocation":2500');
+  });
+
   it('clamps an oversized proposal to the mode maximum, per mode', async () => {
     const gen = fake({ outline: { ...OUTLINE, totalWords: 5000 } });
     const { targetWords } = await generateReviewScript(gen, { ...INPUTS, mode: 'quick' });
