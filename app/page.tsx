@@ -24,6 +24,7 @@ export default function HomePage() {
   const [jobs, setJobs] = useState<PublicJob[]>([]);
 
   const slidesInputRef = useRef<HTMLInputElement>(null);
+  const dragDepth = useRef(0);
   const [slidesFile, setSlidesFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
   const [dropNotice, setDropNotice] = useState<string | null>(null);
@@ -47,6 +48,7 @@ export default function HomePage() {
 
   function onDrop(e: React.DragEvent<HTMLDivElement>) {
     e.preventDefault();
+    dragDepth.current = 0;
     setDragging(false);
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
@@ -104,7 +106,7 @@ export default function HomePage() {
 
       <div className="mx-auto max-w-2xl px-8 py-10">
         <form onSubmit={handleSubmit} className="relative rounded-xl border border-line bg-surface p-6">
-          <span className="absolute right-4 top-4 rounded-md border border-line px-2 py-0.5 font-display text-xs text-accent">
+          <span className="absolute right-4 top-4 rounded-md border border-line bg-bg px-2 py-0.5 font-display text-xs text-accent">
             01
           </span>
 
@@ -123,13 +125,14 @@ export default function HomePage() {
               }}
               onDragEnter={(e) => {
                 e.preventDefault();
+                dragDepth.current += 1;
                 setDragging(true);
               }}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragging(true);
+              onDragOver={(e) => e.preventDefault()}
+              onDragLeave={() => {
+                dragDepth.current = Math.max(0, dragDepth.current - 1);
+                if (dragDepth.current === 0) setDragging(false);
               }}
-              onDragLeave={() => setDragging(false)}
               onDrop={onDrop}
               className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-10 text-center transition-colors ${
                 dragging ? 'border-accent bg-accent/10' : 'border-line hover:border-accent'
@@ -178,7 +181,6 @@ export default function HomePage() {
               accept=".pdf,.pptx"
               onChange={onSlidesChange}
               tabIndex={-1}
-              aria-hidden="true"
               className="pointer-events-none absolute bottom-0 left-1/2 h-0 w-0 -translate-x-1/2 opacity-0"
             />
           </div>
