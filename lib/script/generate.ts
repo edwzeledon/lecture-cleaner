@@ -4,7 +4,7 @@ import {
   buildOutlinePrompt, buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt,
   buildCompressionPrompt, WORD_BUDGETS, budgetMinutes,
 } from '@/lib/gemini/prompts';
-import { validateOutline, validateReviewScript, validateReviewScenes, validateCoverage } from './schema';
+import { validateOutline, validateReviewScript, validateReviewScenes, validateCoverage, Outline } from './schema';
 
 export function formatTranscript(segments: TranscriptSegment[]): string {
   return segments
@@ -124,6 +124,54 @@ export function insertRepairScenes(scenes: Scene[], repairs: Scene[]): Scene[] {
     }
   }
   return result;
+}
+
+/** Overshoot up to this factor of the target ships as-is (inside wpm measurement noise). */
+export const TRIM_TOLERANCE = 1.1;
+
+/**
+ * Scene-level priority trim: within the tolerance band the script ships
+ * unchanged; past it, scenes are dropped from the lowest-priority outline
+ * sections (tail-first) until the total fits the target. Never dropped: the
+ * roadmap (first) and checklist (last) scenes, scenes in `protectedScenes`
+ * (audit repairs, matched by object identity), and the last surviving scene
+ * of any section — the roadmap slide advertises every section, so a section
+ * may shrink but never vanish. May return a partial trim still over target;
+ * the caller warns.
+ */
+export function trimToTarget(
+  scenes: Scene[],
+  outline: Outline,
+  target: number,
+  protectedScenes: Set<Scene> = new Set()
+): { scenes: Scene[]; dropped: Scene[] } {
+  if (countNarrationWords(scenes) <= target * TRIM_TOLERANCE) return { scenes, dropped: [] };
+
+  const priorityOf = new Map(outline.sections.map((s) => [s.title, s.priority]));
+  const kept = [...scenes];
+  const dropped: Scene[] = [];
+
+  // Recomputed each round: lowest priority first, then tail→head. O(n²) on ~30 scenes.
+  const nextCandidate = () =>
+    kept
+      .map((s, i) => ({ s, i, p: priorityOf.get(s.sectionTitle!) }))
+      .filter(
+        ({ s, i, p }) =>
+          p !== undefined &&
+          i !== 0 &&
+          i !== kept.length - 1 &&
+          !protectedScenes.has(s) &&
+          kept.filter((o) => o.sectionTitle === s.sectionTitle).length > 1
+      )
+      .sort((a, b) => b.p! - a.p! || b.i - a.i)[0];
+
+  while (countNarrationWords(kept) > target) {
+    const next = nextCandidate();
+    if (!next) break;
+    kept.splice(next.i, 1);
+    dropped.push(next.s);
+  }
+  return { scenes: kept, dropped };
 }
 
 /**
