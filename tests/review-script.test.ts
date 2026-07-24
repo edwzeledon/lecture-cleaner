@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
-  generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes,
+  generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes, trimToTarget,
 } from '@/lib/script/generate';
-import { validateReviewScript, validateReviewScenes, validateOutline } from '@/lib/script/schema';
+import { validateReviewScript, validateReviewScenes, validateOutline, Outline } from '@/lib/script/schema';
 import { WORD_BUDGETS } from '@/lib/gemini/prompts';
 import { JsonGenerator } from '@/lib/gemini';
 import { Scene } from '@/lib/types';
@@ -405,5 +405,76 @@ describe('formatTranscript', () => {
     ]);
     expect(text).toContain('[0.0-40.0] Professor: Bubble sort');
     expect(text.split('\n')).toHaveLength(2);
+  });
+});
+
+describe('trimToTarget', () => {
+  const words = (n: number) => Array(n).fill('w').join(' ');
+  const TRIM_OUTLINE: Outline = {
+    totalWords: 100,
+    rationale: 'test',
+    sections: [
+      { title: 'A', deckPages: [1, 2], priority: 1, wordAllocation: 60 },
+      { title: 'B', deckPages: [3, 4], priority: 3, wordAllocation: 40 },
+    ],
+  };
+  // roadmap + 2×A + 2×B + checklist = 140 narration words
+  const scenes = (): Scene[] => [
+    { sectionTitle: 'Overview', slideTitle: 'O', narration: words(10) },
+    { sectionTitle: 'A', slideTitle: 'A1', narration: words(30) },
+    { sectionTitle: 'A', slideTitle: 'A2', narration: words(30) },
+    { sectionTitle: 'B', slideTitle: 'B1', narration: words(30) },
+    { sectionTitle: 'B', slideTitle: 'B2', narration: words(30) },
+    { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: words(10) },
+  ];
+
+  it('returns scenes unchanged within the 10% tolerance band', () => {
+    const input = scenes();
+    const { scenes: out, dropped } = trimToTarget(input, TRIM_OUTLINE, 130); // 140 <= 143
+    expect(out).toEqual(input);
+    expect(dropped).toEqual([]);
+  });
+
+  it('drops lowest-priority tail scenes first and stops once under target', () => {
+    const { scenes: out, dropped } = trimToTarget(scenes(), TRIM_OUTLINE, 100); // 140 > 110
+    // B2 (priority 3, tail) → 110; B1 is last-of-section → protected; A2 (tail of priority 1) → 80
+    expect(dropped.map((s) => s.slideTitle)).toEqual(['B2', 'A2']);
+    expect(out.map((s) => s.slideTitle)).toEqual(['O', 'A1', 'B1', 'K']);
+  });
+
+  it('never drops the last surviving scene of a section', () => {
+    const { scenes: out } = trimToTarget(scenes(), TRIM_OUTLINE, 10); // impossible target
+    // one scene per body section survives, plus roadmap and checklist
+    expect(out.map((s) => s.slideTitle)).toEqual(['O', 'A1', 'B1', 'K']);
+  });
+
+  it('never drops roadmap or checklist, even when their sections appear in the outline', () => {
+    const outline: Outline = {
+      ...TRIM_OUTLINE,
+      sections: [
+        ...TRIM_OUTLINE.sections,
+        { title: 'Overview', deckPages: [1, 1], priority: 3, wordAllocation: 0 },
+        { title: 'Key takeaways', deckPages: [5, 5], priority: 3, wordAllocation: 0 },
+      ],
+    };
+    const { scenes: out } = trimToTarget(scenes(), outline, 10);
+    expect(out[0].slideTitle).toBe('O');
+    expect(out[out.length - 1].slideTitle).toBe('K');
+  });
+
+  it('never drops protected scenes (audit repairs)', () => {
+    const input = scenes();
+    const b2 = input[4];
+    const { scenes: out, dropped } = trimToTarget(input, TRIM_OUTLINE, 100, new Set([b2]));
+    expect(out).toContain(b2);
+    expect(dropped).not.toContain(b2);
+  });
+
+  it('returns a partial trim when nothing eligible remains', () => {
+    const input = scenes();
+    const all = new Set(input);
+    const { scenes: out, dropped } = trimToTarget(input, TRIM_OUTLINE, 10, all);
+    expect(out).toEqual(input); // everything protected → nothing dropped, caller warns
+    expect(dropped).toEqual([]);
   });
 });
