@@ -60,6 +60,9 @@ export interface Job {
   lectureContext: LectureContext;
   mode: ReviewMode;
   warnings?: string[];
+  /** Agent-chosen narration word target (clamped), set at script generation. */
+  targetWords?: number;
+  targetRationale?: string;
   transcriptPath?: string;
   slidesPath?: string;
   notesPath?: string;
