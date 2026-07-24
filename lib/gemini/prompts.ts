@@ -1,19 +1,33 @@
 import { LectureContext, LectureScript, ReviewMode } from '@/lib/types';
 import { MissingTopic, Outline } from '@/lib/script/schema';
 
-/** Total narration word budgets per mode (≈140 spoken words/minute on edge-tts). */
-export const WORD_BUDGETS: Record<ReviewMode, number> = { quick: 780, standard: 2450 };
+/** Guard rails for the outline's self-chosen totalWords — runaway protection, not steering. */
+export const BUDGET_RANGE: Record<ReviewMode, { min: number; max: number }> = {
+  quick: { min: 350, max: 1600 },
+  standard: { min: 1000, max: 4000 },
+};
 
-/** Human-readable target used in prompts and warnings. */
-export function budgetMinutes(mode: ReviewMode): number {
-  return mode === 'quick' ? 7 : 20;
+/** Measured edge-tts speaking rate midpoint (observed 102-132 wpm across runs). */
+export const SPOKEN_WPM = 115;
+
+/** Human-readable duration estimate used in warnings and UI copy. */
+export function estimateMinutes(words: number): number {
+  return Math.round(words / SPOKEN_WPM);
 }
+
+/** Editorial stance each mode hands to the outline call — mode no longer fixes a length. */
+export const MODE_STANCE: Record<ReviewMode, string> = {
+  quick:
+    'QUICK review: include only what is genuinely exam-critical — core definitions, central theorems and algorithms, and the single best worked example per concept. Drop everything else.',
+  standard:
+    'STANDARD review: include exam-critical material plus important supporting explanations and examples. Drop tangents, administrative talk, and low-value detail.',
+};
 
 export const REVIEW_SYSTEM_PROMPT = `You are an expert lecturer creating a SHORT REVIEW VIDEO from a slide deck (and, when provided, the lecture transcript and student notes). The viewer has already studied this material once — your job is a fast, high-value refresher, NOT complete coverage.
 
 Rules:
 1. PRIORITIZE. Core concepts, definitions, worked examples, and anything the transcript shows the instructor emphasized (exam hints, "this will be on the test") come first. DROP administrative talk, tangents, redundant re-explanations, and low-value detail. It is correct to leave material out — this is a review, not a replacement.
-2. HARD LENGTH BUDGET: every request states a total narration word budget. Count as you write. Fewer, denser scenes beat many thin ones.
+2. LENGTH: every request states a total narration word budget that was chosen from this deck's actual content. Count as you write — running over costs whole scenes in a later trim pass, never a rewrite. Fewer, denser scenes beat many thin ones.
 3. VISUALS. For each scene EITHER:
    - set "originalSlide" to a 1-based page number when that page is a HIGH-VALUE VISUAL you can see in the PDF (a diagram, chart, graph, worked figure, annotated example) that words alone cannot replace; OR
    - provide "slideTitle" plus 3-5 short "slideBullets" for a clean generated review slide (the default for text-heavy or bullet-point pages — re-synthesize those, do not show them verbatim).
@@ -24,6 +38,8 @@ Rules:
 Always respond with valid JSON only, matching the schema in the user message exactly.`;
 
 const OUTLINE_JSON_SCHEMA = `{
+  "totalWords": <total narration words you chose for the whole review>,
+  "rationale": "<one sentence justifying that total from the deck's content>",
   "sections": [
     {
       "title": "<short topic-section name>",
@@ -75,14 +91,16 @@ export function buildOutlinePrompt(
   pageCount: number,
   transcriptText: string | null,
   notesText: string | null,
-  budget: number
+  mode: ReviewMode
 ): string {
+  const range = BUDGET_RANGE[mode];
   return [
     `Plan a review-video OUTLINE for this lecture. Do NOT write narration yet.`,
     `Lecture context:\n${contextBlock(context)}`,
     `The attached PDF is the slide deck: ${pageCount} pages.`,
     ...transcriptOrNotesBlocks(transcriptText, notesText),
-    `Break the lecture into 3-8 topic sections in teaching order. For each give the deck page range it draws from, a priority, and a wordAllocation. The wordAllocation values must sum to at most ${budget} words total — allocate more to priority-1 sections and give priority-3 sections little or nothing.`,
+    MODE_STANCE[mode],
+    `Choose the TOTAL narration word count for this review yourself, between ${range.min} and ${range.max} words: pick the SHORTEST total that still teaches everything worth keeping under this stance — never pad toward the maximum. Justify the choice in one sentence in "rationale". Then break the lecture into 3-8 topic sections in teaching order. For each give the deck page range it draws from, a priority, and a wordAllocation; the wordAllocation values must sum to "totalWords" — allocate more to priority-1 sections and give priority-3 sections little or nothing.`,
     `Respond with JSON only, exactly this schema:\n${OUTLINE_JSON_SCHEMA}`,
   ]
     .filter(Boolean)
@@ -134,13 +152,5 @@ export function buildRepairScenesPrompt(
     `Using the attached slide deck, write ONE concise review scene per missing concept (same rules as before: TTS-ready narration; originalSlide only for a genuinely visual page, otherwise slideTitle + slideBullets). Keep each scene SHORT — the total script has a hard ${budget}-word budget.`,
     `Set each scene's "sectionTitle" to EXACTLY one of these existing sections (choose the best fit): ${allowedSections.map((s) => JSON.stringify(s)).join(', ')}.`,
     `Respond with JSON only: {"scenes": [{"sectionTitle": "...", "originalSlide": <n> | "slideTitle": "...", "slideBullets": ["..."], "narration": "...", "sourceStart": <s>, "sourceEnd": <s>}]}`,
-  ].join('\n\n');
-}
-
-export function buildCompressionPrompt(script: LectureScript, budget: number): string {
-  return [
-    `Rewrite the following review script so the TOTAL narration across all scenes is at most ${budget} words. Keep the same scenes, order, sectionTitle values, visual choices (originalSlide / slideTitle+slideBullets), qa list, and source ranges — tighten ONLY the narration wording. The roadmap (first) and checklist (last) scenes must remain. Merge scenes only if two cover the same concept.`,
-    `Current script JSON:\n${JSON.stringify(script)}`,
-    `Respond with JSON only, in the same schema as the input.`,
   ].join('\n\n');
 }

@@ -8,11 +8,12 @@ export {
 } from './client';
 export {
   REVIEW_SYSTEM_PROMPT,
-  WORD_BUDGETS,
-  budgetMinutes,
+  BUDGET_RANGE,
+  SPOKEN_WPM,
+  estimateMinutes,
+  MODE_STANCE,
   buildOutlinePrompt,
   buildReviewScriptPrompt,
   buildAuditPrompt,
   buildRepairScenesPrompt,
-  buildCompressionPrompt,
 } from './prompts';

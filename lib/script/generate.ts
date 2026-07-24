@@ -2,7 +2,7 @@ import { LectureContext, LectureScript, ReviewMode, Scene, TranscriptSegment } f
 import { JsonGenerator } from '@/lib/gemini';
 import {
   buildOutlinePrompt, buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt,
-  buildCompressionPrompt, WORD_BUDGETS, budgetMinutes,
+  BUDGET_RANGE, estimateMinutes,
 } from '@/lib/gemini/prompts';
 import { validateOutline, validateReviewScript, validateReviewScenes, validateCoverage, Outline } from './schema';
 
@@ -99,6 +99,10 @@ export interface ReviewScriptInputs {
 export interface ReviewScriptResult {
   script: LectureScript;
   warnings: string[];
+  /** Clamped word target the review was written against. */
+  targetWords: number;
+  /** The outline's one-sentence justification for the chosen length. */
+  targetRationale: string;
 }
 
 export function countNarrationWords(scenes: Scene[]): number {
@@ -175,41 +179,51 @@ export function trimToTarget(
 }
 
 /**
- * Outline-first review generation: an outline call plans the topic sections and
- * word allocations, a second call writes the arc-structured script following it,
- * an audit pass repairs exam-critical omissions (inserted at the end of their
- * body section), and a post-repair word-budget check triggers at most one
- * compression retry (never truncation — over-budget only warns).
+ * Outline-first review generation: the outline call plans the topic sections
+ * AND chooses the total length for this specific deck (clamped to the mode's
+ * guard range), a second call writes the arc-structured script following it,
+ * an audit pass repairs exam-critical omissions, and a post-repair trim drops
+ * low-priority scenes when the script runs more than 10% over the target —
+ * repairs, the roadmap/checklist, and each section's last scene are never
+ * dropped. Length handling is advisory: it warns, it never fails the job.
  */
 export async function generateReviewScript(
   generator: JsonGenerator,
   inputs: ReviewScriptInputs
 ): Promise<ReviewScriptResult> {
   const warnings: string[] = [];
-  const budget = WORD_BUDGETS[inputs.mode];
+  const range = BUDGET_RANGE[inputs.mode];
   const transcriptText =
     inputs.segments && inputs.segments.length > 0 ? formatTranscript(inputs.segments) : null;
 
-  // 1. Outline (load-bearing: invalid → stage fails).
+  // 1. Outline (load-bearing: invalid → stage fails). It chooses the length.
   const outlineRaw = await generator.generateJsonWithDocument(
-    buildOutlinePrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, budget),
+    buildOutlinePrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, inputs.mode),
     inputs.deckPdf
   );
   const outline = validateOutline(outlineRaw, inputs.pageCount);
+  const target = Math.min(range.max, Math.max(range.min, outline.totalWords));
+  if (target !== outline.totalWords) {
+    warnings.push(
+      `Outline proposed ${outline.totalWords} words — clamped to ${target} (${inputs.mode} range ${range.min}-${range.max}).`
+    );
+  }
   const allocated = outline.sections.reduce((sum, s) => sum + s.wordAllocation, 0);
-  if (allocated > budget * 1.25) {
-    warnings.push(`Outline allocates ${allocated} words (budget ${budget}).`);
+  if (allocated > target * 1.25) {
+    warnings.push(`Outline allocates ${allocated} words (target ${target}).`);
   }
 
   // 2. Script following the outline (load-bearing: invalid → stage fails).
   const raw = await generator.generateJsonWithDocument(
-    buildReviewScriptPrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, outline, budget),
+    buildReviewScriptPrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, outline, target),
     inputs.deckPdf
   );
   let script = validateReviewScript(raw, inputs.pageCount);
   if (!transcriptText && script.qa.length > 0) script = { ...script, qa: [] };
 
-  // 3. Audit → 4. repair (both degrade gracefully).
+  // 3. Audit → 4. repair (both degrade gracefully). Accepted repairs are
+  // exam-critical by construction → protected from the trim below.
+  let protectedScenes = new Set<Scene>();
   const auditRaw = await generator.generateJsonWithDocument(buildAuditPrompt(script), inputs.deckPdf);
   let missing: ReturnType<typeof validateCoverage> | null = null;
   try {
@@ -223,7 +237,7 @@ export async function generateReviewScript(
     bodySections.delete(script.scenes[script.scenes.length - 1].sectionTitle!);
 
     const repairRaw = await generator.generateJsonWithDocument(
-      buildRepairScenesPrompt(missing, [...bodySections], budget),
+      buildRepairScenesPrompt(missing, [...bodySections], target),
       inputs.deckPdf
     );
     let additional: Scene[] | null = null;
@@ -240,30 +254,25 @@ export async function generateReviewScript(
       }
       const deduped = filterDuplicateScenes(script.scenes, inBody);
       if (deduped.length > 0) {
+        protectedScenes = new Set(deduped);
         script = { ...script, scenes: insertRepairScenes(script.scenes, deduped) };
       }
     }
   }
 
-  // 5. Budget check AFTER repair: at most one compression call, warn never truncate.
-  if (countNarrationWords(script.scenes) > budget) {
-    const compressedRaw = await generator.generateJson(buildCompressionPrompt(script, budget));
-    let compressed: LectureScript | null = null;
-    try {
-      compressed = validateReviewScript(compressedRaw, inputs.pageCount);
-    } catch {
-      warnings.push('Compression response was invalid — keeping the uncompressed script.');
-    }
-    if (compressed && countNarrationWords(compressed.scenes) < countNarrationWords(script.scenes)) {
-      script = { ...script, scenes: compressed.scenes };
-    }
-    const words = countNarrationWords(script.scenes);
-    if (words > budget) {
-      warnings.push(
-        `Narration is ${words} words (budget ${budget}) — output may exceed ${budgetMinutes(inputs.mode)} minutes.`
-      );
-    }
+  // 5. Trim AFTER repair (replaces v5 compression): advisory, never fails.
+  const { scenes: trimmed, dropped } = trimToTarget(script.scenes, outline, target, protectedScenes);
+  if (dropped.length > 0) {
+    script = { ...script, scenes: trimmed };
+    const sections = [...new Set(dropped.map((s) => s.sectionTitle))].join(', ');
+    warnings.push(`Trimmed ${dropped.length} scene(s) to fit the ${target}-word target (from: ${sections}).`);
+  }
+  const words = countNarrationWords(script.scenes);
+  if (words > target) {
+    warnings.push(
+      `Narration is ${words} words (target ${target}) — output may run ~${estimateMinutes(words)} minutes.`
+    );
   }
 
-  return { script, warnings };
+  return { script, warnings, targetWords: target, targetRationale: outline.rationale };
 }
