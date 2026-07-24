@@ -257,7 +257,8 @@ export class ProcessingOrchestrator {
       await renderGeneratedSlide(
         s.slideTitle ?? `Part ${i + 1}`,
         s.slideBullets ?? [],
-        this.genSlidePath(jobId, i)
+        this.genSlidePath(jobId, i),
+        i + 1
       );
     }
 
