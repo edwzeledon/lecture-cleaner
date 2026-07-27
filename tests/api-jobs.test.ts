@@ -120,3 +120,50 @@ describe('POST /api/jobs mode validation', () => {
     expect(getJob(jobId)!.mode).toBe('quick');
   });
 });
+
+describe('GET /api/jobs/[id] scenesUrl field', () => {
+  beforeAll(() => {
+    closeDatabase();
+    initializeDatabase();
+  });
+
+  it('returns scenesUrl: null for a completed job without scenes.json', async () => {
+    const { completeJob } = await import('@/lib/db');
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+
+    // Mark job as completed
+    completeJob(jobId, `/outputs/${jobId}/condensed_lecture.mp4`, null, 120);
+
+    const res = await getJobRoute(new NextRequest('http://localhost'), params(jobId));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.scenesUrl).toBeNull();
+  });
+
+  it('returns scenesUrl with the correct path when scenes.json exists', async () => {
+    const path = await import('path');
+    const { completeJob } = await import('@/lib/db');
+    const { outputsDir } = await import('@/lib/paths');
+
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+
+    // Mark job as completed
+    completeJob(jobId, `/outputs/${jobId}/condensed_lecture.mp4`, null, 120);
+
+    // Create the output directory and write a stub scenes.json
+    const jobOutputDir = path.join(outputsDir(), jobId);
+    fs.mkdirSync(jobOutputDir, { recursive: true });
+    fs.writeFileSync(path.join(jobOutputDir, 'scenes.json'), JSON.stringify([]));
+
+    const res = await getJobRoute(new NextRequest('http://localhost'), params(jobId));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.scenesUrl).toBe(`/outputs/${jobId}/scenes.json`);
+  });
+});

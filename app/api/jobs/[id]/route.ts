@@ -13,6 +13,9 @@ function jobResponse(id: string) {
     job: toPublicJob(job),
     outputUrl: done && job.outputPath ? `/outputs/${job.id}/condensed_lecture.mp4` : null,
     qaDigestUrl: done && job.qaDigestPath ? `/outputs/${job.id}/qa_digest.md` : null,
+    scenesUrl: done && fs.existsSync(path.join(outputsDir(), job.id, 'scenes.json'))
+      ? `/outputs/${job.id}/scenes.json`
+      : null,
   };
 }
 
