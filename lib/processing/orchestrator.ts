@@ -14,11 +14,14 @@ import { createGeminiClient, JsonGenerator, REVIEW_SYSTEM_PROMPT } from '@/lib/g
 import { EdgeTtsEngine } from '@/lib/tts/edgeTts';
 import { TtsEngine } from '@/lib/tts/types';
 import {
-  renderScene, concatScenes, buildChapterMetadata, addChapters, validateRender,
+  renderScene, concatScenes, buildChapterMetadata, addChapters, validateRender, makeThumbnail,
 } from '@/lib/render/video';
 import { getVideoDuration } from '@/lib/ffmpeg';
 import { jobsDataDir, outputsDir } from '@/lib/paths';
-import { Job, JobStage, LectureContext, LectureScript, ReviewMode, Scene } from '@/lib/types';
+import {
+  Job, JobStage, LectureContext, LectureScript, ReviewMode, Scene,
+  SceneManifest, SceneManifestEntry,
+} from '@/lib/types';
 
 export interface JobInputs {
   slides: { name: string; content: Buffer };
@@ -321,8 +324,11 @@ export class ProcessingOrchestrator {
     if (slidePngs.length === 0) throw new Error('No slide images found for rendering');
 
     updateJobProgress(jobId, 'VIDEO_RENDER', 78, 'Rendering scenes');
+    const thumbsDir = path.join(d.outputs, 'thumbs');
+    fs.mkdirSync(thumbsDir, { recursive: true }); // also creates d.outputs
     const sceneFiles: string[] = [];
     const chapters: { title: string; start: number; end: number }[] = [];
+    const manifestScenes: SceneManifestEntry[] = [];
     let t = 0;
 
     const sectionIndex = new Map<string, number>();
@@ -345,6 +351,18 @@ export class ProcessingOrchestrator {
         start: t,
         end: t + dur,
       });
+      const thumbName = `scene-${String(i).padStart(3, '0')}.png`;
+      const thumbPath = path.join(thumbsDir, thumbName);
+      if (!fs.existsSync(thumbPath)) await makeThumbnail(png, thumbPath);
+      manifestScenes.push({
+        index: i,
+        start: t,
+        end: t + dur,
+        sectionTitle: scene.sectionTitle ?? '',
+        title: label,
+        narration: scene.narration,
+        thumbUrl: `/outputs/${jobId}/thumbs/${thumbName}`,
+      });
       t += dur;
       sceneFiles.push(out);
       updateJobProgress(
@@ -360,11 +378,17 @@ export class ProcessingOrchestrator {
     const metaPath = path.join(d.video, 'chapters.txt');
     fs.writeFileSync(metaPath, buildChapterMetadata(chapters));
     const finalPath = path.join(d.outputs, 'condensed_lecture.mp4');
-    fs.mkdirSync(d.outputs, { recursive: true });
     await addChapters(joined, metaPath, finalPath);
     await validateRender(finalPath, t);
 
     saveArtifact(jobId, 'final_video', finalPath, 'VIDEO_RENDER');
+
+    // Scene manifest powers the study player (timeline, narration, thumbnails).
+    const manifest: SceneManifest = { version: 1, jobId, duration: t, scenes: manifestScenes };
+    const scenesJsonPath = path.join(d.outputs, 'scenes.json');
+    fs.writeFileSync(scenesJsonPath, JSON.stringify(manifest, null, 2));
+    saveArtifact(jobId, 'scenes_manifest', scenesJsonPath, 'VIDEO_RENDER');
+
     let qaDigestPath: string | null = null;
     if (script.qa.length > 0) {
       qaDigestPath = path.join(d.outputs, 'qa_digest.md');
