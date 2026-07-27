@@ -86,6 +86,10 @@ describe('searchScenes', () => {
     expect(searchScenes('', scenes)).toEqual([]);
   });
 
+  it('returns [] for a whitespace-only query', () => {
+    expect(searchScenes('   ', scenes)).toEqual([]);
+  });
+
   it('is case-insensitive and matches narration', () => {
     const results = searchScenes('HEAP', scenes);
     expect(results).toHaveLength(2); // scene 1 narration mentions "heaps", scene 2 title+narration mention "Heaps"
