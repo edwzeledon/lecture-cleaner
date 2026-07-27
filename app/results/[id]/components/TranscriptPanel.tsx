@@ -23,11 +23,11 @@ const TranscriptParagraph = memo(function TranscriptParagraph({
       onClick={() => onSeek(scene.start)}
       aria-current={isActive ? 'true' : undefined}
       className={`block w-full border-l-2 px-3 py-2 text-left transition-colors focus-visible:-outline-offset-2 ${
-        isActive ? 'border-accent bg-accent/10' : 'border-transparent hover:bg-accent/5'
+        isActive ? 'border-accent' : 'border-transparent hover:bg-accent/5'
       }`}
     >
       <span className="block text-xs tabular-nums text-muted">
-        {formatTimestamp(scene.start)} · {scene.title}
+        {formatTimestamp(scene.start)} · <span className={isActive ? 'hl-swipe' : undefined}>{scene.title}</span>
       </span>
       <span className={`mt-1 block text-sm leading-relaxed ${isActive ? 'text-ink' : 'text-muted'}`}>
         {scene.narration}

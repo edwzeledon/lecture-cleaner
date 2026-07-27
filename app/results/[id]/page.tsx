@@ -97,7 +97,7 @@ export default function ResultsPage() {
     }
   }
 
-  if (error) return <main className="min-h-screen bg-bg p-10 text-accent-2">{error}</main>;
+  if (error) return <main className="min-h-screen bg-bg p-10 text-warn">{error}</main>;
   if (!data) return <main className="min-h-screen bg-bg p-10 text-muted">Loading…</main>;
   const { job, outputUrl, qaDigestUrl, scenesUrl } = data;
   const stageIndex = ORDER.indexOf(job.status);
@@ -158,11 +158,11 @@ export default function ResultsPage() {
                 const circleClass =
                   state === 'done' ? 'border-2 border-accent bg-accent'
                     : state === 'current' ? 'border-2 border-accent bg-gradient-to-r from-accent from-50% to-transparent to-50%'
-                    : state === 'failed' ? 'border-2 border-accent-2 bg-surface text-accent-2'
+                    : state === 'failed' ? 'border-2 border-warn bg-warn-bg text-warn'
                     : 'border-2 border-line bg-surface';
                 const labelClass =
                   state === 'current' ? 'text-ink font-medium'
-                    : state === 'failed' ? 'text-accent-2 font-medium'
+                    : state === 'failed' ? 'text-warn font-medium'
                     : 'text-muted';
                 const leftSolid = idx <= refIndex;
                 const rightSolid = idx < refIndex;
@@ -173,7 +173,11 @@ export default function ResultsPage() {
                         ? <span className={`flex-1 border-t ${leftSolid ? 'border-line' : 'border-dashed border-line'}`} />
                         : <span className="flex-1" />}
                       <span aria-hidden="true" className={`grid h-5 w-5 shrink-0 place-items-center rounded-full ${circleClass}`}>
-                        {state === 'failed' && <span className="text-[10px] font-bold leading-none">✕</span>}
+                        {state === 'failed' && (
+                          <svg viewBox="0 0 24 24" className="h-2.5 w-2.5" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" aria-hidden="true">
+                            <path d="M6 6l12 12M18 6L6 18" />
+                          </svg>
+                        )}
                       </span>
                       {p < TIMELINE.length - 1
                         ? <span className={`flex-1 border-t ${rightSolid ? 'border-line' : 'border-dashed border-line'}`} />
@@ -217,10 +221,10 @@ export default function ResultsPage() {
         {job.status === 'FAILED' && (
           <div className="relative rounded-xl border border-line bg-surface p-5">
             {indexTab()}
-            <p className="pr-10 font-display font-semibold text-accent-2">Failed during {job.errorStage}</p>
+            <p className="pr-10 font-display font-semibold text-warn">Failed during {job.errorStage}</p>
             <p className="mt-1 text-sm text-muted">{job.errorMessage}</p>
             <button onClick={retry} disabled={retrying}
-              className="mt-4 rounded-xl border border-accent-2 px-4 py-2 text-sm font-medium text-accent-2 transition-colors hover:bg-accent-2 hover:text-surface disabled:opacity-50">
+              className="mt-4 rounded-xl border border-warn px-4 py-2 text-sm font-medium text-warn transition-colors hover:bg-warn hover:text-surface disabled:opacity-50">
               {retrying ? 'Retrying…' : 'Retry from last checkpoint'}
             </button>
           </div>

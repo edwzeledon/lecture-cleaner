@@ -23,7 +23,7 @@ const ChapterRow = memo(function ChapterRow({ scene, isActive, onSeek }: Chapter
       onClick={() => onSeek(scene.start)}
       aria-current={isActive ? 'true' : undefined}
       className={`flex w-full items-start gap-3 border-l-2 px-3 py-2 text-left transition-colors focus-visible:-outline-offset-2 ${
-        isActive ? 'border-accent bg-accent/10' : 'border-transparent hover:bg-accent/5'
+        isActive ? 'border-accent' : 'border-transparent hover:bg-accent/5'
       }`}
     >
       {/* eslint-disable-next-line @next/next/no-img-element -- pre-scaled 320px PNG served straight from /outputs; the optimizer would add nothing */}
@@ -39,8 +39,11 @@ const ChapterRow = memo(function ChapterRow({ scene, isActive, onSeek }: Chapter
         className="aspect-video w-20 shrink-0 rounded-md border border-line object-cover"
       />
       <span className="min-w-0 flex-1">
-        <span className={`block text-sm text-ink ${isActive ? 'font-medium' : ''} line-clamp-2`}>
-          {scene.title}
+        {/* -mx/px buffer is a fixed no-op for layout (padding cancels margin); it
+            gives the hl-swipe child's negative-margin bleed room inside this
+            span's own clip box so line-clamp-2's overflow:hidden doesn't cut it. */}
+        <span className={`block text-sm text-ink ${isActive ? 'font-medium' : ''} line-clamp-2 -mx-[0.3em] px-[0.3em]`}>
+          <span className={isActive ? 'hl-swipe' : undefined}>{scene.title}</span>
         </span>
         <span className="mt-0.5 block text-xs tabular-nums text-muted">
           {formatTimestamp(scene.start)}
