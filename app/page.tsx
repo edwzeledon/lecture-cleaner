@@ -97,7 +97,7 @@ export default function HomePage() {
           </span>
           <div>
             <h1 className="font-display text-xl font-semibold leading-none">
-              Lecture<span className="text-accent">Cleaner</span>
+              Lecture<span className="hl-swipe-tilt">Cleaner</span>
             </h1>
             <p className="mt-1 text-sm text-muted">Slides in → short review video out</p>
           </div>
@@ -156,14 +156,35 @@ export default function HomePage() {
                     aria-label="Remove selected file"
                     className="ml-1 rounded text-muted hover:text-accent-2"
                   >
-                    ✕
+                    <svg
+                      aria-hidden="true"
+                      className="h-4 w-4"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
                   </button>
                 </div>
               ) : (
                 <>
-                  <span aria-hidden="true" className="text-2xl text-accent">
-                    ⇣
-                  </span>
+                  <svg
+                    aria-hidden="true"
+                    className="h-6 w-6 text-accent"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M12 2v16M7 12l5 5 5-5M2 20h20" />
+                  </svg>
                   <span className="mt-2 font-display text-base text-ink">drop your deck</span>
                   <span className="text-sm text-muted">or click to browse</span>
                   <span className="mt-2 text-xs text-muted">PDF · 32MB · 100 pages</span>
@@ -312,9 +333,9 @@ export default function HomePage() {
               {jobs.map((job) => {
                 const done = job.status === 'COMPLETED';
                 const failed = job.status === 'FAILED';
-                const dotClass = done ? 'bg-accent' : failed ? 'bg-accent-2' : 'bg-muted';
+                const dotClass = done ? 'bg-accent' : failed ? 'bg-warn' : 'bg-muted';
                 const label = done ? 'Done' : failed ? 'Failed' : `${job.progress}%`;
-                const labelClass = done ? 'text-accent' : failed ? 'text-accent-2' : 'text-muted';
+                const labelClass = done ? 'text-accent' : failed ? 'text-warn' : 'text-muted';
                 return (
                   <li key={job.id}>
                     <a
