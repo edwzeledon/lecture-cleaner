@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import {
-  renderScene, concatScenes, buildChapterMetadata, addChapters, validateRender,
+  renderScene, concatScenes, buildChapterMetadata, addChapters, validateRender, makeThumbnail,
 } from '@/lib/render/video';
 import { getVideoDuration } from '@/lib/ffmpeg';
 import { fixturePng, fixtureSilence } from './helpers/fixtures';
@@ -45,5 +45,26 @@ describe('render integration (requires ffmpeg)', () => {
 
     await validateRender(final, total); // within default tolerance
     await expect(validateRender(final, total + 60)).rejects.toThrow(/duration/i);
+  });
+});
+
+describe('makeThumbnail', () => {
+  it('downscales PNG fixture to smaller output', async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const input = fixturePng();
+    const output = path.join(OUT, 'thumbnail.png');
+
+    // Get source size
+    const sourceSize = fs.statSync(input).size;
+    expect(sourceSize).toBeGreaterThan(0);
+
+    // Create thumbnail
+    await makeThumbnail(input, output);
+
+    // Verify output exists, non-zero, and smaller than source
+    expect(fs.existsSync(output)).toBe(true);
+    const outputSize = fs.statSync(output).size;
+    expect(outputSize).toBeGreaterThan(0);
+    expect(outputSize).toBeLessThan(sourceSize);
   });
 });

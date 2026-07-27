@@ -81,3 +81,13 @@ export async function validateRender(outputPath: string, expectedDuration: numbe
     );
   }
 }
+
+/** Downscale a slide image to a thumbnail for browser preview. */
+export async function makeThumbnail(imagePath: string, outputPath: string, width = 320): Promise<void> {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  await runFFmpeg([
+    '-i', imagePath,
+    '-vf', `scale=${width}:-2`,
+    '-y', outputPath,
+  ]);
+}
