@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Render a review slide (title + bullets) to a 1280x720 PNG.
 
-Used when no original deck page is displayed. v7 identity: cream frame, olive
-spine bar, vertically centered content block, Fraunces title + Source Sans 3
-bullets, thin olive rule, olive bullet markers, and an optional index tab.
+Used when no original deck page is displayed. v9 "Highlight Reel" identity:
+paper-white frame, pen-ink type (Bricolage Grotesque title + Atkinson
+Hyperlegible bullets), a rotated yellow highlighter bar behind the first title
+line, a hairline rule, square pen-blue bullet markers, and an optional index tab.
 """
 import argparse
 import json
@@ -13,13 +14,13 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 WIDTH, HEIGHT = 1280, 720
-BG = (253, 251, 245)      # cream #FDFBF5
-INK = (31, 36, 23)        # ink #1F2417
-OLIVE = (85, 103, 46)     # olive #55672E
-BORDER = (228, 224, 210)  # #E4E0D2
-MUTED = (107, 112, 89)    # muted #6B7059 -- used for the bullet-overflow marker line
-
-SPINE_W = 14              # full-height olive spine at the left edge
+BG = (250, 250, 248)        # paper #FAFAF8
+INK = (34, 38, 61)          # pen ink #22263D
+ACCENT = (40, 70, 201)      # pen blue #2846C9
+BORDER = (230, 231, 227)    # hairline #E6E7E3
+MUTED = (92, 97, 114)       # muted #5C6172 -- used for the bullet-overflow marker line
+HIGHLIGHT = (253, 230, 138)  # highlighter yellow #FDE68A
+SURFACE = (255, 255, 255)   # raised surface #FFFFFF
 
 # Content block geometry (measured from the left edge of the frame).
 CONTENT_LEFT = 96
@@ -29,8 +30,21 @@ BULLET_MAX_W = WIDTH - BULLET_TEXT_X - 210  # cap bullets so text never crowds t
 TOP_BOTTOM_PAD = 64      # min padding above/below the centered block
 
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'assets', 'fonts')
-_SERIF = os.path.join(FONT_DIR, 'Fraunces.ttf')
-_SANS = os.path.join(FONT_DIR, 'SourceSans3.ttf')
+
+
+def _font_path(name):
+    return os.path.join(FONT_DIR, name)
+
+
+# Static instances -- no variable axes, so weight is a file choice, not a coordinate.
+_DISPLAY = {
+    600: _font_path('BricolageGrotesque-SemiBold.ttf'),
+    700: _font_path('BricolageGrotesque-Bold.ttf'),
+}
+_SANS = {
+    400: _font_path('AtkinsonHyperlegible-Regular.ttf'),
+    700: _font_path('AtkinsonHyperlegible-Bold.ttf'),
+}
 
 _FALLBACKS = [
     '/System/Library/Fonts/Helvetica.ttc',
@@ -51,30 +65,23 @@ def _fallback_font(size):
         return ImageFont.load_default()
 
 
-def load_serif(size, weight=600):
-    """Fraunces display serif. Axis order: [Optical Size, Weight, Softness, Wonky]."""
+def _load_static(table, size, weight, default_weight):
+    path = table.get(weight, table[default_weight])
     try:
-        f = ImageFont.truetype(_SERIF, size)
-        try:
-            f.set_variation_by_axes([144, weight, 0, 0])
-        except Exception:  # noqa: BLE001 -- non-variable build or old Pillow
-            print(f'warn: variation axes unavailable for {_SERIF}', file=sys.stderr)
-        return f
+        return ImageFont.truetype(path, size)
     except OSError:
+        print(f'warn: font unavailable, falling back: {path}', file=sys.stderr)
         return _fallback_font(size)
+
+
+def load_display(size, weight=700):
+    """Bricolage Grotesque display sans (static SemiBold 600 / Bold 700)."""
+    return _load_static(_DISPLAY, size, weight, 700)
 
 
 def load_sans(size, weight=400):
-    """Source Sans 3. Axis order: [Weight]."""
-    try:
-        f = ImageFont.truetype(_SANS, size)
-        try:
-            f.set_variation_by_axes([weight])
-        except Exception:  # noqa: BLE001
-            print(f'warn: variation axes unavailable for {_SANS}', file=sys.stderr)
-        return f
-    except OSError:
-        return _fallback_font(size)
+    """Atkinson Hyperlegible body sans (static Regular 400 / Bold 700)."""
+    return _load_static(_SANS, size, weight, 400)
 
 
 def wrap(draw, text, font, max_width):
@@ -96,7 +103,7 @@ def build_layout(draw, title, bullets, title_size, bullet_size):
 
     Rows: ('title', text, y, line_h) | ('rule', y) | ('bullet', text, y, line_h, first)
     """
-    title_font = load_serif(title_size)
+    title_font = load_display(title_size)
     bullet_font = load_sans(bullet_size)
 
     title_lh = int(title_size * 1.14)
@@ -253,10 +260,46 @@ def fit_layout(draw, title, bullets):
     return rows, total_h, tf, bf, FLOOR_TITLE, FLOOR_BULLET
 
 
+HIGHLIGHT_ANGLE = -1.5  # degrees; a hand-drawn marker stroke is never quite level
+
+
+def draw_highlight_bar(im, draw, text, font, x, y, title_size):
+    """Lay a rotated highlighter band behind one title line, then return.
+
+    Purely decorative: it is drawn inside the title row's own geometry using the
+    already-measured text, so it never feeds back into fit_layout /
+    drop_overflowing_bullets / truncate_rows. `text` is whatever those passes
+    settled on (possibly ellipsized), so the band can never be wider than
+    TITLE_MAX_W + 2 * pad.
+    """
+    text_w = min(draw.textlength(text, font=font), TITLE_MAX_W)
+    if text_w <= 0:
+        return
+
+    pad = int(title_size * 0.18)
+    bar_h = max(1, int(title_size * 0.82))
+    # Centre the band on the cap-height band of this line ('H' measured from the
+    # same left-ascender origin the text is drawn at), not on the full line box.
+    cap = draw.textbbox((0, 0), 'H', font=font)
+    cap_cy = y + (cap[1] + cap[3]) / 2
+
+    x0 = x - pad
+    x1 = x + text_w + pad
+    y0 = cap_cy - bar_h / 2
+    y1 = y0 + bar_h
+
+    overlay = Image.new('RGBA', im.size, (0, 0, 0, 0))
+    ImageDraw.Draw(overlay).rectangle([x0, y0, x1, y1], fill=HIGHLIGHT + (255,))
+    overlay = overlay.rotate(
+        HIGHLIGHT_ANGLE, resample=Image.BICUBIC, center=((x0 + x1) / 2, (y0 + y1) / 2)
+    )
+    im.paste(overlay, (0, 0), overlay)
+
+
 def draw_index_tab(d, number):
-    """Small rounded cream tab, top-right, olive Fraunces numeral (zero-padded)."""
+    """Small rounded white tab, top-right, pen-blue Bricolage numeral (zero-padded)."""
     label = f'{number:02d}'
-    font = load_serif(34, weight=600)
+    font = load_display(34, weight=600)
     tw = d.textlength(label, font=font)
     pad_x, pad_y = 20, 12
     box_w = int(tw + 2 * pad_x)
@@ -265,12 +308,12 @@ def draw_index_tab(d, number):
     x0 = x1 - box_w
     y0 = 34
     y1 = y0 + box_h
-    d.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=BG, outline=BORDER, width=1)
+    d.rounded_rectangle([x0, y0, x1, y1], radius=12, fill=SURFACE, outline=BORDER, width=1)
     # Vertically center the numeral in the tab using its bounding box.
     bbox = d.textbbox((0, 0), label, font=font)
     tx = x0 + (box_w - (bbox[2] - bbox[0])) / 2 - bbox[0]
     ty = y0 + (box_h - (bbox[3] - bbox[1])) / 2 - bbox[1]
-    d.text((tx, ty), label, font=font, fill=OLIVE)
+    d.text((tx, ty), label, font=font, fill=ACCENT)
 
 
 def main():
@@ -286,33 +329,36 @@ def main():
     im = Image.new('RGB', (WIDTH, HEIGHT), BG)
     d = ImageDraw.Draw(im)
 
-    # Full-height olive spine at the left edge.
-    d.rectangle([0, 0, SPINE_W, HEIGHT], fill=OLIVE)
-
     rows, total_h, title_font, bullet_font, title_size, bullet_size = fit_layout(d, args.title, bullets)
 
     y0 = max(TOP_BOTTOM_PAD, (HEIGHT - total_h) // 2)
     rule_w = min(TITLE_MAX_W, 520)
+    highlighted = False
 
     for row in rows:
         kind = row[0]
         if kind == 'title':
             _, text, ry, _lh = row
+            if not highlighted:
+                # Highlighter band behind the FIRST title line only, under the ink.
+                draw_highlight_bar(im, d, text, title_font, CONTENT_LEFT, y0 + ry, title_size)
+                highlighted = True
             d.text((CONTENT_LEFT, y0 + ry), text, font=title_font, fill=INK)
         elif kind == 'rule':
             _, ry = row
             ry_abs = y0 + ry
-            d.rectangle([CONTENT_LEFT, ry_abs, CONTENT_LEFT + rule_w, ry_abs + 2], fill=OLIVE)
+            d.rectangle([CONTENT_LEFT, ry_abs, CONTENT_LEFT + rule_w, ry_abs + 1], fill=BORDER)
         elif kind == 'bullet':
             _, text, ry, lh, first = row
             ry_abs = y0 + ry
             is_overflow_marker = text.startswith('… +')
             if first:
-                # Olive marker vertically centered on the first line's cap height.
+                # Square marker vertically centered on the first line's cap height.
                 cy = ry_abs + int(bullet_size * 0.46)
-                r = max(5, int(bullet_size * 0.15))
-                d.ellipse([CONTENT_LEFT, cy - r, CONTENT_LEFT + 2 * r, cy + r],
-                          fill=MUTED if is_overflow_marker else OLIVE)
+                s = max(9, int(bullet_size * 0.28))
+                top = cy - s // 2
+                d.rectangle([CONTENT_LEFT, top, CONTENT_LEFT + s, top + s],
+                            fill=MUTED if is_overflow_marker else ACCENT)
             d.text((BULLET_TEXT_X, ry_abs), text, font=bullet_font, fill=MUTED if is_overflow_marker else INK)
 
     if args.index is not None:
