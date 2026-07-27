@@ -90,6 +90,18 @@ describe('searchScenes', () => {
     expect(searchScenes('   ', scenes)).toEqual([]);
   });
 
+  it('trims leading/trailing whitespace and returns same results as trimmed query', () => {
+    const trimmedResults = searchScenes('heap', scenes);
+    const paddedResults = searchScenes('  heap  ', scenes);
+    expect(paddedResults).toHaveLength(trimmedResults.length);
+    for (let i = 0; i < trimmedResults.length; i++) {
+      expect(paddedResults[i].scene.index).toBe(trimmedResults[i].scene.index);
+      expect(paddedResults[i].match).toBe(trimmedResults[i].match);
+      expect(paddedResults[i].before).toBe(trimmedResults[i].before);
+      expect(paddedResults[i].after).toBe(trimmedResults[i].after);
+    }
+  });
+
   it('is case-insensitive and matches narration', () => {
     const results = searchScenes('HEAP', scenes);
     expect(results).toHaveLength(2); // scene 1 narration mentions "heaps", scene 2 title+narration mention "Heaps"
