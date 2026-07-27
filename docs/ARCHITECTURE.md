@@ -142,7 +142,7 @@ a failure.
 
 ## Design system
 
-The app UI and Pillow-rendered video slides share one design identity: **Warm Academic**, using Fraunces for headings and Source Sans 3 for body text, with a cream/olive semantic token palette. Video slide fonts are vendored as OFL-licensed TTFs in `assets/fonts/` with a system-font fallback chain. The web app supports dark mode via `prefers-color-scheme` CSS media query, with all colors defined as semantic CSS custom properties to keep light and dark variants in sync.
+The app UI and Pillow-rendered video slides share one design identity: **Highlight Reel**, using Bricolage Grotesque for headings and Atkinson Hyperlegible for body text, on a paper-white (`#FAFAF8`) field with pen-ink (`#22263D`) text, a pen-blue (`#2846C9`) accent, and a highlighter-yellow (`#FDE68A`) signature mark under titles. Video slide fonts are vendored as OFL-licensed TTFs in `assets/fonts/` with a system-font fallback chain, and `render_slide.py` reproduces the same tokens (paper field, pen-ink text, pen-blue accents, highlighter-yellow title bar) so rendered slides and the web app read as one identity. The web app supports dark mode via `prefers-color-scheme` CSS media query, with all colors defined as semantic CSS custom properties to keep light and dark variants in sync.
 
 ## Module map
 
