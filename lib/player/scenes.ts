@@ -85,10 +85,10 @@ function buildSnippet(
 /**
  * Case-insensitive search over narration, then title, then sectionTitle.
  * Returns at most one result per scene (first field with a match wins).
- * Empty (falsy) query returns [].
+ * Empty or whitespace-only query returns [].
  */
 export function searchScenes(query: string, scenes: SceneManifestEntry[]): SceneSearchResult[] {
-  if (!query) return [];
+  if (!query.trim()) return [];
 
   const queryLower = query.toLowerCase();
   const results: SceneSearchResult[] = [];
