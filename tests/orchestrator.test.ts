@@ -4,11 +4,13 @@ import path from 'path';
 import { execSync } from 'child_process';
 import {
   initializeDatabase, closeDatabase, getJob, getSegmentCount, createSegmentsFromTranscript,
+  safeAll,
 } from '@/lib/db';
 import { ProcessingOrchestrator } from '@/lib/processing';
 import { parseZoomTranscript } from '@/lib/transcript';
 import { JsonGenerator } from '@/lib/gemini';
 import { TtsEngine } from '@/lib/tts/types';
+import { SceneManifest } from '@/lib/types';
 import { fixturePdf } from './helpers/fixtures';
 
 function slideTextsPath(jobId: string): string {
@@ -18,6 +20,14 @@ function genSlidePath(jobId: string, index: number): string {
   return path.join(
     process.env.JOBS_DATA_DIR!, jobId, 'work', 'slides', `gen-${String(index).padStart(3, '0')}.png`
   );
+}
+function outputsPath(jobId: string, ...rest: string[]): string {
+  return path.join(process.env.OUTPUTS_DIR!, jobId, ...rest);
+}
+function artifactTypes(jobId: string): string[] {
+  return safeAll<{ artifact_type: string }>(
+    'SELECT artifact_type FROM artifacts WHERE job_id = @jobId', { jobId }
+  ).map((r) => r.artifact_type);
 }
 
 // fixturePdf() is a 2-page deck, so originalSlide: 2 is valid.
@@ -193,6 +203,67 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(job.errorMessage).toBeUndefined();
     expect(job.status).toBe('COMPLETED');
     expect(fs.existsSync(slideTextsPath(jobId))).toBe(true);
+  }, 180_000);
+
+  it('writes a scene manifest and thumbnails for the study player', async () => {
+    const orch = new ProcessingOrchestrator({ generator: fakeGenerator(), tts: fakeTts });
+    const jobId = await orch.prepareJob({
+      slides: deck(),
+      lectureContext: { lectureTopic: 'Sorting' },
+    });
+    await orch.processJob(jobId);
+
+    const job = getJob(jobId)!;
+    expect(job.status).toBe('COMPLETED');
+
+    const manifestPath = outputsPath(jobId, 'scenes.json');
+    expect(fs.existsSync(manifestPath)).toBe(true);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as SceneManifest;
+    expect(manifest.version).toBe(1);
+    expect(manifest.jobId).toBe(jobId);
+    expect(manifest.scenes).toHaveLength(SCRIPT.scenes.length);
+
+    // Timeline is gapless: starts at 0, each end meets the next start, last end == duration.
+    expect(manifest.scenes[0].start).toBe(0);
+    for (let i = 0; i < manifest.scenes.length - 1; i++) {
+      expect(manifest.scenes[i].end).toBe(manifest.scenes[i + 1].start);
+      expect(manifest.scenes[i].end).toBeGreaterThan(manifest.scenes[i].start);
+    }
+    const last = manifest.scenes[manifest.scenes.length - 1];
+    expect(last.end).toBe(manifest.duration);
+    expect(manifest.duration).toBeCloseTo(job.outputDuration!, 3);
+
+    // Entries mirror the script scenes (title falls back to `Slide N` for deck pages).
+    expect(manifest.scenes.map((s) => s.index)).toEqual([0, 1, 2]);
+    expect(manifest.scenes.map((s) => s.sectionTitle)).toEqual(
+      SCRIPT.scenes.map((s) => s.sectionTitle)
+    );
+    expect(manifest.scenes.map((s) => s.title)).toEqual([
+      'Overview', 'Slide 2', 'If you remember nothing else',
+    ]);
+    expect(manifest.scenes.map((s) => s.narration)).toEqual(
+      SCRIPT.scenes.map((s) => s.narration)
+    );
+    expect(manifest.scenes.map((s) => s.thumbUrl)).toEqual([
+      `/outputs/${jobId}/thumbs/scene-000.png`,
+      `/outputs/${jobId}/thumbs/scene-001.png`,
+      `/outputs/${jobId}/thumbs/scene-002.png`,
+    ]);
+
+    for (let i = 0; i < manifest.scenes.length; i++) {
+      const thumb = outputsPath(jobId, 'thumbs', `scene-${String(i).padStart(3, '0')}.png`);
+      expect(fs.existsSync(thumb)).toBe(true);
+      expect(fs.statSync(thumb).size).toBeGreaterThan(0);
+    }
+
+    expect(artifactTypes(jobId)).toContain('scenes_manifest');
+
+    // Resume on a COMPLETED job leaves the manifest byte-identical.
+    const before = fs.readFileSync(manifestPath, 'utf-8');
+    await orch.processJob(jobId);
+    expect(getJob(jobId)!.status).toBe('COMPLETED');
+    expect(getJob(jobId)!.errorMessage).toBeUndefined();
+    expect(fs.readFileSync(manifestPath, 'utf-8')).toBe(before);
   }, 180_000);
 
   it('resumes an interrupted job without redoing finished stages', async () => {
