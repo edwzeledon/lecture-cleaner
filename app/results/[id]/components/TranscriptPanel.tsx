@@ -1,8 +1,9 @@
 'use client';
 
-import { memo, useEffect, useMemo, useRef } from 'react';
+import { memo, useMemo } from 'react';
 import { formatTimestamp, groupBySection } from '@/lib/player/scenes';
 import type { SceneManifestEntry } from '@/lib/types';
+import { useAutoFollow } from './useAutoFollow';
 
 interface TranscriptParagraphProps {
   scene: SceneManifestEntry;
@@ -48,11 +49,10 @@ export default function TranscriptPanel({
   onSeek,
 }: TranscriptPanelProps) {
   const groups = useMemo(() => groupBySection(scenes), [scenes]);
-  const activeRef = useRef<HTMLLIElement | null>(null);
-
-  useEffect(() => {
-    activeRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  }, [activeSceneIndex]);
+  // Auto-follow playback within the rail's own scroller only — never the
+  // page. Runs when the active scene changes, and on mount (covers the
+  // panel remounting after a search query clears).
+  const activeRef = useAutoFollow<HTMLLIElement>(activeSceneIndex);
 
   return (
     <ul className="py-2">

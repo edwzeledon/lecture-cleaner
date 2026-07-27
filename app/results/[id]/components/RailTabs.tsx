@@ -85,7 +85,7 @@ export default function RailTabs({ scenes, activeSceneIndex, onSeek }: RailTabsP
         })}
       </div>
 
-      <div className="max-h-[50vh] overflow-y-auto lg:max-h-[32rem]">
+      <div data-rail-scroller className="max-h-[50vh] overflow-y-auto lg:max-h-[32rem]">
         {trimmed ? (
           <section aria-label="Search results">
             {results.length === 0 ? (
