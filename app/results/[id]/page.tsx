@@ -5,6 +5,7 @@ import { useParams } from 'next/navigation';
 import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
 import { estimateMinutes } from '@/lib/duration';
+import StudyPlayer from './components/StudyPlayer';
 
 const STAGES: { stage: JobStage; label: string }[] = [
   { stage: 'PARSING_INPUTS', label: 'Parsing slides & transcript' },
@@ -26,7 +27,13 @@ function fmt(seconds?: number): string {
   return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m ${s}s`;
 }
 
-interface JobPayload { job: PublicJob; outputUrl: string | null; qaDigestUrl: string | null }
+interface JobPayload {
+  job: PublicJob;
+  outputUrl: string | null;
+  qaDigestUrl: string | null;
+  /** Scene manifest for the study player; null for jobs rendered before it existed. */
+  scenesUrl: string | null;
+}
 
 export default function ResultsPage() {
   const { id } = useParams<{ id: string }>();
@@ -92,7 +99,7 @@ export default function ResultsPage() {
 
   if (error) return <main className="min-h-screen bg-bg p-10 text-accent-2">{error}</main>;
   if (!data) return <main className="min-h-screen bg-bg p-10 text-muted">Loading…</main>;
-  const { job, outputUrl, qaDigestUrl } = data;
+  const { job, outputUrl, qaDigestUrl, scenesUrl } = data;
   const stageIndex = ORDER.indexOf(job.status);
 
   // Sequential index-tab numbering, computed from cards actually rendered.
@@ -221,23 +228,12 @@ export default function ResultsPage() {
 
         {job.status === 'COMPLETED' && outputUrl && (
           <>
-            <section className="relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8">
-              {indexTab()}
-              <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
-              <video src={outputUrl} controls className="aspect-video w-full rounded-lg bg-black" />
-              <div className="mt-4 flex gap-3">
-                <a href={outputUrl} download
-                  className="rounded-xl bg-accent px-5 py-2.5 text-sm font-medium text-bg transition-colors hover:bg-ink">
-                  Download video
-                </a>
-                {qaDigestUrl && (
-                  <a href={qaDigestUrl} download
-                    className="rounded-xl border border-line px-5 py-2.5 text-sm font-medium text-ink transition-colors hover:border-accent">
-                    Download Q&A digest
-                  </a>
-                )}
-              </div>
-            </section>
+            <StudyPlayer
+              outputUrl={outputUrl}
+              qaDigestUrl={qaDigestUrl}
+              scenesUrl={scenesUrl ?? null}
+              indexTab={indexTab()}
+            />
             {digest && (
               <section className="relative rounded-xl border border-line bg-surface p-6">
                 {indexTab()}

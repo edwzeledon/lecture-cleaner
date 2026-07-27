@@ -58,6 +58,18 @@ export function groupBySection(scenes: SceneManifestEntry[]): SceneGroup[] {
   return groups;
 }
 
+/**
+ * Formats a scene time as `m:ss` (or `h:mm:ss` once past an hour) for chapter,
+ * transcript and search rows. Negative / non-finite inputs render as `0:00`.
+ */
+export function formatTimestamp(seconds: number): string {
+  const total = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const s = String(total % 60).padStart(2, '0');
+  const m = Math.floor(total / 60) % 60;
+  const h = Math.floor(total / 3600);
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
+}
+
 /** Returns the first case-insensitive match of `query` within `text`, or -1. */
 function findMatchIndex(text: string, queryLower: string): number {
   return text.toLowerCase().indexOf(queryLower);
