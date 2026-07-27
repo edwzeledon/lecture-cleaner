@@ -1,17 +1,18 @@
 import type { Metadata } from 'next';
-import { Fraunces, Source_Sans_3 } from 'next/font/google';
+import { Bricolage_Grotesque, Atkinson_Hyperlegible } from 'next/font/google';
 import './globals.css';
 
-const fraunces = Fraunces({
+const bricolage = Bricolage_Grotesque({
   subsets: ['latin'],
-  weight: ['500', '600', '700'],
-  variable: '--font-fraunces',
+  weight: ['600', '700', '800'],
+  variable: '--font-bricolage',
   display: 'swap',
 });
 
-const sourceSans = Source_Sans_3({
+const atkinson = Atkinson_Hyperlegible({
   subsets: ['latin'],
-  variable: '--font-source-sans',
+  weight: ['400', '700'],
+  variable: '--font-atkinson',
   display: 'swap',
 });
 
@@ -33,8 +34,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className={`${fraunces.variable} ${sourceSans.variable}`}>
-      <body className={sourceSans.className}>{children}</body>
+    <html lang="en" className={`${bricolage.variable} ${atkinson.variable}`}>
+      <body className={atkinson.className}>{children}</body>
     </html>
   );
 }

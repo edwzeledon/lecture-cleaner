@@ -1,32 +1,32 @@
 @import "tailwindcss";
 
 /*
- * v7 identity tokens — "Warm Academic, Evolved"
- * Semantic vars only; dark values via prefers-color-scheme (no toggle).
+ * v9 identity tokens — "Highlight Reel" (white paper, pen ink, one yellow swipe)
+ * Semantic vars only; dark via prefers-color-scheme (no toggle).
  */
 :root {
-  --bg: #FDFBF5;
+  --bg: #FAFAF8;
   --surface: #FFFFFF;
-  --ink: #1F2417;
-  --muted: #6B7059;
-  --line: #E4E0D2;
-  --accent: #55672E;
-  --accent-2: #B45309;
-  --warn-text: #C2410C;
-  --warn-bg: #FEF3E7;
+  --ink: #22263D;
+  --muted: #5C6172;
+  --line: #E6E7E3;
+  --accent: #2846C9;
+  --accent-2: #B41E63;
+  --warn-text: #B4231B;
+  --warn-bg: #FDEEEC;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #191C14;
-    --surface: #22261C;
-    --ink: #F2EFE6;
-    --muted: #A8AC9A;
-    --line: #3A3F2E;
-    --accent: #97B06B;
-    --accent-2: #E08A4C;
-    --warn-text: #E8A25B;
-    --warn-bg: #2C2418;
+    --bg: #15161B;
+    --surface: #1E2027;
+    --ink: #EEEFF2;
+    --muted: #9CA1AE;
+    --line: #343846;
+    --accent: #9DB0FF;
+    --accent-2: #F27BB2;
+    --warn-text: #F58A80;
+    --warn-bg: #33191B;
   }
 }
 
@@ -49,8 +49,8 @@
   --color-warn: var(--warn-text);
   --color-warn-bg: var(--warn-bg);
 
-  --font-display: var(--font-fraunces);
-  --font-sans: var(--font-source-sans);
+  --font-display: var(--font-bricolage);
+  --font-sans: var(--font-atkinson);
 }
 
 body {
@@ -87,4 +87,40 @@ body {
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--accent);
+}
+
+@layer components {
+  /* Highlighter swipe — fixed decorative values, not semantic tokens.
+     Exactly three consumers: wordmark (tilt), player active rows (swipe), Pillow slides. */
+  .hl-swipe {
+    background-color: #FDE68A;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+    padding: 0.08em 0.3em;
+    margin-inline: -0.3em;
+    border-radius: 0.14em 0.1em 0.16em 0.1em;
+  }
+  .hl-swipe-tilt {
+    position: relative;
+    z-index: 0;
+  }
+  .hl-swipe-tilt::before {
+    content: '';
+    position: absolute;
+    inset: 0.02em -0.3em;
+    background: #FDE68A;
+    border-radius: 0.14em 0.1em 0.16em 0.1em;
+    transform: rotate(-2deg);
+    z-index: -1;
+  }
+  @media (prefers-color-scheme: dark) {
+    .hl-swipe {
+      background-color: #4A3F14;
+      box-shadow: inset 0 -2px 0 0 #F5D66B;
+    }
+    .hl-swipe-tilt::before {
+      background: #4A3F14;
+      border-bottom: 2px solid #F5D66B;
+    }
+  }
 }
