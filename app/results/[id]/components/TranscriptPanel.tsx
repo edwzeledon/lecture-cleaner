@@ -27,7 +27,7 @@ const TranscriptParagraph = memo(function TranscriptParagraph({
       }`}
     >
       <span className="block text-xs tabular-nums text-muted">
-        {formatTimestamp(scene.start)} · <span className={isActive ? 'hl-swipe' : undefined}>{scene.title}</span>
+        {formatTimestamp(scene.start)} · <span className={isActive ? 'hl-swipe text-ink' : undefined}>{scene.title}</span>
       </span>
       <span className={`mt-1 block text-sm leading-relaxed ${isActive ? 'text-ink' : 'text-muted'}`}>
         {scene.narration}
