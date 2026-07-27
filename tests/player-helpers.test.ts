@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { findActiveSceneIndex, groupBySection, searchScenes } from '@/lib/player/scenes';
+import { findActiveSceneIndex, formatTimestamp, groupBySection, searchScenes } from '@/lib/player/scenes';
 import type { SceneManifestEntry } from '@/lib/types';
 
 function makeScene(overrides: Partial<SceneManifestEntry> = {}): SceneManifestEntry {
@@ -151,5 +151,24 @@ describe('searchScenes', () => {
     expect(results[0].after).toBe('');
     expect(results[0].match).toBe('needle');
     expect(results[0].before.length).toBeGreaterThan(0);
+  });
+});
+
+describe('formatTimestamp', () => {
+  it('formats sub-hour times as m:ss', () => {
+    expect(formatTimestamp(0)).toBe('0:00');
+    expect(formatTimestamp(9.7)).toBe('0:09');
+    expect(formatTimestamp(75)).toBe('1:15');
+    expect(formatTimestamp(600)).toBe('10:00');
+  });
+
+  it('formats times past an hour as h:mm:ss', () => {
+    expect(formatTimestamp(3600)).toBe('1:00:00');
+    expect(formatTimestamp(3725)).toBe('1:02:05');
+  });
+
+  it('clamps negative and non-finite input to 0:00', () => {
+    expect(formatTimestamp(-5)).toBe('0:00');
+    expect(formatTimestamp(Number.NaN)).toBe('0:00');
   });
 });
