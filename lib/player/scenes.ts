@@ -100,9 +100,10 @@ function buildSnippet(
  * Empty or whitespace-only query returns [].
  */
 export function searchScenes(query: string, scenes: SceneManifestEntry[]): SceneSearchResult[] {
-  if (!query.trim()) return [];
+  const q = query.trim();
+  if (!q) return [];
 
-  const queryLower = query.toLowerCase();
+  const queryLower = q.toLowerCase();
   const results: SceneSearchResult[] = [];
 
   for (const scene of scenes) {
@@ -111,7 +112,7 @@ export function searchScenes(query: string, scenes: SceneManifestEntry[]): Scene
     for (const field of fields) {
       const index = findMatchIndex(field, queryLower);
       if (index !== -1) {
-        const { before, match, after } = buildSnippet(field, index, query.length);
+        const { before, match, after } = buildSnippet(field, index, q.length);
         results.push({ scene, before, match, after });
         break;
       }
