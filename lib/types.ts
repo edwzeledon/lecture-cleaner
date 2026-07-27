@@ -89,9 +89,28 @@ export interface Artifact {
     | 'scene_audio'
     | 'scene_video'
     | 'final_video'
-    | 'qa_digest';
+    | 'qa_digest'
+    | 'scenes_manifest';
   filePath: string;
   stage: JobStage;
   checksum?: string;
   createdAt: string;
+}
+
+// Interactive Study Player: scene-synced manifest written alongside the final video.
+export interface SceneManifestEntry {
+  index: number;        // 0-based
+  start: number;        // seconds, inclusive
+  end: number;          // seconds, exclusive (last scene: == duration)
+  sectionTitle: string; // '' when absent
+  title: string;        // slideTitle ?? `Slide ${originalSlide}` ?? `Part ${i+1}` (same as chapter label logic)
+  narration: string;
+  thumbUrl: string;     // `/outputs/<jobId>/thumbs/scene-000.png`
+}
+
+export interface SceneManifest {
+  version: 1;
+  jobId: string;
+  duration: number;
+  scenes: SceneManifestEntry[];
 }
