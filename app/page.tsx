@@ -24,10 +24,12 @@ export default function HomePage() {
   const [error, setError] = useState<string | null>(null);
 
   const slidesInputRef = useRef<HTMLInputElement>(null);
+  const dropZoneRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
   const [slidesFile, setSlidesFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
   const [dropNotice, setDropNotice] = useState<string | null>(null);
+  const [slidesError, setSlidesError] = useState<string | null>(null);
 
   function openPicker() {
     slidesInputRef.current?.click();
@@ -36,7 +38,10 @@ export default function HomePage() {
   function onSlidesChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.currentTarget.files?.[0] ?? null;
     setSlidesFile(file);
-    if (file) setDropNotice(null);
+    if (file) {
+      setDropNotice(null);
+      setSlidesError(null);
+    }
   }
 
   function onDrop(e: React.DragEvent<HTMLDivElement>) {
@@ -55,6 +60,7 @@ export default function HomePage() {
     if (slidesInputRef.current) slidesInputRef.current.files = dt.files;
     setSlidesFile(file);
     setDropNotice(null);
+    setSlidesError(null);
   }
 
   function clearSlides() {
@@ -65,6 +71,14 @@ export default function HomePage() {
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    // Our check runs before native `required` validation would fire — this
+    // is the persistent, styleable error path; `required` stays as a backstop.
+    if (!slidesFile) {
+      setSlidesError('Choose a PDF or PPTX deck to review.');
+      dropZoneRef.current?.focus();
+      return;
+    }
+    setSlidesError(null);
     setSubmitting(true);
     setError(null);
     try {
@@ -102,9 +116,10 @@ export default function HomePage() {
 
       <div className="mx-auto max-w-6xl px-8 py-10">
         <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-8">
-          <form onSubmit={handleSubmit} className="space-y-8">
+          <form onSubmit={handleSubmit} noValidate className="space-y-8">
             {/* 01 — hero drop-zone */}
             <div className="relative rounded-xl border border-line bg-surface p-6">
+              <h2 className="sr-only">Upload your deck</h2>
               {tab()}
 
               {/* Drop-zone — top margin clears the absolute "01" index tab so its
@@ -112,6 +127,7 @@ export default function HomePage() {
                   card top; zone now starts at 24px padding + 24px margin = 48px). */}
               <div className="relative mt-6">
                 <div
+                  ref={dropZoneRef}
                   role="button"
                   tabIndex={0}
                   aria-label="Upload slide deck — drop a PDF or PPTX here, or activate to browse"
@@ -134,7 +150,11 @@ export default function HomePage() {
                   }}
                   onDrop={onDrop}
                   className={`flex min-h-[280px] cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-16 text-center [transition-property:color,background-color,border-color] ${
-                    dragging ? 'border-accent bg-accent/10' : 'border-line hover:border-accent'
+                    dragging
+                      ? 'border-accent bg-accent/10'
+                      : slidesError
+                        ? 'border-warn'
+                        : 'border-line hover:border-accent'
                   }`}
                 >
                   {slidesFile ? (
@@ -151,7 +171,7 @@ export default function HomePage() {
                           clearSlides();
                         }}
                         aria-label="Remove selected file"
-                        className="ml-1 rounded text-muted hover:text-accent-2"
+                        className="-m-3.5 rounded p-3.5 text-muted hover:text-accent-2"
                       >
                         <svg
                           aria-hidden="true"
@@ -204,13 +224,23 @@ export default function HomePage() {
                   className="pointer-events-none absolute bottom-0 left-1/2 h-0 w-0 -translate-x-1/2 opacity-0"
                 />
               </div>
-              {dropNotice && <p className="mt-2 text-sm text-warn">{dropNotice}</p>}
+              {slidesError && (
+                <p role="alert" className="mt-2 text-sm text-warn">
+                  {slidesError}
+                </p>
+              )}
+              {dropNotice && (
+                <p role="alert" className="mt-2 text-sm text-warn">
+                  {dropNotice}
+                </p>
+              )}
             </div>
 
             {/* 02 — optional detail, collapsed by default. Uncontrolled fields
                 inside a closed <details> are still in the DOM and form-associated,
                 so they submit exactly as before. */}
             <div className="relative rounded-xl border border-line bg-surface p-6">
+              <h2 className="sr-only">Fine-tune options</h2>
               {tab()}
 
               <details className="group">
@@ -239,8 +269,8 @@ export default function HomePage() {
                   <div className="grid grid-cols-2 gap-3">
                     <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line p-3 transition-colors has-[:checked]:border-accent has-[:checked]:bg-accent/5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent-2 has-[:focus-visible]:ring-offset-2 has-[:focus-visible]:ring-offset-surface">
                       <input type="radio" name="mode" value="standard" defaultChecked className="peer sr-only" />
-                      <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border border-line peer-checked:border-accent">
-                        <span className="h-2 w-2 rounded-full bg-accent opacity-0 peer-checked:opacity-100" />
+                      <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border border-line peer-checked:border-accent peer-checked:[&>span]:opacity-100">
+                        <span className="h-2 w-2 rounded-full bg-accent opacity-0" />
                       </span>
                       <span className="text-sm">
                         <span className="block font-medium text-ink">Standard</span>
@@ -249,8 +279,8 @@ export default function HomePage() {
                     </label>
                     <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line p-3 transition-colors has-[:checked]:border-accent has-[:checked]:bg-accent/5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent-2 has-[:focus-visible]:ring-offset-2 has-[:focus-visible]:ring-offset-surface">
                       <input type="radio" name="mode" value="quick" className="peer sr-only" />
-                      <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border border-line peer-checked:border-accent">
-                        <span className="h-2 w-2 rounded-full bg-accent opacity-0 peer-checked:opacity-100" />
+                      <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border border-line peer-checked:border-accent peer-checked:[&>span]:opacity-100">
+                        <span className="h-2 w-2 rounded-full bg-accent opacity-0" />
                       </span>
                       <span className="text-sm">
                         <span className="block font-medium text-ink">Quick</span>
@@ -274,7 +304,7 @@ export default function HomePage() {
                       type="file"
                       name="transcript"
                       accept=".vtt,.srt,.txt,.json"
-                      className="block w-full text-sm text-muted file:mr-3 file:rounded-lg file:border file:border-line file:bg-bg file:px-3 file:py-1 file:text-sm file:text-ink hover:file:border-accent"
+                      className="block w-full text-sm text-muted file:mr-3 file:rounded-lg file:border file:border-line file:bg-bg file:px-3 file:py-2 file:text-sm file:text-ink hover:file:border-accent"
                     />
                     <p className="mt-1 text-xs text-muted">
                       Zoom/YouTube captions (VTT, SRT, timestamped TXT, Whisper JSON) — adds instructor
@@ -290,7 +320,7 @@ export default function HomePage() {
                       type="file"
                       name="notes"
                       accept=".txt,.md"
-                      className="block w-full text-sm text-muted file:mr-3 file:rounded-lg file:border file:border-line file:bg-bg file:px-3 file:py-1 file:text-sm file:text-ink hover:file:border-accent"
+                      className="block w-full text-sm text-muted file:mr-3 file:rounded-lg file:border file:border-line file:bg-bg file:px-3 file:py-2 file:text-sm file:text-ink hover:file:border-accent"
                     />
                   </div>
                 </div>
@@ -305,7 +335,7 @@ export default function HomePage() {
                       id="courseName-input"
                       name="courseName"
                       placeholder="e.g. CS101"
-                      className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink placeholder:text-muted"
+                      className="w-full rounded-lg border border-line bg-surface px-3 py-2.5 text-base text-ink placeholder:text-muted sm:text-sm"
                     />
                   </div>
                   <div>
@@ -316,7 +346,7 @@ export default function HomePage() {
                       id="lectureTopic-input"
                       name="lectureTopic"
                       placeholder="e.g. Sorting"
-                      className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink placeholder:text-muted"
+                      className="w-full rounded-lg border border-line bg-surface px-3 py-2.5 text-base text-ink placeholder:text-muted sm:text-sm"
                     />
                   </div>
                 </div>
@@ -328,7 +358,7 @@ export default function HomePage() {
                     id="audienceLevel-input"
                     name="audienceLevel"
                     defaultValue="undergraduate"
-                    className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink"
+                    className="w-full rounded-lg border border-line bg-surface px-3 py-2.5 text-base text-ink sm:text-sm"
                   >
                     <option value="high_school">High school</option>
                     <option value="undergraduate">Undergraduate</option>
@@ -343,12 +373,20 @@ export default function HomePage() {
             <div className="relative rounded-xl border border-line bg-surface p-6">
               {tab()}
 
-              {error && <p className="mt-4 text-sm text-warn">{error}</p>}
+              <h2 className="font-display text-sm font-semibold uppercase tracking-wide text-muted">
+                Create
+              </h2>
+
+              {error && (
+                <p role="alert" className="mt-3 text-sm text-warn">
+                  {error}
+                </p>
+              )}
 
               <button
                 type="submit"
                 disabled={submitting}
-                className="mt-6 w-full rounded-xl bg-accent px-5 py-2.5 font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink disabled:opacity-50"
+                className="mt-4 w-full rounded-xl bg-accent px-5 py-2.5 font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink disabled:opacity-50"
               >
                 {submitting ? 'Uploading…' : 'Create review video'}
               </button>
