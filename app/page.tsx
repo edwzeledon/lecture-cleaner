@@ -69,12 +69,27 @@ export default function HomePage() {
     setDropNotice(null);
   }
 
+  // Gate lives on the submit button's onClick — it runs before the browser's
+  // native `required` validation, so it can preventDefault() the button's
+  // activation before a submit is even attempted (no bubble, no native GET
+  // fallback). If JS hasn't hydrated yet, `required` on the input is the
+  // backstop and blocks submission natively. Duplicated here defensively in
+  // case handleSubmit is ever reached some other way (e.g. Enter in a text
+  // field triggers form submit without going through the button's click).
+  function onSubmitClick(e: React.MouseEvent<HTMLButtonElement>) {
+    if (!slidesFile) {
+      e.preventDefault();
+      setSlidesError('Choose a PDF or PPTX deck to review.');
+      setDropNotice(null);
+      dropZoneRef.current?.focus();
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    // Our check runs before native `required` validation would fire — this
-    // is the persistent, styleable error path; `required` stays as a backstop.
     if (!slidesFile) {
       setSlidesError('Choose a PDF or PPTX deck to review.');
+      setDropNotice(null);
       dropZoneRef.current?.focus();
       return;
     }
@@ -116,7 +131,7 @@ export default function HomePage() {
 
       <div className="mx-auto max-w-6xl px-8 py-10">
         <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-8">
-          <form onSubmit={handleSubmit} noValidate className="space-y-8">
+          <form onSubmit={handleSubmit} className="space-y-8">
             {/* 01 — hero drop-zone */}
             <div className="relative rounded-xl border border-line bg-surface p-6">
               <h2 className="sr-only">Upload your deck</h2>
@@ -385,6 +400,7 @@ export default function HomePage() {
 
               <button
                 type="submit"
+                onClick={onSubmitClick}
                 disabled={submitting}
                 className="mt-4 w-full rounded-xl bg-accent px-5 py-2.5 font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink disabled:opacity-50"
               >
