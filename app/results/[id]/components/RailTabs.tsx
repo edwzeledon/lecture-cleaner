@@ -35,6 +35,17 @@ export default function RailTabs({ scenes, activeSceneIndex, onSeek }: RailTabsP
   // Tens of scenes — synchronous per keystroke, no debounce needed.
   const results = useMemo(() => searchScenes(query, scenes), [query, scenes]);
 
+  /**
+   * Selecting a tab also clears the query. While a query is active the results
+   * occupy the panel body, so without this the tabs would restyle and announce
+   * a new selection while showing the same content — a control that lights up
+   * and does nothing. Asking for a tab is asking to see that tab.
+   */
+  function selectTab(id: Tab) {
+    setTab(id);
+    setQuery('');
+  }
+
   function onTabKeyDown(e: React.KeyboardEvent<HTMLButtonElement>) {
     const current = TABS.findIndex((t) => t.id === tab);
     let next = -1;
@@ -45,7 +56,7 @@ export default function RailTabs({ scenes, activeSceneIndex, onSeek }: RailTabsP
     if (next === -1) return;
     e.preventDefault();
     const id = TABS[next].id;
-    setTab(id);
+    selectTab(id);
     tabRefs.current[id]?.focus();
   }
 
@@ -71,9 +82,12 @@ export default function RailTabs({ scenes, activeSceneIndex, onSeek }: RailTabsP
               // The panels are unmounted while search results occupy the body.
               aria-controls={trimmed ? undefined : `rail-panel-${t.id}`}
               tabIndex={selected ? 0 : -1}
-              onClick={() => setTab(t.id)}
+              onClick={() => selectTab(t.id)}
               onKeyDown={onTabKeyDown}
-              className={`-mb-px border-b-2 px-2 py-2 text-sm [transition-property:color,background-color,border-color] ${
+              // py-3 below sm keeps the tab box past the 44px touch minimum
+              // (20px line + 24px padding + 2px underline); sm: returns to the
+              // tighter desktop rhythm.
+              className={`-mb-px border-b-2 px-2 py-3 text-sm [transition-property:color,background-color,border-color] sm:py-2 ${
                 selected
                   ? 'border-accent font-medium text-ink'
                   : 'border-transparent text-muted hover:text-ink'

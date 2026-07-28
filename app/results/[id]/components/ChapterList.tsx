@@ -41,8 +41,10 @@ const ChapterRow = memo(function ChapterRow({ scene, isActive, onSeek }: Chapter
       <span className="min-w-0 flex-1">
         {/* -mx/px buffer is a fixed no-op for layout (padding cancels margin); it
             gives the hl-swipe child's negative-margin bleed room inside this
-            span's own clip box so line-clamp-2's overflow:hidden doesn't cut it. */}
-        <span className={`block text-sm text-ink ${isActive ? 'font-medium' : ''} line-clamp-2 -mx-[0.3em] px-[0.3em]`}>
+            span's own clip box so line-clamp-2's overflow:hidden doesn't cut it.
+            No `block` here: line-clamp-2 supplies its own display, and a
+            competing display utility on the same element silently defeats it. */}
+        <span className={`text-sm text-ink ${isActive ? 'font-medium' : ''} line-clamp-2 -mx-[0.3em] px-[0.3em]`}>
           <span className={isActive ? 'hl-swipe' : undefined}>{scene.title}</span>
         </span>
         <span className="mt-0.5 block text-xs tabular-nums text-muted">
