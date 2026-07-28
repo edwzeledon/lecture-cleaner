@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Skeleton } from '@/app/components/skeleton';
 import { findActiveSceneIndex } from '@/lib/player/scenes';
 import type { SceneManifest, SceneManifestEntry } from '@/lib/types';
 import NowPlayingStrip from './NowPlayingStrip';
@@ -13,7 +14,10 @@ const SEEK_EPSILON = 0.05;
 /** Stable empty array — keeps handler identities stable before the manifest resolves. */
 const NO_SCENES: SceneManifestEntry[] = [];
 
-/** `null` = still loading (or never requested); `'error'` = unusable manifest. */
+/**
+ * `null` = still loading (when `scenesUrl` is set) or never requested (when it is
+ * not — the fetch effect bails, so `null` is terminal); `'error'` = unusable manifest.
+ */
 type ManifestState = SceneManifest | null | 'error';
 
 /**
@@ -142,8 +146,49 @@ export default function StudyPlayer({
     </div>
   );
 
-  // Fallback: no manifest requested, still loading, or unusable — the exact
-  // pre-player experience.
+  // Loading: a manifest was requested and hasn't resolved yet. Renders at the
+  // loaded branch's exact outer geometry so the rail populating in place causes
+  // no width/position shift, and the video is the real one — playable at once.
+  if (scenesUrl != null && manifest === null) {
+    return (
+      <section
+        aria-busy="true"
+        className="relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8 lg:left-1/2 lg:w-[min(72rem,calc(100vw_-_4rem))] lg:-translate-x-1/2"
+      >
+        {indexTab}
+        <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
+        <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+          <div className="min-w-0">
+            <video src={outputUrl} controls className="aspect-video w-full rounded-lg bg-black" />
+            {/* Stand-in for NowPlayingStrip, at its border/padding geometry. */}
+            <div className="mt-4 rounded-xl border border-line bg-bg p-4">
+              <Skeleton className="h-3 w-24" />
+              <Skeleton className="mt-2 h-5 w-2/3" />
+            </div>
+            {downloads}
+          </div>
+          {/* Stand-in for RailTabs: tab header + four chapter rows. */}
+          <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
+            <Skeleton className="m-2 h-9" />
+            <div className="max-h-[50vh] overflow-hidden px-3 pb-3 space-y-2 lg:max-h-[32rem]">
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="flex items-start gap-3 px-3 py-2">
+                  <Skeleton className="aspect-video w-20 shrink-0 rounded-md" />
+                  <div className="min-w-0 flex-1">
+                    <Skeleton className="h-3 w-3/4" />
+                    <Skeleton className="mt-1.5 h-2.5 w-1/2" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  // Fallback: no manifest requested (old jobs without scenes.json) or an
+  // unusable one — the exact pre-player experience.
   if (!manifest || manifest === 'error') {
     return (
       <section className="relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8">
