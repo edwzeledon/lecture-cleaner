@@ -112,7 +112,7 @@ export default function HomePage() {
 
   return (
     <main id="main" tabIndex={-1} className="min-h-screen bg-bg text-ink">
-      <header className="border-b border-line px-8 py-5">
+      <header className="border-b border-line px-4 py-5 sm:px-8">
         <div className="mx-auto flex max-w-6xl items-center gap-3">
           <span
             aria-hidden="true"
@@ -129,7 +129,7 @@ export default function HomePage() {
         </div>
       </header>
 
-      <div className="mx-auto max-w-6xl px-8 py-10">
+      <div className="mx-auto max-w-6xl px-4 py-10 sm:px-8">
         <div className="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-8">
           <form onSubmit={handleSubmit} className="space-y-8">
             {/* 01 — hero drop-zone */}
