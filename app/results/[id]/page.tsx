@@ -99,10 +99,10 @@ export default function ResultsPage() {
     }
   }
 
-  if (error) return <main id="main" className="min-h-screen bg-bg p-10 text-warn">{error}</main>;
+  if (error) return <main id="main" tabIndex={-1} className="min-h-screen bg-bg p-10 text-warn">{error}</main>;
   if (!data) {
     return (
-      <main id="main" aria-busy="true" className="min-h-screen bg-bg text-ink">
+      <main id="main" tabIndex={-1} aria-busy="true" className="min-h-screen bg-bg text-ink">
         <span className="sr-only">Loading…</span>
         <header className="flex items-center justify-between border-b border-line px-8 py-4">
           <div>
@@ -161,7 +161,7 @@ export default function ResultsPage() {
       : stageIndex;
 
   return (
-    <main id="main" className="min-h-screen bg-bg text-ink">
+    <main id="main" tabIndex={-1} className="min-h-screen bg-bg text-ink">
       <header className="flex items-center justify-between border-b border-line px-8 py-4">
         <div>
           <h1 className="font-display text-lg font-semibold leading-tight">{job.originalFilename}</h1>
@@ -264,7 +264,7 @@ export default function ResultsPage() {
             <p className="pr-10 font-display font-semibold text-warn">Failed during {job.errorStage}</p>
             <p className="mt-1 text-sm text-muted">{job.errorMessage}</p>
             <button onClick={retry} disabled={retrying}
-              className="mt-4 rounded-xl border border-warn px-4 py-2 text-sm font-medium text-warn transition-colors hover:bg-warn hover:text-surface disabled:opacity-50">
+              className="mt-4 rounded-xl border border-warn px-4 py-2 text-sm font-medium text-warn [transition-property:color,background-color,border-color] hover:bg-warn hover:text-surface disabled:opacity-50">
               {retrying ? 'Retrying…' : 'Retry from last checkpoint'}
             </button>
           </div>

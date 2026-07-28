@@ -82,7 +82,7 @@ export default function HomePage() {
   const tab = createIndexTab();
 
   return (
-    <main id="main" className="min-h-screen bg-bg text-ink">
+    <main id="main" tabIndex={-1} className="min-h-screen bg-bg text-ink">
       <header className="border-b border-line px-8 py-5">
         <div className="mx-auto flex max-w-6xl items-center gap-3">
           <span
