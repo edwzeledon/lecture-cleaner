@@ -355,7 +355,7 @@ export default function HomePage() {
             </div>
           </form>
 
-          <aside className="lg:sticky lg:top-10 lg:self-start">
+          <aside className="lg:sticky lg:top-10 lg:max-h-[calc(100vh-5rem)] lg:self-start lg:overflow-y-auto">
             <JobsRail />
           </aside>
         </div>

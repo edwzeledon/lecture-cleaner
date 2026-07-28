@@ -154,8 +154,8 @@ export type PublicJob = ReturnType<typeof toPublicJob>;
 
 export function getAllJobs(status?: JobStage): Job[] {
   const rows = status
-    ? safeAll<JobRow>('SELECT * FROM jobs WHERE status = @status ORDER BY created_at DESC', { status })
-    : safeAll<JobRow>('SELECT * FROM jobs ORDER BY created_at DESC');
+    ? safeAll<JobRow>('SELECT * FROM jobs WHERE status = @status ORDER BY created_at DESC, rowid DESC', { status })
+    : safeAll<JobRow>('SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC');
   return rows.map(rowToJob);
 }
 
