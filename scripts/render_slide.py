@@ -277,7 +277,6 @@ def draw_highlight_bar(im, draw, text, font, x, y, title_size):
         return
 
     pad = int(title_size * 0.18)
-    bar_h = max(1, int(title_size * 0.82))
     # Centre the band on the cap-height band of this line ('H' measured from the
     # same left-ascender origin the text is drawn at), not on the full line box.
     cap = draw.textbbox((0, 0), 'H', font=font)
@@ -285,6 +284,13 @@ def draw_highlight_bar(im, draw, text, font, x, y, title_size):
 
     x0 = x - pad
     x1 = x + text_w + pad
+    # Rotating a band of this width by HIGHLIGHT_ANGLE raises/lowers its far
+    # corners by ~ (band_width / 2) * tan(|angle|) relative to an unrotated bar
+    # of the same height. On wide titles that spread pushes end-glyph ink
+    # outside a fixed-height band, so grow the bar to compensate before rotating.
+    band_width = x1 - x0
+    spread = int(band_width * 0.0131)  # tan(1.5deg) approx.
+    bar_h = max(1, int(title_size * 0.82) + spread)
     y0 = cap_cy - bar_h / 2
     y1 = y0 + bar_h
 
