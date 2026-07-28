@@ -39,7 +39,12 @@ export default function JobCard({ job, deleting, onDelete }: JobCardProps) {
           <img
             src={job.thumbUrl}
             alt=""
-            className="h-14 w-24 shrink-0 rounded-lg border border-line object-cover"
+            loading="lazy"
+            decoding="async"
+            onError={(e) => {
+              e.currentTarget.style.visibility = 'hidden';
+            }}
+            className="h-14 w-24 shrink-0 rounded-lg border border-line bg-bg object-cover"
           />
         ) : (
           <div className="flex h-14 w-24 shrink-0 items-center justify-center rounded-lg border border-line bg-bg">

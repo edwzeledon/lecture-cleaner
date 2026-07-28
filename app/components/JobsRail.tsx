@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PublicJob } from '@/lib/db';
 import JobCard from './JobCard';
+import { Skeleton } from './skeleton';
 
 export type RailJob = PublicJob & { thumbUrl: string | null };
 
@@ -15,6 +16,7 @@ export type RailJob = PublicJob & { thumbUrl: string | null };
 export default function JobsRail() {
   const [jobs, setJobs] = useState<RailJob[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
 
   // Monotonic request sequence, shared by every fetchJobs call — mount
   // fetch, poll ticks, and post-delete refetch. Each call stamps the
@@ -34,9 +36,13 @@ export default function JobsRail() {
     try {
       const res = await fetch('/api/jobs');
       const body = await res.json();
-      if (seq === seqRef.current) setJobs(body.jobs ?? []);
+      if (seq === seqRef.current) {
+        setJobs(body.jobs ?? []);
+        setLoaded(true);
+      }
     } catch {
       // Network hiccup — the next poll tick (or a manual refetch) recovers.
+      if (seq === seqRef.current) setLoaded(true);
     }
   }, []);
 
@@ -84,7 +90,22 @@ export default function JobsRail() {
       <h2 className="mb-3 font-display text-sm font-semibold uppercase tracking-wide text-muted">
         Your reviews
       </h2>
-      {jobs.length === 0 ? (
+      {!loaded ? (
+        <ul className="space-y-2">
+          {[0, 1, 2].map((i) => (
+            <li key={i} className="rounded-xl border border-line bg-surface p-3">
+              <div className="flex gap-3">
+                <Skeleton className="h-14 w-24 shrink-0 rounded-lg" />
+                <div className="min-w-0 flex-1 space-y-2 py-1">
+                  <Skeleton className="h-3 w-3/4" />
+                  <Skeleton className="h-3 w-1/2" />
+                  <Skeleton className="h-2.5 w-1/3" />
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : jobs.length === 0 ? (
         <p className="text-sm text-muted">Upload a deck to start your first review.</p>
       ) : (
         <ul className="space-y-2">
