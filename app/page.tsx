@@ -82,7 +82,7 @@ export default function HomePage() {
   const tab = createIndexTab();
 
   return (
-    <main className="min-h-screen bg-bg text-ink">
+    <main id="main" className="min-h-screen bg-bg text-ink">
       <header className="border-b border-line px-8 py-5">
         <div className="mx-auto flex max-w-6xl items-center gap-3">
           <span
@@ -133,7 +133,7 @@ export default function HomePage() {
                     if (dragDepth.current === 0) setDragging(false);
                   }}
                   onDrop={onDrop}
-                  className={`flex min-h-[280px] cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-16 text-center transition-colors ${
+                  className={`flex min-h-[280px] cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-16 text-center [transition-property:color,background-color,border-color] ${
                     dragging ? 'border-accent bg-accent/10' : 'border-line hover:border-accent'
                   }`}
                 >
@@ -237,7 +237,7 @@ export default function HomePage() {
                 <fieldset className="mt-4">
                   <legend className="mb-2 text-sm font-medium text-ink">Review depth</legend>
                   <div className="grid grid-cols-2 gap-3">
-                    <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line p-3 transition-colors has-[:checked]:border-accent has-[:checked]:bg-accent/5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent-2 has-[:focus-visible]:ring-offset-2">
+                    <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line p-3 transition-colors has-[:checked]:border-accent has-[:checked]:bg-accent/5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent-2 has-[:focus-visible]:ring-offset-2 has-[:focus-visible]:ring-offset-surface">
                       <input type="radio" name="mode" value="standard" defaultChecked className="peer sr-only" />
                       <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border border-line peer-checked:border-accent">
                         <span className="h-2 w-2 rounded-full bg-accent opacity-0 peer-checked:opacity-100" />
@@ -247,7 +247,7 @@ export default function HomePage() {
                         <span className="block text-muted">thorough review</span>
                       </span>
                     </label>
-                    <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line p-3 transition-colors has-[:checked]:border-accent has-[:checked]:bg-accent/5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent-2 has-[:focus-visible]:ring-offset-2">
+                    <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line p-3 transition-colors has-[:checked]:border-accent has-[:checked]:bg-accent/5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent-2 has-[:focus-visible]:ring-offset-2 has-[:focus-visible]:ring-offset-surface">
                       <input type="radio" name="mode" value="quick" className="peer sr-only" />
                       <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border border-line peer-checked:border-accent">
                         <span className="h-2 w-2 rounded-full bg-accent opacity-0 peer-checked:opacity-100" />
@@ -348,7 +348,7 @@ export default function HomePage() {
               <button
                 type="submit"
                 disabled={submitting}
-                className="mt-6 w-full rounded-xl bg-accent px-5 py-2.5 font-medium text-bg transition-colors hover:bg-ink disabled:opacity-50"
+                className="mt-6 w-full rounded-xl bg-accent px-5 py-2.5 font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink disabled:opacity-50"
               >
                 {submitting ? 'Uploading…' : 'Create review video'}
               </button>

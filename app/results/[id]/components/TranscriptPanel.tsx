@@ -22,7 +22,7 @@ const TranscriptParagraph = memo(function TranscriptParagraph({
       type="button"
       onClick={() => onSeek(scene.start)}
       aria-current={isActive ? 'true' : undefined}
-      className={`block w-full border-l-2 px-3 py-2 text-left transition-colors focus-visible:-outline-offset-2 ${
+      className={`block w-full border-l-2 px-3 py-2 text-left [transition-property:color,background-color,border-color] focus-visible:-outline-offset-2 ${
         isActive ? 'border-accent' : 'border-transparent hover:bg-accent/5'
       }`}
     >

@@ -22,7 +22,7 @@ const ChapterRow = memo(function ChapterRow({ scene, isActive, onSeek }: Chapter
       type="button"
       onClick={() => onSeek(scene.start)}
       aria-current={isActive ? 'true' : undefined}
-      className={`flex w-full items-start gap-3 border-l-2 px-3 py-2 text-left transition-colors focus-visible:-outline-offset-2 ${
+      className={`flex w-full items-start gap-3 border-l-2 px-3 py-2 text-left [transition-property:color,background-color,border-color] focus-visible:-outline-offset-2 ${
         isActive ? 'border-accent' : 'border-transparent hover:bg-accent/5'
       }`}
     >
