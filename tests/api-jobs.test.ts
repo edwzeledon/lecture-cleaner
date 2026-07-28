@@ -167,3 +167,92 @@ describe('GET /api/jobs/[id] scenesUrl field', () => {
     expect(body.scenesUrl).toBe(`/outputs/${jobId}/scenes.json`);
   });
 });
+
+describe('GET /api/jobs list with thumbUrl and limit', () => {
+  beforeAll(() => {
+    closeDatabase();
+    initializeDatabase();
+  });
+
+  it('returns exactly 12 jobs (LIST_LIMIT) from a list of 13, newest-first', async () => {
+    const { GET } = await import('@/app/api/jobs/route');
+
+    // Seed 13 jobs
+    const jobIds: string[] = [];
+    for (let i = 0; i < 13; i++) {
+      const form = new FormData();
+      form.set('slides', pdfFile());
+      const created = await (await POST(makeRequest(form))).json();
+      jobIds.push(created.jobId);
+    }
+
+    const res = await GET(new NextRequest('http://localhost/api/jobs'));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.jobs).toHaveLength(12);
+    // Verify newest-first: last created job should be first in list
+    expect(body.jobs[0].id).toBe(jobIds[12]);
+    expect(body.jobs[11].id).toBe(jobIds[1]);
+  });
+
+  it('returns thumbUrl: null for a non-completed job', async () => {
+    const { GET } = await import('@/app/api/jobs/route');
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+
+    const res = await GET(new NextRequest('http://localhost/api/jobs'));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const job = body.jobs.find((j: any) => j.id === created.jobId);
+    expect(job).toBeDefined();
+    expect(job.thumbUrl).toBeNull();
+  });
+
+  it('returns thumbUrl with correct path when thumb file exists', async () => {
+    const path = await import('path');
+    const { GET } = await import('@/app/api/jobs/route');
+    const { completeJob } = await import('@/lib/db');
+    const { outputsDir } = await import('@/lib/paths');
+
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+
+    // Mark job as completed
+    completeJob(jobId, `/outputs/${jobId}/condensed_lecture.mp4`, null, 120);
+
+    // Create the output directory with thumbs/scene-000.png
+    const thumbsDir = path.join(outputsDir(), jobId, 'thumbs');
+    fs.mkdirSync(thumbsDir, { recursive: true });
+    fs.writeFileSync(path.join(thumbsDir, 'scene-000.png'), 'stub');
+
+    const res = await GET(new NextRequest('http://localhost/api/jobs'));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const job = body.jobs.find((j: any) => j.id === jobId);
+    expect(job).toBeDefined();
+    expect(job.thumbUrl).toBe(`/outputs/${jobId}/thumbs/scene-000.png`);
+  });
+
+  it('returns thumbUrl: null for completed job without thumb file', async () => {
+    const { GET } = await import('@/app/api/jobs/route');
+    const { completeJob } = await import('@/lib/db');
+
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+
+    // Mark job as completed but don't create the thumb file
+    completeJob(jobId, `/outputs/${jobId}/condensed_lecture.mp4`, null, 120);
+
+    const res = await GET(new NextRequest('http://localhost/api/jobs'));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const job = body.jobs.find((j: any) => j.id === jobId);
+    expect(job).toBeDefined();
+    expect(job.thumbUrl).toBeNull();
+  });
+});
