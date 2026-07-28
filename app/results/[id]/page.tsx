@@ -5,6 +5,7 @@ import { useParams } from 'next/navigation';
 import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
 import { estimateMinutes } from '@/lib/duration';
+import { createIndexTab } from '@/app/components/index-tab';
 import StudyPlayer from './components/StudyPlayer';
 
 const STAGES: { stage: JobStage; label: string }[] = [
@@ -103,12 +104,7 @@ export default function ResultsPage() {
   const stageIndex = ORDER.indexOf(job.status);
 
   // Sequential index-tab numbering, computed from cards actually rendered.
-  let cardIndex = 0;
-  const indexTab = () => (
-    <span className="absolute right-4 top-4 rounded-md border border-line bg-bg px-2 py-0.5 font-display text-xs text-accent">
-      {String(++cardIndex).padStart(2, '0')}
-    </span>
-  );
+  const indexTab = createIndexTab();
 
   // Timeline reference index: the current node's ORDER position.
   // COMPLETED pushes past every node (all done); FAILED anchors on the failed stage.
