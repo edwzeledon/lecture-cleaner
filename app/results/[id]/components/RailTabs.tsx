@@ -73,7 +73,7 @@ export default function RailTabs({ scenes, activeSceneIndex, onSeek }: RailTabsP
               tabIndex={selected ? 0 : -1}
               onClick={() => setTab(t.id)}
               onKeyDown={onTabKeyDown}
-              className={`-mb-px border-b-2 px-2 py-2 text-sm transition-colors ${
+              className={`-mb-px border-b-2 px-2 py-2 text-sm [transition-property:color,background-color,border-color] ${
                 selected
                   ? 'border-accent font-medium text-ink'
                   : 'border-transparent text-muted hover:text-ink'

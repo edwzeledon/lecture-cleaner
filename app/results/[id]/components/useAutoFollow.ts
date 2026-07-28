@@ -49,7 +49,7 @@ export function useAutoFollow<T extends HTMLElement>(dep: unknown) {
     // else: already fully visible — no-op, matching 'nearest'.
 
     if (top !== null) {
-      scroller.scrollTo({ top, behavior: 'smooth' });
+      scroller.scrollTo({ top, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
     }
   }, [dep]);
 

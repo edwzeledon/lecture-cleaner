@@ -99,10 +99,10 @@ export default function ResultsPage() {
     }
   }
 
-  if (error) return <main className="min-h-screen bg-bg p-10 text-warn">{error}</main>;
+  if (error) return <main id="main" className="min-h-screen bg-bg p-10 text-warn">{error}</main>;
   if (!data) {
     return (
-      <main aria-busy="true" className="min-h-screen bg-bg text-ink">
+      <main id="main" aria-busy="true" className="min-h-screen bg-bg text-ink">
         <span className="sr-only">Loading…</span>
         <header className="flex items-center justify-between border-b border-line px-8 py-4">
           <div>
@@ -161,7 +161,7 @@ export default function ResultsPage() {
       : stageIndex;
 
   return (
-    <main className="min-h-screen bg-bg text-ink">
+    <main id="main" className="min-h-screen bg-bg text-ink">
       <header className="flex items-center justify-between border-b border-line px-8 py-4">
         <div>
           <h1 className="font-display text-lg font-semibold leading-tight">{job.originalFilename}</h1>
