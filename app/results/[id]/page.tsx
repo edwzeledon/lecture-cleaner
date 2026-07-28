@@ -6,6 +6,7 @@ import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
 import { estimateMinutes } from '@/lib/duration';
 import { createIndexTab } from '@/app/components/index-tab';
+import { Skeleton } from '@/app/components/skeleton';
 import StudyPlayer from './components/StudyPlayer';
 
 const STAGES: { stage: JobStage; label: string }[] = [
@@ -99,7 +100,32 @@ export default function ResultsPage() {
   }
 
   if (error) return <main className="min-h-screen bg-bg p-10 text-warn">{error}</main>;
-  if (!data) return <main className="min-h-screen bg-bg p-10 text-muted">Loading…</main>;
+  if (!data) {
+    return (
+      <main aria-busy="true" className="min-h-screen bg-bg text-ink">
+        <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
+          <div>
+            <Skeleton className="h-8 w-64" />
+            <Skeleton className="mt-2 h-4 w-40" />
+          </div>
+          <div className="rounded-xl border border-line bg-surface p-6">
+            <div className="flex items-center">
+              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
+              <div className="flex-1 border-t border-line" />
+              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
+              <div className="flex-1 border-t border-line" />
+              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
+              <div className="flex-1 border-t border-line" />
+              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
+              <div className="flex-1 border-t border-line" />
+              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
+            </div>
+            <Skeleton className="mt-4 h-3 w-48" />
+          </div>
+        </div>
+      </main>
+    );
+  }
   const { job, outputUrl, qaDigestUrl, scenesUrl } = data;
   const stageIndex = ORDER.indexOf(job.status);
 
