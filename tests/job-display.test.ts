@@ -86,11 +86,32 @@ describe('humanizeError', () => {
     expect(humanizeError('Too Many Requests')).toBe(expected);
   });
 
-  it('maps timeout and connection strings to a retry-flavoured message', () => {
+  it('only matches status codes on word boundaries', () => {
+    const generic = 'Something went wrong during processing.';
+    // "code 5290" / "5291 frames" must not read as a 529.
+    expect(humanizeError('ffmpeg exited with code 5290')).toBe(generic);
+    expect(humanizeError('wrote 4291 samples')).toBe(generic);
+    expect(humanizeError('scene 1429 failed to render')).toBe(generic);
+  });
+
+  it('maps timeouts to a timeout message', () => {
     const expected = 'The job timed out waiting on an external service — retrying usually works.';
     expect(humanizeError('Request timed out after 120000ms')).toBe(expected);
     expect(humanizeError('ETIMEDOUT')).toBe(expected);
+  });
+
+  it('maps dropped connections to a connection message', () => {
+    const expected = 'The connection to an external service dropped — retrying usually works.';
     expect(humanizeError('fetch failed: ECONNRESET')).toBe(expected);
+    expect(humanizeError('socket hang up')).toBe(expected);
+    expect(humanizeError('ECONNREFUSED 127.0.0.1:443')).toBe(expected);
+  });
+
+  it('does not treat the bare word "network" as a connection failure', () => {
+    // The pipeline is an LLM one: "neural network" is ordinary vocabulary in an
+    // unrelated error and must not be mapped to a connection problem.
+    const generic = 'Something went wrong during processing.';
+    expect(humanizeError('neural network returned an invalid scene graph')).toBe(generic);
   });
 
   it('falls back to a generic message for unknown or missing errors', () => {

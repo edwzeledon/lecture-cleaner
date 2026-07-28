@@ -6,9 +6,15 @@
 //   • `<IndexTab n={…} />` — a fixed number. Right for the results page, whose
 //     cards render conditionally: counting by render order there made the same
 //     card change number between visits (audit P4).
+// The number is decorative on every surface — it is a visual motif, not content.
+// Left exposed, it ran into the following text for screen readers ("03Failed
+// while writing the review script").
 export function IndexTab({ n }: { n: number }) {
   return (
-    <span className="pointer-events-none absolute right-4 top-4 rounded-md border border-line bg-bg px-2 py-0.5 font-display text-xs text-accent">
+    <span
+      aria-hidden="true"
+      className="pointer-events-none absolute right-4 top-4 rounded-md border border-line bg-bg px-2 py-0.5 font-display text-xs text-accent"
+    >
       {String(n).padStart(2, '0')}
     </span>
   );

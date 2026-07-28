@@ -52,8 +52,12 @@ export function formatStaleness(minutes: number): string {
   return `${minutes} minute${minutes === 1 ? '' : 's'}`;
 }
 
-const BUSY = /overloaded|529|rate.?limit|429|too many requests/i;
-const TIMEOUT = /timed?.?out|etimedout|econnreset|econnrefused|socket hang up|network|fetch failed/i;
+// Status codes are word-bounded: an unbounded /529/ also matches "code 5290"
+// and "scene 1429". `network` is deliberately absent — this is an LLM pipeline,
+// where "neural network" is ordinary vocabulary in an otherwise unrelated error.
+const BUSY = /overloaded|rate.?limit|too many requests|\b(?:429|529)\b/i;
+const TIMEOUT = /timed?.?out|\betimedout\b/i;
+const CONNECTION = /\beconnreset\b|\beconnrefused\b|socket hang up|fetch failed/i;
 
 /**
  * Upstream failures name vendors, HTTP codes and retry counts — none of which
@@ -66,6 +70,7 @@ export function humanizeError(message: string | null | undefined): string {
   if (msg) {
     if (BUSY.test(msg)) return 'The writing service was temporarily busy — retrying usually works.';
     if (TIMEOUT.test(msg)) return 'The job timed out waiting on an external service — retrying usually works.';
+    if (CONNECTION.test(msg)) return 'The connection to an external service dropped — retrying usually works.';
   }
   return 'Something went wrong during processing.';
 }
