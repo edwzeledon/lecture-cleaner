@@ -43,7 +43,7 @@ function toCueText(narration: string): string {
  * Serializes scene narration into a WebVTT caption track: one cue per scene,
  * in array order, spanning that scene's `start`–`end`. Scenes with no narration
  * are skipped (a cue with empty payload is invalid), and a cue whose end does
- * not sit past its start is stretched to `MIN_CUE_SECONDS` so it is displayable.
+ * not sit past its start is stretched to `MIN_CUE_MS` so it is displayable.
  * An empty manifest still yields a valid (cue-less) file.
  */
 export function scenesToVtt(scenes: SceneManifestEntry[]): string {
