@@ -184,11 +184,11 @@ export default function ResultsPage() {
   if (error) {
     return (
       <main id="main" tabIndex={-1} className="min-h-screen bg-bg text-ink">
-        <header className="flex items-center justify-between border-b border-line px-8 py-4">
+        <header className="flex items-center justify-between border-b border-line px-4 py-4 sm:px-8">
           <p className="font-display text-lg font-semibold leading-tight">LectureCleaner</p>
-          <Link href="/" className="text-sm text-accent hover:underline">← New lecture</Link>
+          <Link href="/" className="inline-flex items-center p-3 -m-3 text-sm text-accent hover:underline">← New lecture</Link>
         </header>
-        <div className="mx-auto max-w-3xl px-8 py-10">
+        <div className="mx-auto max-w-3xl px-4 py-10 sm:px-8">
           <h1 className="font-display text-2xl font-semibold">Review not found</h1>
           <p className="mt-3 text-muted">
             This review no longer exists — it may have been deleted, or the link may be out of date.
@@ -208,7 +208,7 @@ export default function ResultsPage() {
     return (
       <main id="main" tabIndex={-1} aria-busy="true" className="min-h-screen bg-bg text-ink">
         <span className="sr-only">Loading…</span>
-        <header className="flex items-center justify-between border-b border-line px-8 py-4">
+        <header className="flex items-center justify-between border-b border-line px-4 py-4 sm:px-8">
           <div>
             <Skeleton className="h-5 w-64" />
             <Skeleton className="mt-2 h-4 w-40" />
@@ -216,7 +216,7 @@ export default function ResultsPage() {
           <Skeleton className="h-4 w-28" />
         </header>
 
-        <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
+        <div className="mx-auto max-w-3xl px-4 py-10 space-y-8 sm:px-8">
           {loadError && (
             <div role="status" className="rounded-xl border border-line bg-warn-bg p-3 text-sm text-warn">
               {loadError}
@@ -323,7 +323,7 @@ export default function ResultsPage() {
 
   return (
     <main id="main" tabIndex={-1} className="min-h-screen bg-bg text-ink">
-      <header className="flex items-center justify-between border-b border-line px-8 py-4">
+      <header className="flex items-center justify-between border-b border-line px-4 py-4 sm:px-8">
         <div>
           <h1 className="font-display text-lg font-semibold leading-tight">{job.originalFilename}</h1>
           {job.outputDuration !== undefined && (
@@ -334,10 +334,10 @@ export default function ResultsPage() {
             </p>
           )}
         </div>
-        <Link href="/" className="text-sm text-accent hover:underline">← New lecture</Link>
+        <Link href="/" className="inline-flex items-center p-3 -m-3 text-sm text-accent hover:underline">← New lecture</Link>
       </header>
 
-      <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
+      <div className="mx-auto max-w-3xl px-4 py-10 space-y-8 sm:px-8">
         {loadError && (
           <div role="status" className="rounded-xl border border-line bg-warn-bg p-3 text-sm text-warn">
             {loadError}
@@ -459,7 +459,7 @@ export default function ResultsPage() {
             </p>
             <button
               onClick={() => window.location.reload()}
-              className="mt-3 rounded-xl border border-line px-4 py-2 text-sm font-medium text-ink [transition-property:color,background-color,border-color] hover:border-accent hover:text-accent"
+              className="mt-3 rounded-xl border border-line px-4 py-3 text-sm font-medium text-ink [transition-property:color,background-color,border-color] hover:border-accent hover:text-accent"
             >
               Reload
             </button>
@@ -519,7 +519,7 @@ export default function ResultsPage() {
               </details>
             )}
             <button onClick={retry} disabled={retrying}
-              className="mt-4 rounded-xl border border-warn px-4 py-2 text-sm font-medium text-warn [transition-property:color,background-color,border-color] hover:bg-warn hover:text-surface disabled:opacity-50">
+              className="mt-4 rounded-xl border border-warn px-4 py-3 text-sm font-medium text-warn [transition-property:color,background-color,border-color] hover:bg-warn hover:text-surface disabled:opacity-50">
               {retrying ? 'Retrying…' : 'Retry from last checkpoint'}
             </button>
           </div>

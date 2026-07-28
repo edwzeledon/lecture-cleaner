@@ -20,7 +20,7 @@ const NO_SCENES: SceneManifestEntry[] = [];
 // in place. At lg the player breaks out of the page's max-w-3xl column so the
 // video still reads large next to the 340px rail; it stays centered on the column.
 const PLAYER_SECTION_CLASS =
-  'relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8 lg:left-1/2 lg:w-[min(72rem,calc(100vw_-_4rem))] lg:-translate-x-1/2';
+  'relative overflow-hidden rounded-xl border border-line bg-surface p-4 pl-5 sm:p-6 sm:pl-8 lg:left-1/2 lg:w-[min(72rem,calc(100vw_-_4rem))] lg:-translate-x-1/2';
 const PLAYER_GRID_CLASS = 'mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]';
 
 /**
@@ -165,7 +165,7 @@ export default function StudyPlayer({
       <a
         href={outputUrl}
         download
-        className="rounded-xl bg-accent px-5 py-2.5 text-sm font-medium text-bg transition-colors hover:bg-ink"
+        className="rounded-xl bg-accent px-5 py-2.5 text-sm font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink"
       >
         Download video
       </a>
@@ -173,7 +173,7 @@ export default function StudyPlayer({
         <a
           href={qaDigestUrl}
           download
-          className="rounded-xl border border-line px-5 py-2.5 text-sm font-medium text-ink transition-colors hover:border-accent"
+          className="rounded-xl border border-line px-5 py-2.5 text-sm font-medium text-ink [transition-property:color,background-color,border-color] hover:border-accent"
         >
           Download Q&amp;A digest
         </a>
@@ -239,7 +239,7 @@ export default function StudyPlayer({
   // unusable one — the exact pre-player experience.
   if (!manifest || manifest === 'error') {
     return (
-      <section className="relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8">
+      <section className="relative overflow-hidden rounded-xl border border-line bg-surface p-4 pl-5 sm:p-6 sm:pl-8">
         {indexTab}
         <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
         <VideoStage
