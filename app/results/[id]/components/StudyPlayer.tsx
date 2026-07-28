@@ -14,6 +14,14 @@ const SEEK_EPSILON = 0.05;
 /** Stable empty array — keeps handler identities stable before the manifest resolves. */
 const NO_SCENES: SceneManifestEntry[] = [];
 
+// Shared by the loading and loaded branches so the card cannot drift between
+// them: the skeleton must sit at the final geometry for the rail to populate
+// in place. At lg the player breaks out of the page's max-w-3xl column so the
+// video still reads large next to the 340px rail; it stays centered on the column.
+const PLAYER_SECTION_CLASS =
+  'relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8 lg:left-1/2 lg:w-[min(72rem,calc(100vw_-_4rem))] lg:-translate-x-1/2';
+const PLAYER_GRID_CLASS = 'mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]';
+
 /**
  * `null` = still loading (when `scenesUrl` is set) or never requested (when it is
  * not — the fetch effect bails, so `null` is terminal); `'error'` = unusable manifest.
@@ -148,18 +156,23 @@ export default function StudyPlayer({
 
   // Loading: a manifest was requested and hasn't resolved yet. Renders at the
   // loaded branch's exact outer geometry so the rail populating in place causes
-  // no width/position shift, and the video is the real one — playable at once.
+  // no width/position shift, and the video is the real VideoStage — playable at
+  // once, and element-type parity with the loaded branch keeps the media element
+  // mounted across the transition, so playback started here survives it. The
+  // handlers are safe no-ops while `scenes` is still NO_SCENES.
   if (scenesUrl != null && manifest === null) {
     return (
-      <section
-        aria-busy="true"
-        className="relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8 lg:left-1/2 lg:w-[min(72rem,calc(100vw_-_4rem))] lg:-translate-x-1/2"
-      >
+      <section aria-busy="true" className={PLAYER_SECTION_CLASS}>
         {indexTab}
         <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
-        <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+        <div className={PLAYER_GRID_CLASS}>
           <div className="min-w-0">
-            <video src={outputUrl} controls className="aspect-video w-full rounded-lg bg-black" />
+            <VideoStage
+              src={outputUrl}
+              videoRef={videoRef}
+              onTimeUpdate={handleTimeUpdate}
+              onLoadedMetadata={handleLoadedMetadata}
+            />
             {/* Stand-in for NowPlayingStrip, at its border/padding geometry. */}
             <div className="mt-4 rounded-xl border border-line bg-bg p-4">
               <Skeleton className="h-3 w-24" />
@@ -205,11 +218,11 @@ export default function StudyPlayer({
   return (
     // At lg the player breaks out of the page's max-w-3xl column so the video
     // still reads large next to the 340px rail; it stays centered on the column.
-    <section className="relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8 lg:left-1/2 lg:w-[min(72rem,calc(100vw_-_4rem))] lg:-translate-x-1/2">
+    <section className={PLAYER_SECTION_CLASS}>
       {indexTab}
       <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
       {/* mt-6 clears the absolute index tab, same idiom as the upload card. */}
-      <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+      <div className={PLAYER_GRID_CLASS}>
         <div className="min-w-0">
           <VideoStage
             src={outputUrl}
