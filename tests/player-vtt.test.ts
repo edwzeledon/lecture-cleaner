@@ -71,6 +71,42 @@ describe('scenesToVtt', () => {
     expect(inverted).toContain('00:00:12.000 --> 00:00:12.500');
   });
 
+  it('escapes < so the cue text survives the tokenizer instead of being swallowed', () => {
+    // Chromium's WebVTT tokenizer treats a bare `<` as the start of a tag and
+    // discards everything from it to the end of the cue.
+    const vtt = scenesToVtt([
+      makeScene({ start: 0, end: 5, narration: 'If x < y then swap them.' }),
+    ]);
+    expect(vtt).toBe('WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nIf x &lt; y then swap them.\n\n');
+    expect(vtt).not.toContain('x < y');
+  });
+
+  it('escapes & so an ampersand cannot open an entity reference', () => {
+    const vtt = scenesToVtt([
+      makeScene({ start: 0, end: 5, narration: 'Rock & roll, A&B, &amp; literal.' }),
+    ]);
+    expect(vtt).toContain('Rock &amp; roll, A&amp;B, &amp;amp; literal.');
+  });
+
+  it('escapes & before < so the escape is not itself double-escaped', () => {
+    const vtt = scenesToVtt([makeScene({ start: 0, end: 5, narration: 'a < b & c' })]);
+    expect(vtt).toContain('a &lt; b &amp; c');
+    expect(vtt).not.toContain('&amp;lt;');
+  });
+
+  it('leaves ordinary narration untouched by the escaping', () => {
+    const plain = "Welcome! We'll cover algorithms, variables (and types) — 100% of it.";
+    const vtt = scenesToVtt([makeScene({ start: 0, end: 5, narration: plain })]);
+    expect(vtt).toBe(`WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n${plain}\n\n`);
+  });
+
+  it('applies the minimum duration in rounded-ms space, not on the raw floats', () => {
+    // 1.9996 and 2.0 both round to 2000ms: comparing before rounding would let
+    // end > start pass and emit a zero-length cue.
+    const vtt = scenesToVtt([makeScene({ start: 1.9996, end: 2.0, narration: 'A.' })]);
+    expect(vtt).toContain('00:00:02.000 --> 00:00:02.500');
+  });
+
   it('neutralizes a literal --> inside narration so it cannot forge a timing line', () => {
     const vtt = scenesToVtt([makeScene({ start: 0, end: 5, narration: 'A --> B implies B.' })]);
     expect(vtt).toBe('WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nA → B implies B.\n\n');
