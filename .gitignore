@@ -50,3 +50,8 @@ QUICK_START.md
 
 # test artifacts
 /.test-artifacts
+
+/docs/superpowers
+
+# python bytecode
+__pycache__/

@@ -1,12 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
+import fs from 'fs';
+import path from 'path';
 import { getAllJobs, toPublicJob } from '@/lib/db';
 import { getOrchestrator } from '@/lib/processing';
+import { outputsDir } from '@/lib/paths';
 import { AudienceLevel, JobStage, ReviewMode } from '@/lib/types';
+
+export const LIST_LIMIT = 12;
 
 export async function GET(request: NextRequest) {
   try {
     const status = request.nextUrl.searchParams.get('status') as JobStage | null;
-    return NextResponse.json({ jobs: getAllJobs(status ?? undefined).map(toPublicJob) });
+    const allJobs = getAllJobs(status ?? undefined);
+
+    // Cap at LIST_LIMIT and add thumbUrl to each job
+    const jobs = allJobs.slice(0, LIST_LIMIT).map(job => {
+      const publicJob = toPublicJob(job);
+      const done = job.status === 'COMPLETED';
+      const thumbUrl = done && fs.existsSync(path.join(outputsDir(), job.id, 'thumbs', 'scene-000.png'))
+        ? `/outputs/${job.id}/thumbs/scene-000.png`
+        : null;
+      return { ...publicJob, thumbUrl };
+    });
+
+    return NextResponse.json({ jobs });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Failed to list jobs' },
