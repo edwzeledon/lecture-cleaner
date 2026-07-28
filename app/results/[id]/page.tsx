@@ -103,11 +103,15 @@ export default function ResultsPage() {
   if (!data) {
     return (
       <main aria-busy="true" className="min-h-screen bg-bg text-ink">
-        <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
+        <header className="flex items-center justify-between border-b border-line px-8 py-4">
           <div>
             <Skeleton className="h-8 w-64" />
             <Skeleton className="mt-2 h-4 w-40" />
           </div>
+          <Skeleton className="h-4 w-28" />
+        </header>
+
+        <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
           <div className="rounded-xl border border-line bg-surface p-6">
             <div className="flex items-center">
               <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
