@@ -16,26 +16,41 @@ export default function JobsRail() {
   const [jobs, setJobs] = useState<RailJob[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Set once the owning effect's cleanup runs (unmount). Shared by every
-  // fetchJobs call — mount fetch, poll ticks, and post-delete refetch — so
-  // none of them can setState after this component is gone.
-  const ignoreRef = useRef(false);
+  // Monotonic request sequence, shared by every fetchJobs call — mount
+  // fetch, poll ticks, and post-delete refetch. Each call stamps the
+  // sequence it was issued under and only applies its response if that
+  // stamp is still current when the response arrives. This both discards
+  // stale/out-of-order responses (e.g. a slow poll GET resolving after a
+  // delete's refetch, which would otherwise resurrect a deleted card) and
+  // survives Strict Mode's mount→cleanup→remount cycle: cleanup bumps the
+  // sequence, so the aborted first mount's in-flight fetch is discarded
+  // while the remount's fetch (the new current sequence) still populates
+  // the rail — unlike a boolean ignore flag, which mount→cleanup→remount
+  // would poison forever since nothing ever resets it back to false.
+  const seqRef = useRef(0);
 
   const fetchJobs = useCallback(async () => {
+    const seq = ++seqRef.current;
     try {
       const res = await fetch('/api/jobs');
       const body = await res.json();
-      if (!ignoreRef.current) setJobs(body.jobs ?? []);
+      if (seq === seqRef.current) setJobs(body.jobs ?? []);
     } catch {
       // Network hiccup — the next poll tick (or a manual refetch) recovers.
     }
   }, []);
 
-  // (a) Fetch on mount. Cleanup flips the shared ignore flag on unmount.
+  // (a) Fetch on mount. Cleanup bumps the sequence so this effect's fetch
+  // (and any prior one) can no longer win the race — covers both real
+  // unmount and Strict Mode's synchronous mount→cleanup→remount.
   useEffect(() => {
     fetchJobs();
     return () => {
-      ignoreRef.current = true;
+      // seqRef is a mutable sequence counter, not a DOM node ref — cleanup
+      // is meant to read its live value (whatever fetchJobs calls bumped
+      // it to since mount), not a snapshot frozen at effect setup time.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      seqRef.current++;
     };
   }, [fetchJobs]);
 
@@ -57,6 +72,9 @@ export default function JobsRail() {
       await fetch(`/api/jobs/${id}`, { method: 'DELETE' });
       await fetchJobs();
     } finally {
+      // Not unmount-guarded: harmless no-op setState-after-unmount under
+      // React 19 (no warning, no effect), and the seq mechanism above only
+      // guards the jobs list, not this local flag.
       setDeletingId(null);
     }
   }
