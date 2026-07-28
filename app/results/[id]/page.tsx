@@ -195,7 +195,7 @@ export default function ResultsPage() {
           </p>
           <Link
             href="/"
-            className="mt-6 inline-block rounded-xl bg-accent px-5 py-2.5 text-sm font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink"
+            className="mt-6 inline-block rounded-xl bg-accent px-5 py-3 text-sm font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink"
           >
             Back to upload
           </Link>

@@ -22,6 +22,10 @@ const NO_SCENES: SceneManifestEntry[] = [];
 const PLAYER_SECTION_CLASS =
   'relative overflow-hidden rounded-xl border border-line bg-surface p-4 pl-5 sm:p-6 sm:pl-8 lg:left-1/2 lg:w-[min(72rem,calc(100vw_-_4rem))] lg:-translate-x-1/2';
 const PLAYER_GRID_CLASS = 'mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]';
+// Same border/padding geometry as PLAYER_SECTION_CLASS, minus the lg breakout —
+// the fallback branch has no rail to make room for.
+const FALLBACK_SECTION_CLASS =
+  'relative overflow-hidden rounded-xl border border-line bg-surface p-4 pl-5 sm:p-6 sm:pl-8';
 
 /**
  * `null` = still loading (when `scenesUrl` is set) or never requested (when it is
@@ -161,11 +165,11 @@ export default function StudyPlayer({
   }, []);
 
   const downloads = (
-    <div className="mt-4 flex gap-3">
+    <div className="mt-4 flex flex-wrap gap-3">
       <a
         href={outputUrl}
         download
-        className="rounded-xl bg-accent px-5 py-2.5 text-sm font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink"
+        className="whitespace-nowrap rounded-xl bg-accent px-5 py-3 text-sm font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink"
       >
         Download video
       </a>
@@ -173,7 +177,7 @@ export default function StudyPlayer({
         <a
           href={qaDigestUrl}
           download
-          className="rounded-xl border border-line px-5 py-2.5 text-sm font-medium text-ink [transition-property:color,background-color,border-color] hover:border-accent"
+          className="whitespace-nowrap rounded-xl border border-line px-5 py-3 text-sm font-medium text-ink [transition-property:color,background-color,border-color] hover:border-accent"
         >
           Download Q&amp;A digest
         </a>
@@ -239,7 +243,7 @@ export default function StudyPlayer({
   // unusable one — the exact pre-player experience.
   if (!manifest || manifest === 'error') {
     return (
-      <section className="relative overflow-hidden rounded-xl border border-line bg-surface p-4 pl-5 sm:p-6 sm:pl-8">
+      <section className={FALLBACK_SECTION_CLASS}>
         {indexTab}
         <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
         <VideoStage
