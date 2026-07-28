@@ -41,7 +41,10 @@ export default function JobsRail() {
         setLoaded(true);
       }
     } catch {
-      // Network hiccup — the next poll tick (or a manual refetch) recovers.
+      // With zero jobs loaded, hasActive is false so no poll interval exists —
+      // a failed first fetch does NOT self-recover on a tick. It falls through
+      // to the empty state; recovery requires a reload or a delete-triggered
+      // refetch (fetchJobs called again from handleDelete).
       if (seq === seqRef.current) setLoaded(true);
     }
   }, []);
@@ -91,20 +94,23 @@ export default function JobsRail() {
         Your reviews
       </h2>
       {!loaded ? (
-        <ul className="space-y-2">
-          {[0, 1, 2].map((i) => (
-            <li key={i} className="rounded-xl border border-line bg-surface p-3">
-              <div className="flex gap-3">
-                <Skeleton className="h-14 w-24 shrink-0 rounded-lg" />
-                <div className="min-w-0 flex-1 space-y-2 py-1">
-                  <Skeleton className="h-3 w-3/4" />
-                  <Skeleton className="h-3 w-1/2" />
-                  <Skeleton className="h-2.5 w-1/3" />
+        <>
+          <span className="sr-only">Loading…</span>
+          <ul aria-busy="true" className="space-y-2">
+            {[0, 1, 2].map((i) => (
+              <li key={i} className="rounded-xl border border-line bg-surface p-3">
+                <div className="flex gap-3">
+                  <Skeleton className="h-14 w-24 shrink-0 rounded-lg" />
+                  <div className="min-w-0 flex-1 space-y-2 py-1">
+                    <Skeleton className="h-3 w-3/4" />
+                    <Skeleton className="h-3 w-1/2" />
+                    <Skeleton className="h-2.5 w-1/3" />
+                  </div>
                 </div>
-              </div>
-            </li>
-          ))}
-        </ul>
+              </li>
+            ))}
+          </ul>
+        </>
       ) : jobs.length === 0 ? (
         <p className="text-sm text-muted">Upload a deck to start your first review.</p>
       ) : (

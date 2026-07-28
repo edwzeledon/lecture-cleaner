@@ -103,29 +103,43 @@ export default function ResultsPage() {
   if (!data) {
     return (
       <main aria-busy="true" className="min-h-screen bg-bg text-ink">
+        <span className="sr-only">Loading…</span>
         <header className="flex items-center justify-between border-b border-line px-8 py-4">
           <div>
-            <Skeleton className="h-8 w-64" />
+            <Skeleton className="h-5 w-64" />
             <Skeleton className="mt-2 h-4 w-40" />
           </div>
           <Skeleton className="h-4 w-28" />
         </header>
 
         <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
-          <div className="rounded-xl border border-line bg-surface p-6">
-            <div className="flex items-center">
-              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
-              <div className="flex-1 border-t border-line" />
-              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
-              <div className="flex-1 border-t border-line" />
-              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
-              <div className="flex-1 border-t border-line" />
-              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
-              <div className="flex-1 border-t border-line" />
-              <Skeleton className="h-8 w-8 shrink-0 rounded-full" />
+          {loadError && (
+            <div className="rounded-xl border border-line bg-warn-bg p-3 text-sm text-warn">
+              {loadError}
             </div>
-            <Skeleton className="mt-4 h-3 w-48" />
-          </div>
+          )}
+
+          {/* Mirrors the real Progress section below: chrome-less, no card wrapper. */}
+          <section aria-label="Progress">
+            <div className="overflow-x-auto pb-1">
+              <ol className="flex min-w-[520px] items-start">
+                {TIMELINE.map((_, i) => (
+                  <li key={i} className="flex min-w-0 flex-1 flex-col items-center gap-2">
+                    <div className="flex w-full items-center">
+                      {i > 0
+                        ? <span className="flex-1 border-t border-line" />
+                        : <span className="flex-1" />}
+                      <Skeleton className="h-5 w-5 shrink-0 rounded-full" />
+                      {i < TIMELINE.length - 1
+                        ? <span className="flex-1 border-t border-line" />
+                        : <span className="flex-1" />}
+                    </div>
+                    <Skeleton className="h-3 w-16" />
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </section>
         </div>
       </main>
     );

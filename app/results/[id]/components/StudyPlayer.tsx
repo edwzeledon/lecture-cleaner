@@ -79,8 +79,10 @@ export default function StudyPlayer({
   const pendingSeekRef = useRef<number | null>(null);
 
   const scenes = manifest && manifest !== 'error' ? manifest.scenes : NO_SCENES;
-  // Before the first timeupdate/loadedmetadata the video sits at 0, so scene 0 is
-  // genuinely active — the rail and strip render populated from the very first paint.
+  // The loading branch now mounts a live VideoStage, so timeupdate/loadedmetadata
+  // can fire before the manifest lands. Until the first post-manifest timeupdate,
+  // trackedSceneIndex stays -1 and activeSceneIndex derives 0 from it below — the
+  // rail and strip render populated from the very first paint either way.
   const activeSceneIndex =
     trackedSceneIndex >= 0 ? trackedSceneIndex : scenes.length > 0 ? 0 : -1;
 
@@ -163,6 +165,7 @@ export default function StudyPlayer({
   if (scenesUrl != null && manifest === null) {
     return (
       <section aria-busy="true" className={PLAYER_SECTION_CLASS}>
+        <span className="sr-only">Loading…</span>
         {indexTab}
         <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
         <div className={PLAYER_GRID_CLASS}>
@@ -177,15 +180,16 @@ export default function StudyPlayer({
             <div className="mt-4 rounded-xl border border-line bg-bg p-4">
               <Skeleton className="h-3 w-24" />
               <Skeleton className="mt-2 h-5 w-2/3" />
+              <Skeleton className="mt-2 h-3 w-full" />
             </div>
             {downloads}
           </div>
-          {/* Stand-in for RailTabs: tab header + four chapter rows. */}
+          {/* Stand-in for RailTabs: tab header + six chapter rows. */}
           <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
             <Skeleton className="m-2 h-9" />
-            <div className="max-h-[50vh] overflow-hidden px-3 pb-3 space-y-2 lg:max-h-[32rem]">
-              {[0, 1, 2, 3].map((i) => (
-                <div key={i} className="flex items-start gap-3 px-3 py-2">
+            <div className="max-h-[50vh] overflow-hidden py-2 lg:max-h-[32rem]">
+              {[0, 1, 2, 3, 4, 5].map((i) => (
+                <div key={i} className="flex items-start gap-3 border-l-2 border-transparent px-3 py-2">
                   <Skeleton className="aspect-video w-20 shrink-0 rounded-md" />
                   <div className="min-w-0 flex-1">
                     <Skeleton className="h-3 w-3/4" />
