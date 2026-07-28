@@ -171,6 +171,7 @@ export default function JobCard({
         <div className="z-20 flex flex-col justify-center gap-2 rounded-xl bg-surface @min-[320px]:absolute @min-[320px]:inset-0 @min-[320px]:flex-row @min-[320px]:items-center @min-[320px]:p-3">
           <p
             id={`confirm-${job.id}`}
+            title={`Delete ${job.originalFilename}?`}
             className="min-w-0 break-words text-sm text-ink @min-[320px]:flex-1 @min-[320px]:truncate"
           >
             Delete <span className="font-medium">{job.originalFilename}</span>?
