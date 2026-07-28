@@ -107,7 +107,7 @@ body {
   .hl-swipe-tilt::before {
     content: '';
     position: absolute;
-    inset: 0.02em -0.3em 0.02em -0.06em;
+    inset: 0.02em -0.3em 0.02em 0.02em;
     background: #FDE68A;
     border-radius: 0.14em 0.1em 0.16em 0.1em;
     transform: rotate(-2deg);
