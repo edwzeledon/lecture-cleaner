@@ -1,11 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
 import { estimateMinutes } from '@/lib/duration';
-import { createIndexTab } from '@/app/components/index-tab';
+import { formatElapsed, formatStaleness, humanizeError, minutesSince, parseDbDate } from '@/lib/job-display';
+import { IndexTab } from '@/app/components/index-tab';
 import { Skeleton } from '@/app/components/skeleton';
 import StudyPlayer from './components/StudyPlayer';
 
@@ -22,11 +24,59 @@ const TIMELINE: { stage: JobStage; label: string }[] = [
   { stage: 'COMPLETED', label: 'Ready' },
 ];
 
+/** A non-terminal job whose row hasn't been touched in this long is treated as stalled. */
+const STALL_MINUTES = 10;
+
+/**
+ * Fixed index-tab numbers (audit P4). These cards render conditionally, so
+ * counting by render order made the failure card "02" on a job without warnings
+ * and "03" on one with them. The numbers below are assigned in DOM order and
+ * never move: the visible sequence always ascends, and a given card carries the
+ * same number in every state of every job. Gaps (a completed job with no
+ * warnings shows 01 · 04 · 05) are the intended cost of that stability.
+ */
+const CARD_INDEX = {
+  targeted: 1,
+  notes: 2,
+  failed: 3,
+  player: 4,
+  qa: 5,
+} as const;
+
 function fmt(seconds?: number): string {
   if (seconds === undefined) return '—';
   const m = Math.floor(seconds / 60);
   const s = Math.floor(seconds % 60);
   return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m ${s}s`;
+}
+
+/**
+ * A div with `role="progressbar"` rather than a native `<progress>`: styling the
+ * native element to the token palette needs `appearance:none` plus
+ * `::-webkit-progress-value` / `::-moz-progress-bar` rules in globals.css, since
+ * neither pseudo-element is reachable from a utility class. The ARIA role is
+ * exactly equivalent to assistive tech, and this stays in the token layer.
+ */
+function ProgressBar({ value, label }: { value: number; label: string }) {
+  return (
+    <div className="flex items-center gap-3">
+      <div
+        role="progressbar"
+        aria-valuenow={value}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuetext={`${value}% — ${label}`}
+        aria-label="Processing progress"
+        className="h-2 flex-1 overflow-hidden rounded-full bg-line"
+      >
+        <div
+          className="h-full rounded-full bg-accent [transition-property:width] duration-500 motion-reduce:transition-none"
+          style={{ width: `${value}%` }}
+        />
+      </div>
+      <span className="w-10 shrink-0 text-right text-xs tabular-nums text-muted">{value}%</span>
+    </div>
+  );
 }
 
 interface JobPayload {
@@ -44,7 +94,15 @@ export default function ResultsPage() {
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
+  // Advanced by the same interval that polls, so staleness re-evaluates without
+  // reading the clock during render. Only ever consulted once `data` is loaded,
+  // so it cannot desync between the server and client renders.
+  const [now, setNow] = useState(() => Date.now());
   const stopped = useRef(false);
+  // Latest known status, for the poll to read without going through state. A
+  // terminal job must not tick `now`: that would re-render the whole page —
+  // StudyPlayer included — every 2s forever, for a clock nothing is reading.
+  const statusRef = useRef<JobStage | undefined>(undefined);
 
   const load = useCallback(async () => {
     try {
@@ -55,6 +113,7 @@ export default function ResultsPage() {
         return;
       }
       const body: JobPayload = await res.json();
+      statusRef.current = body.job.status;
       setData(body);
       setLoadError(null);
       if (body.qaDigestUrl && !digest) {
@@ -69,11 +128,10 @@ export default function ResultsPage() {
     load();
     const interval = setInterval(() => {
       if (stopped.current) return;
-      setData((current) => {
-        const status = current?.job.status;
-        if (status !== 'COMPLETED' && status !== 'FAILED') load();
-        return current;
-      });
+      const status = statusRef.current;
+      if (status === 'COMPLETED' || status === 'FAILED') return;
+      setNow(Date.now());
+      load();
     }, 2000);
     return () => clearInterval(interval);
   }, [load]);
@@ -99,7 +157,32 @@ export default function ResultsPage() {
     }
   }
 
-  if (error) return <main id="main" tabIndex={-1} className="min-h-screen bg-bg p-10 text-warn">{error}</main>;
+  // Not found: keep the product chrome. This is the state a user lands in after
+  // deleting a job and hitting a stale bookmark, so it needs a heading, an
+  // explanation and a way out — not a bare line of red text (audit I6).
+  if (error) {
+    return (
+      <main id="main" tabIndex={-1} className="min-h-screen bg-bg text-ink">
+        <header className="flex items-center justify-between border-b border-line px-8 py-4">
+          <p className="font-display text-lg font-semibold leading-tight">LectureCleaner</p>
+          <Link href="/" className="text-sm text-accent hover:underline">← New lecture</Link>
+        </header>
+        <div className="mx-auto max-w-3xl px-8 py-10">
+          <h1 className="font-display text-2xl font-semibold">Review not found</h1>
+          <p className="mt-3 text-muted">
+            This review no longer exists — it may have been deleted, or the link may be out of date.
+          </p>
+          <Link
+            href="/"
+            className="mt-6 inline-block rounded-xl bg-accent px-5 py-2.5 text-sm font-medium text-bg [transition-property:color,background-color,border-color] hover:bg-ink"
+          >
+            Back to upload
+          </Link>
+        </div>
+      </main>
+    );
+  }
+
   if (!data) {
     return (
       <main id="main" tabIndex={-1} aria-busy="true" className="min-h-screen bg-bg text-ink">
@@ -114,30 +197,48 @@ export default function ResultsPage() {
 
         <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
           {loadError && (
-            <div className="rounded-xl border border-line bg-warn-bg p-3 text-sm text-warn">
+            <div role="status" className="rounded-xl border border-line bg-warn-bg p-3 text-sm text-warn">
               {loadError}
             </div>
           )}
 
-          {/* Mirrors the real Progress section below: chrome-less, no card wrapper. */}
-          <section aria-label="Progress">
-            <div className="overflow-x-auto pb-1">
-              <ol className="flex min-w-[520px] items-start">
-                {TIMELINE.map((_, i) => (
-                  <li key={i} className="flex min-w-0 flex-1 flex-col items-center gap-2">
+          {/* Mirrors the real Progress section below in its NON-TERMINAL shape:
+              chrome-less, compact stepper under md, edge-aligned rail at md+,
+              progress bar under both. A job that turns out to be COMPLETED
+              collapses this to one line (P3) — an accepted one-frame change,
+              since the processing layout is the one worth holding geometry for. */}
+          <section aria-label="Progress" className="space-y-3">
+            <Skeleton className="h-5 w-56 md:hidden" />
+            <ol className="hidden md:flex md:items-start">
+              {TIMELINE.map((_, i) => {
+                const first = i === 0;
+                const last = i === TIMELINE.length - 1;
+                return (
+                  <li
+                    key={i}
+                    className={`flex min-w-0 flex-1 flex-col gap-2 ${first ? 'items-start' : last ? 'items-end' : 'items-center'}`}
+                  >
                     <div className="flex w-full items-center">
-                      {i > 0
-                        ? <span className="flex-1 border-t border-line" />
-                        : <span className="flex-1" />}
+                      {!first && <span className="flex-1 border-t border-line" />}
                       <Skeleton className="h-5 w-5 shrink-0 rounded-full" />
-                      {i < TIMELINE.length - 1
-                        ? <span className="flex-1 border-t border-line" />
-                        : <span className="flex-1" />}
+                      {!last && <span className="flex-1 border-t border-line" />}
                     </div>
-                    <Skeleton className="h-3 w-16" />
+                    {/* Label block at the real labels' line box — 16px per line,
+                        and node 0's "Parsing slides & transcript" wraps to two
+                        lines in its 141px cell. The column is capped at
+                        max-w-3xl, so that wrap is identical at every md+ width
+                        and the rail lands at 60/44/44/44/44px either way. */}
+                    <div className="flex flex-col items-start">
+                      <Skeleton className="h-4 w-16" />
+                      {first && <Skeleton className="h-4 w-10" />}
+                    </div>
                   </li>
-                ))}
-              </ol>
+                );
+              })}
+            </ol>
+            <div className="flex items-center gap-3">
+              <Skeleton className="h-2 flex-1 rounded-full" />
+              <Skeleton className="h-4 w-10 shrink-0" />
             </div>
           </section>
         </div>
@@ -147,18 +248,46 @@ export default function ResultsPage() {
   const { job, outputUrl, qaDigestUrl, scenesUrl } = data;
   const stageIndex = ORDER.indexOf(job.status);
 
-  // Sequential index-tab numbering, computed from cards actually rendered.
-  const indexTab = createIndexTab();
-
   // Timeline reference index: the current node's ORDER position.
   // COMPLETED pushes past every node (all done); FAILED anchors on the failed stage.
   const failed = job.status === 'FAILED';
+  const completed = job.status === 'COMPLETED';
   const failedIdx = failed ? ORDER.indexOf((job.errorStage ?? '') as JobStage) : -1;
   const refIndex = failed
     ? failedIdx
-    : job.status === 'COMPLETED'
+    : completed
       ? ORDER.length
       : stageIndex;
+
+  // The node the job is sitting on, as a TIMELINE position — drives the compact
+  // mobile stepper and the duplicate-label suppression. -1 while status is
+  // UPLOADED (no node has started) or when errorStage names nothing we render.
+  const activeNodeIdx = TIMELINE.findIndex((n) => ORDER.indexOf(n.stage) === refIndex);
+  const activeNode = activeNodeIdx >= 0 ? TIMELINE[activeNodeIdx] : null;
+  const stepNumber = activeNodeIdx >= 0 ? activeNodeIdx + 1 : 1;
+  const compactLine = failed
+    ? activeNode
+      ? `Failed at step ${stepNumber} of ${TIMELINE.length} · ${activeNode.label}`
+      : 'Processing failed'
+    : `Step ${stepNumber} of ${TIMELINE.length} · ${activeNode?.label ?? 'Queued'}`;
+
+  const progress = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
+  // Suppressed when it merely repeats the node label — the audit found the same
+  // string printed twice, verbatim, on the processing screen (I2).
+  const detailLine = job.currentStep && job.currentStep !== activeNode?.label ? job.currentStep : null;
+
+  const staleMinutes = failed || completed ? null : minutesSince(job.updatedAt, now);
+  // Non-null carries the staleness, so the notice below needs no assertion.
+  const stalledFor = staleMinutes !== null && staleMinutes >= STALL_MINUTES ? staleMinutes : null;
+
+  // "rendered in": prefer completed_at, which is pinned at the moment the job
+  // finished; updated_at is a live column and would drift if the row is ever
+  // touched again.
+  const startedAt = parseDbDate(job.createdAt);
+  const finishedAt = parseDbDate(job.completedAt ?? job.updatedAt);
+  const renderedIn = startedAt && finishedAt ? formatElapsed(finishedAt.getTime() - startedAt.getTime()) : null;
+
+  const failedStageLabel = STAGES.find((s) => s.stage === job.errorStage)?.label.toLowerCase() ?? 'processing';
 
   return (
     <main id="main" tabIndex={-1} className="min-h-screen bg-bg text-ink">
@@ -173,21 +302,40 @@ export default function ResultsPage() {
             </p>
           )}
         </div>
-        <a href="/" className="text-sm text-accent hover:underline">← New lecture</a>
+        <Link href="/" className="text-sm text-accent hover:underline">← New lecture</Link>
       </header>
 
       <div className="mx-auto max-w-3xl px-8 py-10 space-y-8">
         {loadError && (
-          <div className="rounded-xl border border-line bg-warn-bg p-3 text-sm text-warn">
+          <div role="status" className="rounded-xl border border-line bg-warn-bg p-3 text-sm text-warn">
             {loadError}
           </div>
         )}
 
-        {/* Syllabus timeline — pure render from status/progress/currentStep.
-            Degrades on narrow screens via horizontal scroll (min-width inner rail). */}
-        <section aria-label="Progress">
-          <div className="overflow-x-auto pb-1">
-            <ol className="flex min-w-[520px] items-start">
+        {completed ? (
+          // A finished job doesn't need five solid-blue nodes above the video —
+          // the timeline has no information left to give (audit P3).
+          <p className="flex items-center gap-2 text-sm text-muted">
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-accent" />
+            {renderedIn ? `Ready · rendered in ${renderedIn}` : 'Ready'}
+          </p>
+        ) : (
+          /* Syllabus timeline — pure render from status/progress/currentStep.
+             Under md the horizontal rail hid two of five stages behind an
+             unindicated scroll (I3), so that breakpoint gets a compact stepper
+             instead; both share the progress bar below. At md+ the column is
+             always ≥704px, so the rail never needs to scroll and the old
+             min-w/overflow pair is gone. */
+          <section aria-label="Progress" className="space-y-3">
+            {/* One line, not a one-item <ol>: the compact view deliberately shows
+                only the current position, and a list of one would misrepresent a
+                five-step sequence. Position is stated in words and carried
+                machine-readably by the progress bar's aria-valuetext. The two
+                variants toggle with `hidden` (display:none), so exactly one is in
+                the accessibility tree at any width. */}
+            <p className={`text-sm md:hidden ${failed ? 'text-warn' : 'text-ink'}`}>{compactLine}</p>
+
+            <ol className="hidden md:flex md:items-start">
               {TIMELINE.map((node, p) => {
                 const idx = ORDER.indexOf(node.stage);
                 const state =
@@ -204,42 +352,94 @@ export default function ResultsPage() {
                   state === 'current' ? 'text-ink font-medium'
                     : state === 'failed' ? 'text-warn font-medium'
                     : 'text-muted';
+                // Done/current/pending/failed were carried by fill and hue alone;
+                // AT got five identical stage names (audit M6).
+                const stateWord =
+                  state === 'done' ? 'complete'
+                    : state === 'current' ? 'in progress'
+                    : state === 'failed' ? 'failed'
+                    : 'not started';
                 const leftSolid = idx <= refIndex;
                 const rightSolid = idx < refIndex;
+                const first = p === 0;
+                const last = p === TIMELINE.length - 1;
                 return (
-                  <li key={node.stage} className="flex min-w-0 flex-1 flex-col items-center gap-2">
+                  <li
+                    key={node.stage}
+                    aria-current={state === 'current' ? 'step' : undefined}
+                    // First and last nodes align to the column's own edges so the
+                    // rail shares the cards' left edge instead of starting ~22px
+                    // inside it (audit P2).
+                    className={`flex min-w-0 flex-1 flex-col gap-2 ${first ? 'items-start' : last ? 'items-end' : 'items-center'}`}
+                  >
                     <div className="flex w-full items-center">
-                      {p > 0
-                        ? <span className={`flex-1 border-t ${leftSolid ? 'border-line' : 'border-dashed border-line'}`} />
-                        : <span className="flex-1" />}
-                      <span aria-hidden="true" className={`grid h-5 w-5 shrink-0 place-items-center rounded-full ${circleClass}`}>
-                        {state === 'failed' && (
-                          <svg viewBox="0 0 24 24" className="h-2.5 w-2.5" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" aria-hidden="true">
-                            <path d="M6 6l12 12M18 6L6 18" />
-                          </svg>
+                      {!first && (
+                        <span className={`flex-1 border-t ${leftSolid ? 'border-line' : 'border-dashed border-line'}`} />
+                      )}
+                      <span className="relative grid shrink-0 place-items-center">
+                        {state === 'current' && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute -inset-1.5 animate-pulse rounded-full bg-accent/20 motion-reduce:animate-none"
+                          />
                         )}
+                        <span aria-hidden="true" className={`relative grid h-5 w-5 place-items-center rounded-full ${circleClass}`}>
+                          {state === 'failed' && (
+                            <svg viewBox="0 0 24 24" className="h-2.5 w-2.5" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" aria-hidden="true">
+                              <path d="M6 6l12 12M18 6L6 18" />
+                            </svg>
+                          )}
+                        </span>
                       </span>
-                      {p < TIMELINE.length - 1
-                        ? <span className={`flex-1 border-t ${rightSolid ? 'border-line' : 'border-dashed border-line'}`} />
-                        : <span className="flex-1" />}
+                      {!last && (
+                        <span className={`flex-1 border-t ${rightSolid ? 'border-line' : 'border-dashed border-line'}`} />
+                      )}
                     </div>
-                    <span className={`px-1 text-center text-xs ${labelClass}`}>{node.label}</span>
-                    {state === 'current' && job.currentStep && (
-                      <span className="px-1 text-center text-[11px] text-muted">{job.currentStep}</span>
-                    )}
+                    <span className={`text-xs ${first ? 'pr-1 text-left' : last ? 'pl-1 text-right' : 'px-1 text-center'} ${labelClass}`}>
+                      {node.label}
+                      <span className="sr-only"> — {stateWord}</span>
+                    </span>
                   </li>
                 );
               })}
             </ol>
+
+            {!failed && <ProgressBar value={progress} label={activeNode?.label ?? 'Queued'} />}
+
+            {detailLine && <p className="text-xs text-muted">{detailLine}</p>}
+
+            {!failed && stalledFor === null && (
+              <p className="text-xs text-muted">You can close this tab — processing continues on the server.</p>
+            )}
+          </section>
+        )}
+
+        {stalledFor !== null && (
+          // The PATCH resume endpoint gates on status === 'FAILED' (409
+          // otherwise), so a stalled-but-not-FAILED job cannot use the retry
+          // affordance below. Reload is the honest action available here.
+          <div role="status" className="rounded-xl border border-line bg-surface p-4 text-sm">
+            <p className="font-medium text-ink">
+              This job looks stalled — it hasn&rsquo;t updated in {formatStaleness(stalledFor)}.
+            </p>
+            <p className="mt-1 text-muted">
+              Processing may have stopped on the server. Reload to re-check its status, or start a new review.
+            </p>
+            <button
+              onClick={() => window.location.reload()}
+              className="mt-3 rounded-xl border border-line px-4 py-2 text-sm font-medium text-ink [transition-property:color,background-color,border-color] hover:border-accent hover:text-accent"
+            >
+              Reload
+            </button>
           </div>
-        </section>
+        )}
 
         {job.targetWords != null && (
           <div className="relative rounded-xl border border-line bg-surface p-5 text-sm">
-            {indexTab()}
-            <p className="pr-10 font-medium text-ink">
+            <IndexTab n={CARD_INDEX.targeted} />
+            <h2 className="pr-10 font-medium text-ink">
               Targeted ~{estimateMinutes(job.targetWords)} min ({job.targetWords.toLocaleString()} words)
-            </p>
+            </h2>
             {job.targetRationale && (
               <p className="mt-2 font-display italic text-muted">“{job.targetRationale}”</p>
             )}
@@ -247,10 +447,20 @@ export default function ResultsPage() {
         )}
 
         {job.warnings && job.warnings.length > 0 && (
-          <div className="relative rounded-xl border border-line bg-warn-bg p-4 text-sm text-warn">
-            {indexTab()}
-            <p className="mb-1 pr-10 font-medium">Generation notes</p>
-            <ul className="list-disc space-y-1 pl-5">
+          // Advisory, not a failure: these notes used the full danger token set,
+          // so on a screen that also held a real failure the two were
+          // indistinguishable (audit M7). warn is now reserved for FAILED.
+          <div className="relative rounded-xl border border-line bg-surface p-4 text-sm">
+            <IndexTab n={CARD_INDEX.notes} />
+            <div className="flex items-start gap-2 pr-10">
+              <svg viewBox="0 0 24 24" aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-muted" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 11v5" />
+                <path d="M12 7.75h.01" />
+              </svg>
+              <h2 className="font-medium text-ink">Generation notes</h2>
+            </div>
+            <ul className="mt-2 list-disc space-y-1 pl-5 text-muted">
               {job.warnings.map((w, i) => (
                 <li key={i}>{w}</li>
               ))}
@@ -258,11 +468,24 @@ export default function ResultsPage() {
           </div>
         )}
 
-        {job.status === 'FAILED' && (
-          <div className="relative rounded-xl border border-line bg-surface p-5">
-            {indexTab()}
-            <p className="pr-10 font-display font-semibold text-warn">Failed during {job.errorStage}</p>
-            <p className="mt-1 text-sm text-muted">{job.errorMessage}</p>
+        {failed && (
+          <div role="alert" className="relative rounded-xl border border-warn bg-surface p-5">
+            <IndexTab n={CARD_INDEX.failed} />
+            <h2 className="pr-10 font-display font-semibold text-warn">Failed while {failedStageLabel}</h2>
+            {/* The raw string names a vendor, an HTTP code and a retry count —
+                none of which tell a student what to do (audit I7). It stays
+                available, one disclosure away. */}
+            <p className="mt-2 text-sm text-ink">{humanizeError(job.errorMessage)}</p>
+            {job.errorMessage && (
+              <details className="mt-3">
+                <summary className="cursor-pointer text-xs text-muted [transition-property:color] hover:text-ink">
+                  Technical details
+                </summary>
+                <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg border border-line bg-bg p-3 font-mono text-xs text-muted">
+                  {job.errorMessage}
+                </pre>
+              </details>
+            )}
             <button onClick={retry} disabled={retrying}
               className="mt-4 rounded-xl border border-warn px-4 py-2 text-sm font-medium text-warn [transition-property:color,background-color,border-color] hover:bg-warn hover:text-surface disabled:opacity-50">
               {retrying ? 'Retrying…' : 'Retry from last checkpoint'}
@@ -270,17 +493,18 @@ export default function ResultsPage() {
           </div>
         )}
 
-        {job.status === 'COMPLETED' && outputUrl && (
+        {completed && outputUrl && (
           <>
+            <h2 className="sr-only">Study player</h2>
             <StudyPlayer
               outputUrl={outputUrl}
               qaDigestUrl={qaDigestUrl}
               scenesUrl={scenesUrl ?? null}
-              indexTab={indexTab()}
+              indexTab={<IndexTab n={CARD_INDEX.player} />}
             />
             {digest && (
               <section className="relative rounded-xl border border-line bg-surface p-6">
-                {indexTab()}
+                <IndexTab n={CARD_INDEX.qa} />
                 <h2 className="mb-3 pr-10 font-display font-semibold text-ink">Student Q&A</h2>
                 <pre className="whitespace-pre-wrap text-sm text-ink">{digest}</pre>
               </section>
