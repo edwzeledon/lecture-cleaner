@@ -6,7 +6,7 @@ import { getOrchestrator } from '@/lib/processing';
 import { outputsDir } from '@/lib/paths';
 import { AudienceLevel, JobStage, ReviewMode } from '@/lib/types';
 
-export const LIST_LIMIT = 12;
+const LIST_LIMIT = 12;
 
 export async function GET(request: NextRequest) {
   try {
