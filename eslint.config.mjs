@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Gitignored SDD scratch (briefs, probe scripts, capture harnesses) — not app code.
+    ".superpowers/**",
   ]),
 ]);
 
