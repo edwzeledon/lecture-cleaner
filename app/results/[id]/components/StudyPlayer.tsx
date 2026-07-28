@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { Skeleton } from '@/app/components/skeleton';
 import { findActiveSceneIndex } from '@/lib/player/scenes';
+import { scenesToVtt } from '@/lib/player/vtt';
 import type { SceneManifest, SceneManifestEntry } from '@/lib/types';
 import NowPlayingStrip from './NowPlayingStrip';
 import RailTabs from './RailTabs';
@@ -73,6 +74,8 @@ export default function StudyPlayer({
   indexTab,
 }: StudyPlayerProps) {
   const [manifest, setManifest] = useState<ManifestState>(null);
+  /** Blob URL for the WebVTT captions; set once the manifest they serialize lands. */
+  const [tracksUrl, setTracksUrl] = useState<string | null>(null);
   const [trackedSceneIndex, setTrackedSceneIndex] = useState(-1);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   // A seek requested before metadata arrived, re-applied on loadedmetadata.
@@ -89,17 +92,36 @@ export default function StudyPlayer({
   useEffect(() => {
     if (!scenesUrl) return;
     let cancelled = false;
+    // Owned by this effect run so the cleanup revokes exactly what it created.
+    let objectUrl: string | null = null;
     fetch(scenesUrl)
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((data: unknown) => {
         if (cancelled) return;
-        setManifest(isSceneManifest(data) ? data : 'error');
+        if (!isSceneManifest(data)) {
+          setManifest('error');
+          return;
+        }
+        setManifest(data);
+        // Captions are a pure serialization of the manifest the rail already
+        // renders — no extra fetch, no pipeline change. Built here, in the
+        // callback that receives the manifest, rather than in an effect keyed
+        // on it: creation and revocation then share one owner, and render
+        // stays free of the side effect that createObjectURL is.
+        objectUrl = URL.createObjectURL(
+          new Blob([scenesToVtt(data.scenes)], { type: 'text/vtt' }),
+        );
+        setTracksUrl(objectUrl);
       })
       .catch(() => {
         if (!cancelled) setManifest('error');
       });
     return () => {
       cancelled = true;
+      // Safe even though `tracksUrl` still names it: the browser parsed the
+      // cues at load time and never refetches a <track src> it already has,
+      // and a changed scenesUrl replaces the URL when its fetch resolves.
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [scenesUrl]);
 
@@ -166,9 +188,15 @@ export default function StudyPlayer({
     return (
       <section aria-busy="true" className={PLAYER_SECTION_CLASS}>
         <span className="sr-only">Loading…</span>
-        {indexTab}
-        <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
-        <div className={PLAYER_GRID_CLASS}>
+        {/* The keys below are load-bearing, not decoration. This branch has one
+            extra child (the sr-only status) ahead of the three it shares with
+            the loaded branch, so index-based reconciliation would line the grid
+            <div> up against the accent spine, tear the subtree down, and remount
+            the <video> — losing playback started during loading. Matching keys
+            pin each shared child to its counterpart regardless of position. */}
+        <Fragment key="index-tab">{indexTab}</Fragment>
+        <span key="spine" aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
+        <div key="grid" className={PLAYER_GRID_CLASS}>
           <div className="min-w-0">
             <VideoStage
               src={outputUrl}
@@ -211,7 +239,17 @@ export default function StudyPlayer({
       <section className="relative overflow-hidden rounded-xl border border-line bg-surface p-6 pl-8">
         {indexTab}
         <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
-        <video src={outputUrl} controls className="aspect-video w-full rounded-lg bg-black" />
+        <VideoStage
+          src={outputUrl}
+          videoRef={videoRef}
+          onTimeUpdate={handleTimeUpdate}
+          onLoadedMetadata={handleLoadedMetadata}
+        />
+        {/* Without this the rail's absence reads as a broken page next to a
+            newer job that has one. */}
+        <p className="mt-3 text-sm text-muted">
+          Chapters and transcript aren&rsquo;t available for this review.
+        </p>
         {downloads}
       </section>
     );
@@ -223,16 +261,18 @@ export default function StudyPlayer({
     // At lg the player breaks out of the page's max-w-3xl column so the video
     // still reads large next to the 340px rail; it stays centered on the column.
     <section className={PLAYER_SECTION_CLASS}>
-      {indexTab}
-      <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
+      {/* Keys must match the loading branch's — see the note there. */}
+      <Fragment key="index-tab">{indexTab}</Fragment>
+      <span key="spine" aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-accent" />
       {/* mt-6 clears the absolute index tab, same idiom as the upload card. */}
-      <div className={PLAYER_GRID_CLASS}>
+      <div key="grid" className={PLAYER_GRID_CLASS}>
         <div className="min-w-0">
           <VideoStage
             src={outputUrl}
             videoRef={videoRef}
             onTimeUpdate={handleTimeUpdate}
             onLoadedMetadata={handleLoadedMetadata}
+            tracksUrl={tracksUrl}
           />
           {activeScene && <NowPlayingStrip scene={activeScene} total={scenes.length} />}
           {downloads}
