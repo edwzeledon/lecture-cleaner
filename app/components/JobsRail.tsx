@@ -16,7 +16,9 @@ export type RailJob = PublicJob & { thumbUrl: string | null };
 export default function JobsRail() {
   const [jobs, setJobs] = useState<RailJob[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [railError, setRailError] = useState(false);
 
   // Monotonic request sequence, shared by every fetchJobs call — mount
   // fetch, poll ticks, and post-delete refetch. Each call stamps the
@@ -38,14 +40,19 @@ export default function JobsRail() {
       const body = await res.json();
       if (seq === seqRef.current) {
         setJobs(body.jobs ?? []);
+        setRailError(false);
         setLoaded(true);
       }
     } catch {
       // With zero jobs loaded, hasActive is false so no poll interval exists —
-      // a failed first fetch does NOT self-recover on a tick. It falls through
-      // to the empty state; recovery requires a reload or a delete-triggered
-      // refetch (fetchJobs called again from handleDelete).
-      if (seq === seqRef.current) setLoaded(true);
+      // a failed first fetch does NOT self-recover on a tick. So instead of
+      // falling through to the empty state ("you have no reviews") we raise
+      // railError, which renders an explicit error + Retry branch; the retry
+      // calls back into fetchJobs and a success clears the flag above.
+      if (seq === seqRef.current) {
+        setRailError(true);
+        setLoaded(true);
+      }
     }
   }, []);
 
@@ -74,8 +81,10 @@ export default function JobsRail() {
     return () => clearInterval(interval);
   }, [hasActive, fetchJobs]);
 
-  async function handleDelete(id: string, filename: string) {
-    if (!window.confirm(`Delete "${filename}"? This can't be undone.`)) return;
+  // Delete is a two-step, in-card flow: the card's ✕ raises confirmingId
+  // (only one card can be confirming at a time), and the card's own Delete
+  // button commits. No window.confirm — see M10.
+  async function handleConfirmDelete(id: string) {
     setDeletingId(id);
     try {
       await fetch(`/api/jobs/${id}`, { method: 'DELETE' });
@@ -83,8 +92,9 @@ export default function JobsRail() {
     } finally {
       // Not unmount-guarded: harmless no-op setState-after-unmount under
       // React 19 (no warning, no effect), and the seq mechanism above only
-      // guards the jobs list, not this local flag.
+      // guards the jobs list, not these local flags.
       setDeletingId(null);
+      setConfirmingId(null);
     }
   }
 
@@ -111,6 +121,19 @@ export default function JobsRail() {
             ))}
           </ul>
         </>
+      ) : railError && jobs.length === 0 ? (
+        <div className="space-y-3">
+          <p role="alert" className="text-sm text-muted">
+            Couldn&apos;t load your reviews.
+          </p>
+          <button
+            type="button"
+            onClick={() => fetchJobs()}
+            className="inline-flex min-h-11 items-center rounded-xl border border-line px-4 text-sm font-medium text-accent [transition-property:color,background-color,border-color] hover:border-accent"
+          >
+            Retry
+          </button>
+        </div>
       ) : jobs.length === 0 ? (
         <p className="text-sm text-muted">Upload a deck to start your first review.</p>
       ) : (
@@ -120,7 +143,10 @@ export default function JobsRail() {
               key={job.id}
               job={job}
               deleting={deletingId === job.id}
-              onDelete={handleDelete}
+              confirming={confirmingId === job.id}
+              onRequestDelete={setConfirmingId}
+              onConfirmDelete={handleConfirmDelete}
+              onCancelDelete={() => setConfirmingId(null)}
             />
           ))}
         </ul>
