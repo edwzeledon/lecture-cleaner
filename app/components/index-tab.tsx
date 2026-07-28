@@ -1,12 +1,24 @@
-// Numbered card tab ("01", "02", …). Call createIndexTab() once per page render;
-// each tab() call numbers the next rendered card.
+// Numbered card tab ("01", "02", …).
+//
+// Two consumers, two numbering strategies, one span:
+//   • `createIndexTab()` — sequential by render order. Right for the upload page,
+//     where every card always renders, so the sequence is stable by construction.
+//   • `<IndexTab n={…} />` — a fixed number. Right for the results page, whose
+//     cards render conditionally: counting by render order there made the same
+//     card change number between visits (audit P4).
+export function IndexTab({ n }: { n: number }) {
+  return (
+    <span className="pointer-events-none absolute right-4 top-4 rounded-md border border-line bg-bg px-2 py-0.5 font-display text-xs text-accent">
+      {String(n).padStart(2, '0')}
+    </span>
+  );
+}
+
+// Call createIndexTab() once per page render; each tab() call numbers the next
+// rendered card.
 export function createIndexTab() {
   let i = 0;
   return function tab() {
-    return (
-      <span className="pointer-events-none absolute right-4 top-4 rounded-md border border-line bg-bg px-2 py-0.5 font-display text-xs text-accent">
-        {String(++i).padStart(2, '0')}
-      </span>
-    );
+    return <IndexTab n={++i} />;
   };
 }

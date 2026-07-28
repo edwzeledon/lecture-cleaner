@@ -1,0 +1,102 @@
+import { describe, it, expect } from 'vitest';
+import { parseDbDate, formatElapsed, minutesSince, formatStaleness, humanizeError } from '@/lib/job-display';
+
+describe('parseDbDate', () => {
+  it('reads a SQLite "YYYY-MM-DD HH:MM:SS" datetime as UTC, not local', () => {
+    // The whole point of the helper: `new Date('2026-07-24 06:11:57')` parses as
+    // LOCAL time, which is off by the host offset. The DB stores UTC.
+    const d = parseDbDate('2026-07-24 06:11:57');
+    expect(d).not.toBeNull();
+    expect(d!.toISOString()).toBe('2026-07-24T06:11:57.000Z');
+  });
+
+  it('passes ISO strings through unchanged', () => {
+    expect(parseDbDate('2026-07-24T06:11:57.000Z')!.toISOString()).toBe('2026-07-24T06:11:57.000Z');
+  });
+
+  it('returns null for missing or unparseable values', () => {
+    expect(parseDbDate(undefined)).toBeNull();
+    expect(parseDbDate(null)).toBeNull();
+    expect(parseDbDate('')).toBeNull();
+    expect(parseDbDate('not a date')).toBeNull();
+  });
+});
+
+describe('formatElapsed', () => {
+  it('formats sub-hour spans as "Xm Ys"', () => {
+    expect(formatElapsed(149_000)).toBe('2m 29s');
+    expect(formatElapsed(12_000)).toBe('0m 12s');
+    expect(formatElapsed(0)).toBe('0m 0s');
+  });
+
+  it('formats hour-plus spans as "Xh Ym"', () => {
+    expect(formatElapsed(3_600_000)).toBe('1h 0m');
+    expect(formatElapsed(3_600_000 + 4 * 60_000)).toBe('1h 4m');
+  });
+
+  it('returns null for negative or non-finite spans', () => {
+    expect(formatElapsed(-1)).toBeNull();
+    expect(formatElapsed(NaN)).toBeNull();
+    expect(formatElapsed(Infinity)).toBeNull();
+  });
+});
+
+describe('minutesSince', () => {
+  const now = new Date('2026-07-27T12:00:00Z').getTime();
+
+  it('counts whole minutes between a DB timestamp and now', () => {
+    expect(minutesSince('2026-07-27 11:45:00', now)).toBe(15);
+    expect(minutesSince('2026-07-27 11:59:30', now)).toBe(0);
+  });
+
+  it('handles multi-day staleness', () => {
+    // 3d 5h 48m 3s → 3*1440 + 348 = 4668 whole minutes.
+    expect(minutesSince('2026-07-24 06:11:57', now)).toBe(4668);
+  });
+
+  it('returns null when the timestamp is unusable', () => {
+    expect(minutesSince(undefined, now)).toBeNull();
+    expect(minutesSince('nope', now)).toBeNull();
+  });
+
+  it('clamps future timestamps to 0 rather than reporting negative staleness', () => {
+    expect(minutesSince('2026-07-27 12:05:00', now)).toBe(0);
+  });
+});
+
+describe('formatStaleness', () => {
+  it('reads out minutes below the hour', () => {
+    expect(formatStaleness(11)).toBe('11 minutes');
+    expect(formatStaleness(1)).toBe('1 minute');
+  });
+
+  it('rolls up to hours and days so a 3-day stall never reads as "4668 minutes"', () => {
+    expect(formatStaleness(60)).toBe('1 hour');
+    expect(formatStaleness(150)).toBe('2 hours');
+    expect(formatStaleness(1440)).toBe('1 day');
+    expect(formatStaleness(4668)).toBe('3 days');
+  });
+});
+
+describe('humanizeError', () => {
+  it('maps upstream overload/rate-limit strings to student-facing copy', () => {
+    const expected = 'The writing service was temporarily busy — retrying usually works.';
+    expect(humanizeError('Anthropic API returned 529 overloaded_error after 3 retries.')).toBe(expected);
+    expect(humanizeError('429 rate_limit_error')).toBe(expected);
+    expect(humanizeError('Too Many Requests')).toBe(expected);
+  });
+
+  it('maps timeout and connection strings to a retry-flavoured message', () => {
+    const expected = 'The job timed out waiting on an external service — retrying usually works.';
+    expect(humanizeError('Request timed out after 120000ms')).toBe(expected);
+    expect(humanizeError('ETIMEDOUT')).toBe(expected);
+    expect(humanizeError('fetch failed: ECONNRESET')).toBe(expected);
+  });
+
+  it('falls back to a generic message for unknown or missing errors', () => {
+    const generic = 'Something went wrong during processing.';
+    expect(humanizeError('ffmpeg exited with code 1')).toBe(generic);
+    expect(humanizeError(undefined)).toBe(generic);
+    expect(humanizeError('   ')).toBe(generic);
+  });
+});
