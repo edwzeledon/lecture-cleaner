@@ -28,6 +28,18 @@ const TIMELINE: { stage: JobStage; label: string }[] = [
 const STALL_MINUTES = 10;
 
 /**
+ * Rail cell sizing. The end nodes sit flush with the column's edges (audit P2),
+ * so their circle centres land one radius inside the rail rather than at a cell
+ * centre — with equal-width cells that makes the two end segments 1.5× the
+ * middle ones (measured 201/141/141/201 at 1280). Solving `b + m/2 - r = m`
+ * against `2b + 3m = 100%`, where r is the 10px circle radius, gives
+ * `m = (100% - 2r)/4` and `b = m/2 + r`: even gaps, endpoints still flush.
+ * End cells take that fixed basis; the middles grow into what's left.
+ */
+const END_NODE_CLASS = 'shrink-0 grow-0 basis-[calc((100%-1.25rem)/8+0.625rem)]';
+const MID_NODE_CLASS = 'flex-1';
+
+/**
  * Fixed index-tab numbers (audit P4). These cards render conditionally, so
  * counting by render order made the failure card "02" on a job without warnings
  * and "03" on one with them. The numbers below are assigned in DOM order and
@@ -125,11 +137,20 @@ export default function ResultsPage() {
   }, [id, digest]);
 
   useEffect(() => {
+    // `load` is re-created when the digest lands, which re-runs this effect. On a
+    // terminal job there is nothing left to fetch, and re-issuing the request
+    // only risks stranding a loadError banner that nothing will ever clear —
+    // the poll below is gone by then, so no later success would reset it.
+    const done = statusRef.current === 'COMPLETED' || statusRef.current === 'FAILED';
+    if (done) return;
+
     load();
     const interval = setInterval(() => {
-      if (stopped.current) return;
       const status = statusRef.current;
-      if (status === 'COMPLETED' || status === 'FAILED') return;
+      if (stopped.current || status === 'COMPLETED' || status === 'FAILED') {
+        clearInterval(interval);
+        return;
+      }
       setNow(Date.now());
       load();
     }, 2000);
@@ -216,7 +237,7 @@ export default function ResultsPage() {
                 return (
                   <li
                     key={i}
-                    className={`flex min-w-0 flex-1 flex-col gap-2 ${first ? 'items-start' : last ? 'items-end' : 'items-center'}`}
+                    className={`flex min-w-0 flex-col gap-2 ${first || last ? END_NODE_CLASS : MID_NODE_CLASS} ${first ? 'items-start' : last ? 'items-end' : 'items-center'}`}
                   >
                     <div className="flex w-full items-center">
                       {!first && <span className="flex-1 border-t border-line" />}
@@ -225,9 +246,9 @@ export default function ResultsPage() {
                     </div>
                     {/* Label block at the real labels' line box — 16px per line,
                         and node 0's "Parsing slides & transcript" wraps to two
-                        lines in its 141px cell. The column is capped at
-                        max-w-3xl, so that wrap is identical at every md+ width
-                        and the rail lands at 60/44/44/44/44px either way. */}
+                        lines in its (narrower, end-node) cell. The column is
+                        capped at max-w-3xl, so that wrap is identical at every
+                        md+ width and the rail lands at 60/44/44/44/44px. */}
                     <div className="flex flex-col items-start">
                       <Skeleton className="h-4 w-16" />
                       {first && <Skeleton className="h-4 w-10" />}
@@ -240,6 +261,14 @@ export default function ResultsPage() {
               <Skeleton className="h-2 flex-1 rounded-full" />
               <Skeleton className="h-4 w-10 shrink-0" />
             </div>
+            {/* The two text-xs lines a HEALTHY processing job renders under the
+                bar: the currentStep detail and the "you can close this tab"
+                reassurance. Both are gated off only on the stalled and failed
+                paths, so mirroring them is mirroring the normal case. The
+                reassurance sentence is one line from md up and wraps to two at
+                375 and 320, hence the responsive height. */}
+            <Skeleton className="h-4 w-56" />
+            <Skeleton className="h-8 w-full md:h-4 md:w-72" />
           </section>
         </div>
       </main>
@@ -269,7 +298,10 @@ export default function ResultsPage() {
     ? activeNode
       ? `Failed at step ${stepNumber} of ${TIMELINE.length} · ${activeNode.label}`
       : 'Processing failed'
-    : `Step ${stepNumber} of ${TIMELINE.length} · ${activeNode?.label ?? 'Queued'}`;
+    : activeNode
+      ? `Step ${stepNumber} of ${TIMELINE.length} · ${activeNode.label}`
+      // UPLOADED: no node has started, so naming a step number would be a lie.
+      : `Waiting to start · ${TIMELINE.length} steps`;
 
   const progress = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
   // Suppressed when it merely repeats the node label — the audit found the same
@@ -370,7 +402,7 @@ export default function ResultsPage() {
                     // First and last nodes align to the column's own edges so the
                     // rail shares the cards' left edge instead of starting ~22px
                     // inside it (audit P2).
-                    className={`flex min-w-0 flex-1 flex-col gap-2 ${first ? 'items-start' : last ? 'items-end' : 'items-center'}`}
+                    className={`flex min-w-0 flex-col gap-2 ${first || last ? END_NODE_CLASS : MID_NODE_CLASS} ${first ? 'items-start' : last ? 'items-end' : 'items-center'}`}
                   >
                     <div className="flex w-full items-center">
                       {!first && (
