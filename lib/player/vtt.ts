@@ -4,12 +4,11 @@
 
 import type { SceneManifestEntry } from '@/lib/types';
 
-/** Minimum cue duration, in seconds, when a scene's end is not past its start. */
-const MIN_CUE_SECONDS = 0.5;
+/** Minimum cue duration, in ms, when a scene's end is not past its start. */
+const MIN_CUE_MS = 500;
 
-/** Formats a time in seconds as WebVTT's `HH:MM:SS.mmm`. Negative times clamp to 0. */
-function formatCueTime(seconds: number): string {
-  const totalMs = Math.max(0, Math.round(seconds * 1000));
+/** Formats a whole-millisecond time as WebVTT's `HH:MM:SS.mmm`. */
+function formatCueTime(totalMs: number): string {
   const ms = totalMs % 1000;
   const totalSeconds = (totalMs - ms) / 1000;
   const s = totalSeconds % 60;
@@ -21,14 +20,20 @@ function formatCueTime(seconds: number): string {
 }
 
 /**
- * Makes narration safe as WebVTT cue payload. Two structural hazards, no more:
- * a literal `-->` would read as a timing line, and any newline could open a
- * blank line that terminates the cue early. `&`/`<` need no escaping — the VTT
- * text parser treats unrecognized markup as literal text, and mangling them
- * would corrupt narration that legitimately contains them.
+ * Makes narration safe as WebVTT cue payload. Four hazards:
+ *
+ * - `<` opens a cue-text tag. It is NOT rendered literally: Chromium's
+ *   tokenizer consumes from a bare `<` to the end of the cue and discards it,
+ *   so "If x < y then swap" reaches the viewer as "If x ". Escaped to `&lt;`.
+ * - `&` opens an entity reference, so it must be escaped FIRST — otherwise the
+ *   `&` introduced by the `<` escape is escaped again into `&amp;lt;`.
+ * - `-->` would read as a timing line and truncate the file there.
+ * - Any newline can open the blank line that terminates a cue early.
  */
 function toCueText(narration: string): string {
   return narration
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
     .replace(/-->/g, '→')
     .replace(/\s*[\r\n]+\s*/g, ' ')
     .trim();
@@ -47,9 +52,13 @@ export function scenesToVtt(scenes: SceneManifestEntry[]): string {
   for (const scene of scenes) {
     const text = toCueText(scene.narration);
     if (text === '') continue;
-    const start = Math.max(0, scene.start);
-    const end = scene.end > start ? scene.end : start + MIN_CUE_SECONDS;
-    out += `${formatCueTime(start)} --> ${formatCueTime(end)}\n${text}\n\n`;
+    // Round to whole ms BEFORE comparing: the emitted timestamps are
+    // millisecond-resolution, so two floats that differ (1.9996 vs 2.0) can
+    // still land on the same ms and would otherwise emit a zero-length cue.
+    const startMs = Math.max(0, Math.round(scene.start * 1000));
+    const rawEndMs = Math.round(scene.end * 1000);
+    const endMs = rawEndMs > startMs ? rawEndMs : startMs + MIN_CUE_MS;
+    out += `${formatCueTime(startMs)} --> ${formatCueTime(endMs)}\n${text}\n\n`;
   }
 
   return out;

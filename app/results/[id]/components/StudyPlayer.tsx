@@ -118,10 +118,13 @@ export default function StudyPlayer({
       });
     return () => {
       cancelled = true;
-      // Safe even though `tracksUrl` still names it: the browser parsed the
-      // cues at load time and never refetches a <track src> it already has,
-      // and a changed scenesUrl replaces the URL when its fetch resolves.
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        // Cleared with the revoke, not after it: on a scenesUrl change without
+        // a remount this runs before the new fetch resolves, so state can never
+        // name a URL that has already been revoked.
+        setTracksUrl(null);
+      }
     };
   }, [scenesUrl]);
 
