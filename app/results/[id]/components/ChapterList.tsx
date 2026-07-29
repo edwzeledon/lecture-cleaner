@@ -46,6 +46,9 @@ const ChapterRow = memo(function ChapterRow({ scene, isActive, onSeek }: Chapter
             competing display utility on the same element silently defeats it. */}
         <span className={`text-sm text-ink ${isActive ? 'font-medium' : ''} line-clamp-2 -mx-[0.3em] px-[0.3em]`}>
           <span className={isActive ? 'hl-swipe' : undefined}>{scene.title}</span>
+          {scene.kind === 'analogy' && (
+            <span className="font-display text-[11px] uppercase tracking-wide text-accent-2 ml-2">Analogy</span>
+          )}
         </span>
         <span className="mt-0.5 block text-xs tabular-nums text-muted">
           {formatTimestamp(scene.start)}
