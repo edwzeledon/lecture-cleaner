@@ -92,6 +92,7 @@ export interface Artifact {
     | 'script'
     | 'scene_audio'
     | 'scene_video'
+    | 'analogy_images'
     | 'final_video'
     | 'qa_digest'
     | 'scenes_manifest'
@@ -111,6 +112,8 @@ export interface SceneManifestEntry {
   title: string;        // slideTitle ?? `Slide ${originalSlide}` ?? `Part ${i+1}` (same as chapter label logic)
   narration: string;
   thumbUrl: string;     // `/outputs/<jobId>/thumbs/scene-000.png`
+  /** v11: present only on analogy scenes (omitted, never undefined, otherwise). */
+  kind?: 'analogy';
 }
 
 export interface SceneManifest {

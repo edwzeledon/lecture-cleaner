@@ -10,7 +10,10 @@ import { renderPdfToPngs, extractPdfText, convertPptxToPdf } from '@/lib/slides/
 import { renderGeneratedSlide } from '@/lib/slides/generate';
 import { generateReviewScript } from '@/lib/script/generate';
 import { validateReviewScript } from '@/lib/script/schema';
-import { createGeminiClient, JsonGenerator, REVIEW_SYSTEM_PROMPT } from '@/lib/gemini';
+import {
+  createGeminiClient, HardQuotaExhaustedError, ImageGenerator, JsonGenerator,
+  ANALOGY_IMAGE_STYLE, REVIEW_SYSTEM_PROMPT,
+} from '@/lib/gemini';
 import { EdgeTtsEngine } from '@/lib/tts/edgeTts';
 import { TtsEngine } from '@/lib/tts/types';
 import {
@@ -34,8 +37,14 @@ export interface JobInputs {
 
 export interface OrchestratorDeps {
   generator?: JsonGenerator | null;
+  imageGenerator?: ImageGenerator | null;
   tts?: TtsEngine;
 }
+
+/** Pushed once per job when the image quota is hard-exhausted (never clears on retry). */
+const QUOTA_WARNING =
+  'Analogy illustrations unavailable (image quota) — analogy scenes use styled text slides. ' +
+  'Enable billing on the Gemini key to get illustrations.';
 
 /** Deck caps (fail fast, clear message); stricter than Gemini's own limits by design. */
 const MAX_DECK_BYTES = 32 * 1024 * 1024;
@@ -116,6 +125,7 @@ export class ProcessingOrchestrator {
     try {
       await this.runParsing(jobId);
       await this.runScriptGeneration(jobId);
+      await this.runAnalogyImages(jobId);
       await this.runAudioSynthesis(jobId);
       await this.runVideoRender(jobId);
     } catch (err) {
@@ -159,8 +169,16 @@ export class ProcessingOrchestrator {
     return path.join(this.dirs(jobId).slides, `gen-${String(sceneIndex).padStart(3, '0')}.png`);
   }
 
-  /** Deck page for originalSlide scenes; generated review slide otherwise. */
+  private analogySlidePath(jobId: string, sceneIndex: number): string {
+    return path.join(this.dirs(jobId).slides, `analogy-${String(sceneIndex).padStart(3, '0')}.png`);
+  }
+
+  /** Analogy illustration (or its text fallback) for analogy scenes; deck page for
+   *  originalSlide scenes; generated review slide otherwise. */
   private scenePng(jobId: string, scene: Scene, sceneIndex: number, slidePngs: string[]): string {
+    if (scene.kind === 'analogy') {
+      return this.analogySlidePath(jobId, sceneIndex);
+    }
     if (scene.originalSlide) {
       return slidePngs[Math.min(scene.originalSlide - 1, slidePngs.length - 1)];
     }
@@ -258,6 +276,7 @@ export class ProcessingOrchestrator {
     for (let i = 0; i < script.scenes.length; i++) {
       const s = script.scenes[i];
       if (s.originalSlide) continue; // deck page displayed verbatim
+      if (s.kind === 'analogy') continue; // runAnalogyImages owns analogy-NNN.png
       await renderGeneratedSlide(
         s.slideTitle ?? `Part ${i + 1}`,
         s.slideBullets ?? [],
@@ -281,6 +300,81 @@ export class ProcessingOrchestrator {
       jobId, 'SCRIPT_GENERATION', 45,
       warnings.length > 0 ? `Script ready — ${warnings[0]}` : 'Script ready'
     );
+  }
+
+  // ---- Stage 2b: analogy illustrations (still SCRIPT_GENERATION) ---------
+
+  /** Append to the job's existing warnings — script-stage warnings must survive. */
+  private appendWarnings(jobId: string, warnings: string[]): void {
+    if (warnings.length === 0) return;
+    for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
+    setJobWarnings(jobId, [...(this.mustGet(jobId).warnings ?? []), ...warnings]);
+  }
+
+  private static fileReady(filePath: string): boolean {
+    return fs.existsSync(filePath) && fs.statSync(filePath).size > 0;
+  }
+
+  /**
+   * Illustrate each analogy scene. Pure enhancement: every failure path degrades
+   * to the styled text slide, so analogy-NNN.png always exists when this returns
+   * and no failure here can fail the job. Stays in SCRIPT_GENERATION — there is
+   * no separate JobStage for it.
+   */
+  private async runAnalogyImages(jobId: string): Promise<void> {
+    const job = this.mustGet(jobId);
+    const script = this.loadScript(job);
+    const targets = script.scenes
+      .map((scene, index) => ({ scene, index }))
+      .filter(({ scene }) => scene.kind === 'analogy');
+    if (targets.length === 0) return;
+
+    // Quiet resume (mirrors the audio stage): no progress writes, so a resumed
+    // COMPLETED job never flips back to SCRIPT_GENERATION.
+    if (targets.every(({ index }) => ProcessingOrchestrator.fileReady(this.analogySlidePath(jobId, index)))) {
+      return;
+    }
+
+    updateJobProgress(jobId, 'SCRIPT_GENERATION', 45, 'Illustrating analogies…');
+    const generator = this.deps.imageGenerator ?? createGeminiClient();
+    const warnings: string[] = [];
+    // Latches on hard quota / missing key: no further generateImage calls this job.
+    let imagesDisabled = false;
+    if (!generator) {
+      imagesDisabled = true;
+      warnings.push(
+        'Analogy illustrations unavailable (no Gemini API key) — analogy scenes use styled text slides.'
+      );
+    }
+
+    for (const { scene, index } of targets) {
+      const out = this.analogySlidePath(jobId, index);
+      if (ProcessingOrchestrator.fileReady(out)) continue; // resume
+      if (generator && !imagesDisabled && scene.imagePrompt) {
+        try {
+          const png = await generator.generateImage(`${scene.imagePrompt}\n\n${ANALOGY_IMAGE_STYLE}`);
+          if (png.length === 0) throw new Error('image generation returned zero bytes');
+          fs.mkdirSync(path.dirname(out), { recursive: true });
+          fs.writeFileSync(out, png);
+          continue;
+        } catch (err) {
+          if (err instanceof HardQuotaExhaustedError) {
+            imagesDisabled = true;
+            warnings.push(QUOTA_WARNING);
+          } else {
+            console.warn(`[orchestrator] analogy image failed for scene ${index}:`, err);
+            warnings.push(
+              `Analogy illustration failed for “${scene.sectionTitle || scene.slideTitle || `scene ${index + 1}`}” — ` +
+              'that scene uses a styled text slide.'
+            );
+          }
+        }
+      }
+      await renderGeneratedSlide(scene.slideTitle ?? `Part ${index + 1}`, scene.slideBullets ?? [], out, index + 1);
+    }
+
+    this.appendWarnings(jobId, warnings);
+    saveArtifact(jobId, 'analogy_images', this.analogySlidePath(jobId, targets[0].index), 'SCRIPT_GENERATION');
   }
 
   // ---- Stage 3: AUDIO_SYNTHESIS -----------------------------------------
@@ -374,6 +468,8 @@ export class ProcessingOrchestrator {
         title: label,
         narration: scene.narration,
         thumbUrl: `/outputs/${jobId}/thumbs/${thumbName}`,
+        // Omitted (not undefined) for non-analogy scenes so scenes.json stays clean.
+        ...(scene.kind === 'analogy' ? { kind: 'analogy' as const } : {}),
       });
       t += dur;
       sceneFiles.push(out);
