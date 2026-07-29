@@ -1,4 +1,4 @@
-import { LectureScript, Scene, QaItem, QuizQuestion } from '@/lib/types';
+import { LectureScript, Scene, QaItem, QuizQuestion, AnalogyProposal } from '@/lib/types';
 
 export interface MissingTopic {
   topic: string;
@@ -108,6 +108,11 @@ export function validateReviewScenes(data: unknown, pageCount: number): Scene[] 
       throw new Error(`Invalid script: scene[${i}] needs originalSlide or slideTitle`);
     }
 
+    // v11: analogy scenes carry a kind marker and an image-generation prompt;
+    // both must round-trip through persisted script.json on resume.
+    if (raw.kind === 'analogy') scene.kind = 'analogy';
+    if (typeof raw.imagePrompt === 'string' && raw.imagePrompt.trim() !== '') scene.imagePrompt = raw.imagePrompt;
+
     if (raw.sourceStart !== undefined && raw.sourceStart !== null) {
       scene.sourceStart = num(raw.sourceStart, `scene[${i}].sourceStart`);
       scene.sourceEnd = num(raw.sourceEnd ?? raw.sourceStart, `scene[${i}].sourceEnd`);
@@ -215,5 +220,72 @@ function sanitizeQuizQuestion(
     choices: raw.choices.slice(),
     correctIndex: raw.correctIndex,
     explanation: raw.explanation,
+  };
+}
+
+function wordCount(s: string): number {
+  return s.trim().split(/\s+/).filter(Boolean).length;
+}
+
+/**
+ * Analogy scenes: one everyday-life metaphor per body section. SALVAGING
+ * semantics, same as validateQuiz — the analogy call is an optional
+ * enhancement layered on top of an already-valid script, so individual items
+ * that fail validation are silently dropped rather than aborting the whole
+ * batch. Only an unusable top level throws — the caller catches that and
+ * degrades to a warning. Validator bounds are deliberately looser than the
+ * prompt's (25-120 words vs the prompt's 40-90) to salvage near-misses.
+ */
+export function validateAnalogies(raw: unknown, script: LectureScript): AnalogyProposal[] {
+  if (!Array.isArray(raw)) {
+    throw new Error('Invalid analogies: response must be an array');
+  }
+
+  const roadmapTitle = script.scenes[0]?.sectionTitle;
+  const checklistTitle = script.scenes[script.scenes.length - 1]?.sectionTitle;
+  const bodyTitles = [...new Set(script.scenes.map((s) => s.sectionTitle!))].filter(
+    (t) => t !== roadmapTitle && t !== checklistTitle
+  );
+  const bodySet = new Set(bodyTitles);
+
+  const survivors: AnalogyProposal[] = [];
+  for (const item of raw) {
+    const a = sanitizeAnalogy(item, bodySet);
+    if (a) survivors.push(a);
+  }
+
+  // Cap 1 analogy per section, keeping the first valid item in input order.
+  const seen = new Set<string>();
+  const capped: AnalogyProposal[] = [];
+  for (const a of survivors) {
+    if (seen.has(a.sectionTitle)) continue;
+    seen.add(a.sectionTitle);
+    capped.push(a);
+  }
+
+  // Return in script section order, not response order.
+  const order = new Map(bodyTitles.map((t, i) => [t, i]));
+  return capped.sort((x, y) => order.get(x.sectionTitle)! - order.get(y.sectionTitle)!);
+}
+
+function sanitizeAnalogy(raw: unknown, bodySet: Set<string>): AnalogyProposal | null {
+  if (!isObj(raw)) return null;
+  if (!isNonEmptyString(raw.sectionTitle) || !bodySet.has(raw.sectionTitle)) return null;
+  if (!isNonEmptyString(raw.title)) return null;
+  if (!isNonEmptyString(raw.narration)) return null;
+  const words = wordCount(raw.narration);
+  if (words < 25 || words > 120) return null;
+  if (!isNonEmptyString(raw.imagePrompt)) return null;
+  if (!Array.isArray(raw.bullets) || raw.bullets.length < 1 || raw.bullets.length > 2) return null;
+  if (!raw.bullets.every((b) => typeof b === 'string' && b.trim() !== '' && b.trim().length <= 80)) {
+    return null;
+  }
+
+  return {
+    sectionTitle: raw.sectionTitle,
+    title: raw.title,
+    narration: raw.narration,
+    bullets: raw.bullets.slice(),
+    imagePrompt: raw.imagePrompt,
   };
 }

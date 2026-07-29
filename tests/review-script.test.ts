@@ -1,11 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import {
-  generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes, trimToTarget,
+  generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes,
+  insertAnalogyScenes, trimToTarget,
 } from '@/lib/script/generate';
-import { validateReviewScript, validateReviewScenes, validateOutline, Outline } from '@/lib/script/schema';
+import {
+  validateReviewScript, validateReviewScenes, validateOutline, Outline,
+} from '@/lib/script/schema';
 import { BUDGET_RANGE, buildQuizPrompt, buildAnalogyPrompt, ANALOGY_JSON_SCHEMA, ANALOGY_IMAGE_STYLE } from '@/lib/gemini/prompts';
 import { JsonGenerator } from '@/lib/gemini';
-import { Scene } from '@/lib/types';
+import { Scene, AnalogyProposal } from '@/lib/types';
 
 const PAGES = 5;
 const PDF = Buffer.from('%PDF-fake');
@@ -58,6 +61,8 @@ interface FakeOpts {
   outline?: object;
   quiz?: object;
   quizThrows?: boolean;
+  analogies?: object[];
+  analogiesThrows?: boolean;
 }
 
 interface FakeCall {
@@ -80,6 +85,10 @@ function fake(opts: FakeOpts = {}): JsonGenerator & { calls: FakeCall[] } {
       if (prompt.startsWith('The review script is missing')) return { scenes: opts.repairScenes ?? [] };
       if (prompt.includes('missingTopics')) return { missingTopics: opts.missing ?? [] };
       if (prompt.startsWith('Plan a review-video OUTLINE')) return opts.outline ?? OUTLINE;
+      if (prompt.startsWith('Write ANALOGY')) {
+        if (opts.analogiesThrows) throw new Error('analogy call failed');
+        return opts.analogies ?? [];
+      }
       if (prompt.startsWith('Write ACTIVE-RECALL')) {
         if (opts.quizThrows) throw new Error('quiz call failed');
         return opts.quiz ?? QUIZ;
@@ -91,6 +100,11 @@ function fake(opts: FakeOpts = {}): JsonGenerator & { calls: FakeCall[] } {
 
 const QUIZ_FAILED_WARNING = 'Quiz generation failed — the review ships without checkpoint questions.';
 const QUIZ_EMPTY_WARNING = 'Quiz generation produced no usable questions — the review ships without checkpoints.';
+// fake()'s default analogy route returns [] (0 usable) unless a test overrides `analogies`,
+// so every generateReviewScript run that doesn't supply analogies carries this warning too.
+const ANALOGY_EMPTY_WARNING =
+  'Analogy generation produced no usable analogies — the review ships without analogy scenes.';
+const ANALOGY_FAILED_WARNING = 'Analogy generation failed — the review ships without analogy scenes.';
 
 const INPUTS = {
   context: { audienceLevel: 'undergraduate' as const },
@@ -207,17 +221,84 @@ describe('insertRepairScenes', () => {
   });
 });
 
+describe('insertAnalogyScenes', () => {
+  const baseScenes = (): Scene[] => [
+    { sectionTitle: 'Overview', slideTitle: 'O', narration: 'roadmap' },
+    { sectionTitle: 'Layers', originalSlide: 2, narration: 'layers scene' },
+    { sectionTitle: 'Performance', slideTitle: 'Key Definitions', narration: 'perf scene' },
+    { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: 'checklist' },
+  ];
+
+  function proposal(overrides: Partial<AnalogyProposal> = {}): AnalogyProposal {
+    return {
+      sectionTitle: 'Layers',
+      title: 'The shared whiteboard',
+      narration: 'analogy narration',
+      bullets: ['whiteboard = cache line'],
+      imagePrompt: 'A whiteboard shared by roommates.',
+      ...overrides,
+    };
+  }
+
+  it('inserts the analogy as the opening scene of its section', () => {
+    const result = insertAnalogyScenes(baseScenes(), [proposal()]);
+    expect(result.map((s) => s.narration)).toEqual([
+      'roadmap', 'analogy narration', 'layers scene', 'perf scene', 'checklist',
+    ]);
+    const inserted = result[1];
+    expect(inserted.kind).toBe('analogy');
+    expect(inserted.slideTitle).toBe('The shared whiteboard');
+    expect(inserted.slideBullets).toEqual(['whiteboard = cache line']);
+    expect(inserted.sectionTitle).toBe('Layers');
+    expect(inserted.imagePrompt).toBe('A whiteboard shared by roommates.');
+    expect(inserted.originalSlide).toBeUndefined();
+  });
+
+  it('inserts analogies for multiple sections, each as its own opener', () => {
+    const result = insertAnalogyScenes(baseScenes(), [
+      proposal({ sectionTitle: 'Layers', title: 'Layers analogy' }),
+      proposal({ sectionTitle: 'Performance', title: 'Performance analogy' }),
+    ]);
+    expect(result.map((s) => s.slideTitle ?? s.narration)).toEqual([
+      'O', 'Layers analogy', 'layers scene', 'Performance analogy', 'Key Definitions', 'K',
+    ]);
+  });
+
+  it('skips a proposal whose section is not found, silently', () => {
+    const result = insertAnalogyScenes(baseScenes(), [proposal({ sectionTitle: 'Nonexistent' })]);
+    expect(result).toHaveLength(baseScenes().length);
+    expect(result.every((s) => s.kind !== 'analogy')).toBe(true);
+  });
+
+  it('returns the same scene content when there are no proposals', () => {
+    const result = insertAnalogyScenes(baseScenes(), []);
+    expect(result).toEqual(baseScenes());
+  });
+
+  it('result passes validateReviewScenes and validateReviewScript', () => {
+    const spliced = insertAnalogyScenes(baseScenes(), [
+      proposal({ sectionTitle: 'Layers' }),
+      proposal({ sectionTitle: 'Performance', title: 'Perf analogy' }),
+    ]);
+    expect(() => validateReviewScenes(spliced, PAGES)).not.toThrow();
+    expect(() => validateReviewScript({ scenes: spliced, qa: [] }, PAGES)).not.toThrow();
+    const validated = validateReviewScript({ scenes: spliced, qa: [] }, PAGES);
+    expect(validated.scenes[1].kind).toBe('analogy');
+    expect(validated.scenes[1].imagePrompt).toBe('A whiteboard shared by roommates.');
+  });
+});
+
 describe('generateReviewScript', () => {
-  it('returns the validated script, target, and no warnings on the happy path', async () => {
+  it('returns the validated script and target on the happy path (fake analogy route returns none)', async () => {
     const gen = fake();
     const { script, warnings, targetWords, targetRationale } = await generateReviewScript(gen, INPUTS);
     expect(script.scenes).toHaveLength(4);
     expect(script.scenes[1].originalSlide).toBe(2);
-    expect(warnings).toEqual([]);
+    expect(warnings).toEqual([ANALOGY_EMPTY_WARNING]);
     expect(targetWords).toBe(1200); // outline proposal, in the standard range → unclamped
     expect(targetRationale).toMatch(/exam-critical/);
-    // outline, script, audit, quiz — all doc calls; compression no longer exists
-    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc', 'doc']);
+    // outline, script, audit, analogy, quiz — all doc calls; compression no longer exists
+    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc', 'doc', 'doc']);
   });
 
   it('drops qa when no transcript was provided', async () => {
@@ -325,8 +406,8 @@ describe('generateReviewScript', () => {
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(countNarrationWords(script.scenes)).toBe(1235);
     expect(warnings.some((w) => w.includes('target 1200'))).toBe(true);
-    // outline, script, audit, quiz — no compression call
-    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc', 'doc']);
+    // outline, script, audit, analogy, quiz — no compression call
+    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc', 'doc', 'doc']);
   });
 
   it('trims low-priority scenes past the tolerance band and warns with sections', async () => {
@@ -438,11 +519,77 @@ describe('generateReviewScript', () => {
     expect(warnings.some((w) => /words of narration/.test(w))).toBe(false);
   });
 
+  it('counts spliced analogy narration toward the total-words-vs-target warning', async () => {
+    const w = (n: number) => Array(n).fill('word').join(' ');
+    const outline = {
+      totalWords: 1000,
+      rationale: 'test',
+      sections: [
+        { title: 'Layers', deckPages: [1, 3], priority: 1, wordAllocation: 600 },
+        { title: 'Performance', deckPages: [4, 5], priority: 2, wordAllocation: 400 },
+      ],
+    };
+    // Base narration totals 950 words — at or under the 1000-word target, so no
+    // over-target warning without help.
+    const baseScript = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: w(200) },
+        { sectionTitle: 'Layers', slideTitle: 'L', narration: w(400) },
+        { sectionTitle: 'Performance', slideTitle: 'P', narration: w(300) },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: w(50) },
+      ],
+      qa: [],
+    };
+
+    const withoutAnalogy = await generateReviewScript(fake({ outline, script: baseScript }), INPUTS);
+    expect(withoutAnalogy.warnings.some((msg) => /^Narration is \d+ words/.test(msg))).toBe(false);
+
+    const gen = fake({
+      outline,
+      script: baseScript,
+      analogies: [
+        { sectionTitle: 'Layers', title: 'Layers analogy', narration: w(60), bullets: ['a = b'], imagePrompt: 'x' },
+      ],
+    });
+    const { warnings } = await generateReviewScript(gen, INPUTS);
+    // 950 base + 60 analogy words = 1010 > target 1000 — only true if the
+    // spliced analogy narration is included in the count.
+    expect(warnings.some((msg) => msg.includes('Narration is 1010 words (target 1000)'))).toBe(true);
+  });
+
+  it('subjects a spliced analogy scene to the per-scene long-scene advisory', async () => {
+    const w = (n: number) => Array(n).fill('word').join(' ');
+    // Every scene here is well under the 110-word advisory threshold on its own.
+    const shortScript = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: w(20) },
+        { sectionTitle: 'Layers', slideTitle: 'L', narration: w(50) },
+        { sectionTitle: 'Performance', slideTitle: 'P', narration: w(50) },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: w(10) },
+      ],
+      qa: [],
+    };
+
+    const withoutAnalogy = await generateReviewScript(fake({ script: shortScript }), INPUTS);
+    expect(withoutAnalogy.warnings.some((msg) => /words of narration/.test(msg))).toBe(false);
+
+    const gen = fake({
+      script: shortScript,
+      // 115 words: within validateAnalogies' 25-120 bound, but over the 110-word
+      // per-scene advisory — only flagged if the spliced scene is re-measured.
+      analogies: [
+        { sectionTitle: 'Layers', title: 'Layers analogy', narration: w(115), bullets: ['a = b'], imagePrompt: 'x' },
+      ],
+    });
+    const { warnings } = await generateReviewScript(gen, INPUTS);
+    expect(warnings.some((msg) => msg.includes('1 scene(s) exceed 110 words of narration (longest 115)'))).toBe(true);
+  });
+
   it('returns the validated quiz, sorted by sceneIndex, on the happy path', async () => {
     const gen = fake();
     const { quiz, warnings } = await generateReviewScript(gen, INPUTS);
     expect(quiz).toEqual([QUIZ.questions[1], QUIZ.questions[0]]); // Layers (scene 1) before Performance (scene 2)
-    expect(warnings).toEqual([]);
+    expect(warnings).toEqual([ANALOGY_EMPTY_WARNING]);
   });
 
   it('makes the quiz call last, with the deck attached', async () => {
@@ -487,7 +634,7 @@ describe('generateReviewScript', () => {
     const gen = fake({ quiz: { questions: 'not an array' } });
     const { script, quiz, warnings } = await generateReviewScript(gen, INPUTS);
     expect(quiz).toBeNull();
-    expect(warnings).toEqual([QUIZ_FAILED_WARNING]);
+    expect(warnings).toEqual([ANALOGY_EMPTY_WARNING, QUIZ_FAILED_WARNING]);
     expect(script).toEqual(clean.script); // the script is untouched by quiz failure
   });
 
@@ -496,7 +643,7 @@ describe('generateReviewScript', () => {
     const gen = fake({ quizThrows: true });
     const { script, quiz, warnings } = await generateReviewScript(gen, INPUTS);
     expect(quiz).toBeNull();
-    expect(warnings).toEqual([QUIZ_FAILED_WARNING]);
+    expect(warnings).toEqual([ANALOGY_EMPTY_WARNING, QUIZ_FAILED_WARNING]);
     expect(script).toEqual(clean.script);
   });
 
@@ -515,7 +662,7 @@ describe('generateReviewScript', () => {
     });
     const { script, quiz, warnings } = await generateReviewScript(gen, INPUTS);
     expect(quiz).toBeNull();
-    expect(warnings).toEqual([QUIZ_EMPTY_WARNING]);
+    expect(warnings).toEqual([ANALOGY_EMPTY_WARNING, QUIZ_EMPTY_WARNING]);
     expect(script.scenes).toHaveLength(4);
   });
 
@@ -524,7 +671,74 @@ describe('generateReviewScript', () => {
     const { quiz, warnings } = await generateReviewScript(gen, { ...INPUTS, segments: null });
     expect(gen.calls.some((c) => c.prompt.startsWith('Write ACTIVE-RECALL'))).toBe(true);
     expect(quiz).toHaveLength(2);
-    expect(warnings).toEqual([]);
+    expect(warnings).toEqual([ANALOGY_EMPTY_WARNING]);
+  });
+
+  const w = (n: number) => Array(n).fill('word').join(' ');
+
+  it('splices analogy scenes in as section openers, and the quiz call sees the FINAL scene array', async () => {
+    const gen = fake({
+      analogies: [
+        { sectionTitle: 'Layers', title: 'Layers analogy', narration: w(50), bullets: ['a = b'], imagePrompt: 'x' },
+        { sectionTitle: 'Performance', title: 'Performance analogy', narration: w(50), bullets: ['c = d'], imagePrompt: 'y' },
+      ],
+    });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    // REVIEW_SCRIPT has 4 scenes (Overview, Layers, Performance, Key takeaways); 2 analogies added.
+    expect(script.scenes).toHaveLength(6);
+    expect(script.scenes[1].kind).toBe('analogy');
+    expect(script.scenes[1].sectionTitle).toBe('Layers');
+    expect(script.scenes[1].slideTitle).toBe('Layers analogy');
+    expect(script.scenes[1].originalSlide).toBeUndefined();
+    expect(script.scenes[3].kind).toBe('analogy');
+    expect(script.scenes[3].sectionTitle).toBe('Performance');
+    expect(warnings.filter((wn) => wn.includes('Analogy'))).toEqual([]);
+
+    // The quiz call must receive the FINAL, post-splice scene array.
+    const quizPrompt = gen.calls.find((c) => c.prompt.startsWith('Write ACTIVE-RECALL'))!.prompt;
+    script.scenes.forEach((s, i) => {
+      expect(quizPrompt).toContain(`Scene ${i} [section: ${s.sectionTitle}]: ${s.narration}`);
+    });
+  });
+
+  it('gives the quiz correct, post-splice sceneIndex values to validate against', async () => {
+    const gen = fake({
+      analogies: [
+        { sectionTitle: 'Layers', title: 'Layers analogy', narration: w(50), bullets: ['a = b'], imagePrompt: 'x' },
+      ],
+      quiz: {
+        questions: [
+          {
+            sectionTitle: 'Layers',
+            sceneIndex: 2, // post-splice index of the original 'Layers' scene (was 1, now 2)
+            question: 'How many layers?',
+            choices: ['One', 'Two', 'Three', 'Four'],
+            correctIndex: 2,
+            explanation: 'Three layers.',
+          },
+        ],
+      },
+    });
+    const { script, quiz } = await generateReviewScript(gen, INPUTS);
+    expect(script.scenes[2].sectionTitle).toBe('Layers');
+    expect(quiz).toHaveLength(1);
+    expect(quiz![0].sceneIndex).toBe(2);
+  });
+
+  it('degrades to a warning when the analogy call throws, leaving the script identical to a no-analogy run', async () => {
+    const clean = await generateReviewScript(fake(), INPUTS);
+    const gen = fake({ analogiesThrows: true });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(script).toEqual(clean.script);
+    expect(warnings).toEqual([ANALOGY_FAILED_WARNING]);
+  });
+
+  it('degrades to a warning when the analogy response is unusable, adding no scenes', async () => {
+    const clean = await generateReviewScript(fake(), INPUTS);
+    const gen = fake({ analogies: [{ sectionTitle: 'Nonexistent', title: 'x', narration: w(50), bullets: ['a'], imagePrompt: 'y' }] });
+    const { script, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(script).toEqual(clean.script);
+    expect(warnings).toEqual([ANALOGY_EMPTY_WARNING]);
   });
 });
 
