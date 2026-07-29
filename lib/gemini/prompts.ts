@@ -59,6 +59,19 @@ const REVIEW_JSON_SCHEMA = `{
   ]
 }`;
 
+const QUIZ_JSON_SCHEMA = `{
+  "questions": [
+    {
+      "sectionTitle": "<one of the allowed section titles, verbatim>",
+      "sceneIndex": <0-based index of the scene whose content answers the question>,
+      "question": "<one clear question>",
+      "choices": ["<choice>", "<choice>", "<choice>", "<choice>"],
+      "correctIndex": <0-3>,
+      "explanation": "<one sentence: why the correct choice is right>"
+    }
+  ]
+}`;
+
 function contextBlock(context: LectureContext): string {
   return [
     context.courseName ? `Course: ${context.courseName}` : null,
@@ -145,5 +158,33 @@ export function buildRepairScenesPrompt(
     `Using the attached slide deck, write ONE concise review scene per missing concept (same rules as before: TTS-ready narration; originalSlide only for a genuinely visual page, otherwise slideTitle + slideBullets). Keep each scene SHORT — the total script has a hard ${budget}-word budget.`,
     `Set each scene's "sectionTitle" to EXACTLY one of these existing sections (choose the best fit): ${allowedSections.map((s) => JSON.stringify(s)).join(', ')}.`,
     `Respond with JSON only: {"scenes": [{"sectionTitle": "...", "originalSlide": <n> | "slideTitle": "...", "slideBullets": ["..."], "narration": "...", "sourceStart": <s>, "sourceEnd": <s>}]}`,
+  ].join('\n\n');
+}
+
+/**
+ * Active-recall checkpoint questions for the FINISHED script — call this only
+ * after the trim/repair passes, since sceneIndex refers to final scene order.
+ * The roadmap and checklist scenes are excluded: they preview and recap rather
+ * than teach, so there is nothing there to recall.
+ */
+export function buildQuizPrompt(script: LectureScript): string {
+  const roadmap = script.scenes[0].sectionTitle!;
+  const checklist = script.scenes[script.scenes.length - 1].sectionTitle!;
+  const body = [...new Set(script.scenes.map((s) => s.sectionTitle!))]
+    .filter((t) => t !== roadmap && t !== checklist);
+  const listing = script.scenes
+    .map((s, i) => `Scene ${i} [section: ${s.sectionTitle}]: ${s.narration}`)
+    .join('\n');
+  return [
+    `Write ACTIVE-RECALL quiz questions for the finished review script below. The viewer answers each section's questions right after watching it, so questions test recall of what the section just taught.`,
+    `Script scenes (0-based indices):\n${listing}`,
+    `Rules:
+1. Write 1-2 four-choice questions for EACH of these sections and no others: ${body.map((s) => JSON.stringify(s)).join(', ')}. Never write questions for "${roadmap}" or "${checklist}".
+2. Every question must be answerable purely from the scene narrations above and the attached slide deck — never from outside knowledge or material this review omitted.
+3. Distractors must be plausible: same category as the answer, common student confusions, near-misses. Never obviously-wrong or joke options.
+4. Exactly 4 choices and exactly one correct choice per question; vary "correctIndex" across questions rather than favoring one position.
+5. Set "sceneIndex" to the scene whose content answers the question; its section must match "sectionTitle" exactly.
+6. "explanation" is ONE sentence a student reads after answering; never refer to choices by letter or position.`,
+    `Respond with JSON only, exactly this schema:\n${QUIZ_JSON_SCHEMA}`,
   ].join('\n\n');
 }

@@ -3,7 +3,7 @@ import {
   generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes, trimToTarget,
 } from '@/lib/script/generate';
 import { validateReviewScript, validateReviewScenes, validateOutline, Outline } from '@/lib/script/schema';
-import { BUDGET_RANGE } from '@/lib/gemini/prompts';
+import { BUDGET_RANGE, buildQuizPrompt } from '@/lib/gemini/prompts';
 import { JsonGenerator } from '@/lib/gemini';
 import { Scene } from '@/lib/types';
 
@@ -29,30 +29,68 @@ const REVIEW_SCRIPT = {
   qa: [{ question: 'Is latency the same as lag?', answer: 'Colloquially yes.', timestamp: 90 }],
 };
 
+// Valid against REVIEW_SCRIPT: scene 1 is 'Layers', scene 2 is 'Performance'.
+const QUIZ = {
+  questions: [
+    {
+      sectionTitle: 'Performance',
+      sceneIndex: 2,
+      question: 'Which metric counts completed work per second?',
+      choices: ['Latency', 'Throughput', 'Jitter', 'Hop count'],
+      correctIndex: 1,
+      explanation: 'Throughput measures volume per second, while latency measures delay.',
+    },
+    {
+      sectionTitle: 'Layers',
+      sceneIndex: 1,
+      question: 'How many layers does the architecture diagram show?',
+      choices: ['One', 'Two', 'Three', 'Four'],
+      correctIndex: 2,
+      explanation: 'The diagram is organised into exactly three layers.',
+    },
+  ],
+};
+
 interface FakeOpts {
   missing?: object[];
   repairScenes?: object[];
   script?: object;
   outline?: object;
+  quiz?: object;
+  quizThrows?: boolean;
 }
 
-function fake(opts: FakeOpts = {}): JsonGenerator & { calls: { kind: 'doc' | 'text'; prompt: string }[] } {
-  const calls: { kind: 'doc' | 'text'; prompt: string }[] = [];
+interface FakeCall {
+  kind: 'doc' | 'text';
+  prompt: string;
+  /** The deck PDF handed to the call, when it was a document call. */
+  doc?: Buffer;
+}
+
+function fake(opts: FakeOpts = {}): JsonGenerator & { calls: FakeCall[] } {
+  const calls: FakeCall[] = [];
   return {
     calls,
     async generateJson(prompt: string) {
       calls.push({ kind: 'text', prompt });
       throw new Error(`unexpected text call: ${prompt.slice(0, 60)}`);
     },
-    async generateJsonWithDocument(prompt: string) {
-      calls.push({ kind: 'doc', prompt });
+    async generateJsonWithDocument(prompt: string, pdf: Buffer) {
+      calls.push({ kind: 'doc', prompt, doc: pdf });
       if (prompt.startsWith('The review script is missing')) return { scenes: opts.repairScenes ?? [] };
       if (prompt.includes('missingTopics')) return { missingTopics: opts.missing ?? [] };
       if (prompt.startsWith('Plan a review-video OUTLINE')) return opts.outline ?? OUTLINE;
+      if (prompt.startsWith('Write ACTIVE-RECALL')) {
+        if (opts.quizThrows) throw new Error('quiz call failed');
+        return opts.quiz ?? QUIZ;
+      }
       return opts.script ?? REVIEW_SCRIPT;
     },
   };
 }
+
+const QUIZ_FAILED_WARNING = 'Quiz generation failed — the review ships without checkpoint questions.';
+const QUIZ_EMPTY_WARNING = 'Quiz generation produced no usable questions — the review ships without checkpoints.';
 
 const INPUTS = {
   context: { audienceLevel: 'undergraduate' as const },
@@ -178,8 +216,8 @@ describe('generateReviewScript', () => {
     expect(warnings).toEqual([]);
     expect(targetWords).toBe(1200); // outline proposal, in the standard range → unclamped
     expect(targetRationale).toMatch(/exam-critical/);
-    // outline, script, audit — all doc calls; compression no longer exists
-    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc']);
+    // outline, script, audit, quiz — all doc calls; compression no longer exists
+    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc', 'doc']);
   });
 
   it('drops qa when no transcript was provided', async () => {
@@ -287,7 +325,8 @@ describe('generateReviewScript', () => {
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(countNarrationWords(script.scenes)).toBe(1235);
     expect(warnings.some((w) => w.includes('target 1200'))).toBe(true);
-    expect(gen.calls.every((c) => c.kind === 'doc')).toBe(true); // no compression call
+    // outline, script, audit, quiz — no compression call
+    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc', 'doc']);
   });
 
   it('trims low-priority scenes past the tolerance band and warns with sections', async () => {
@@ -397,6 +436,114 @@ describe('generateReviewScript', () => {
     const gen = fake({ script: allShort });
     const { warnings } = await generateReviewScript(gen, INPUTS);
     expect(warnings.some((w) => /words of narration/.test(w))).toBe(false);
+  });
+
+  it('returns the validated quiz, sorted by sceneIndex, on the happy path', async () => {
+    const gen = fake();
+    const { quiz, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(quiz).toEqual([QUIZ.questions[1], QUIZ.questions[0]]); // Layers (scene 1) before Performance (scene 2)
+    expect(warnings).toEqual([]);
+  });
+
+  it('makes the quiz call last, with the deck attached', async () => {
+    const gen = fake();
+    await generateReviewScript(gen, INPUTS);
+    const quizIndex = gen.calls.findIndex((c) => c.prompt.startsWith('Write ACTIVE-RECALL'));
+    expect(quizIndex).toBe(gen.calls.length - 1); // after outline, script, and audit
+    expect(gen.calls[quizIndex].kind).toBe('doc');
+    expect(gen.calls[quizIndex].doc).toBe(PDF);
+  });
+
+  it('sees final scene indices — the quiz prompt is built after the trim', async () => {
+    const outline = {
+      totalWords: 1200,
+      rationale: 'test',
+      sections: [
+        { title: 'Layers', deckPages: [1, 3], priority: 1, wordAllocation: 700 },
+        { title: 'Performance', deckPages: [4, 5], priority: 3, wordAllocation: 500 },
+      ],
+    };
+    const w = (n: number) => Array(n).fill('word').join(' ');
+    const over = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: w(20) },
+        { sectionTitle: 'Layers', slideTitle: 'L1', narration: w(700) },
+        { sectionTitle: 'Layers', slideTitle: 'L2', narration: w(500) },
+        { sectionTitle: 'Performance', slideTitle: 'P1', narration: w(300) },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: w(10) },
+      ],
+      qa: [],
+    };
+    const gen = fake({ outline, script: over }); // L2 is trimmed away
+    const { script } = await generateReviewScript(gen, INPUTS);
+    const quizPrompt = gen.calls.find((c) => c.prompt.startsWith('Write ACTIVE-RECALL'))!.prompt;
+    expect(script.scenes).toHaveLength(4);
+    expect(quizPrompt).not.toContain('Scene 4'); // only the 4 surviving scenes are listed
+    expect(quizPrompt).toContain(`Scene 2 [section: Performance]`); // post-trim index, not the pre-trim 3
+  });
+
+  it('degrades to a warning when the quiz response is invalid at the top level', async () => {
+    const clean = await generateReviewScript(fake(), INPUTS);
+    const gen = fake({ quiz: { questions: 'not an array' } });
+    const { script, quiz, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(quiz).toBeNull();
+    expect(warnings).toEqual([QUIZ_FAILED_WARNING]);
+    expect(script).toEqual(clean.script); // the script is untouched by quiz failure
+  });
+
+  it('degrades to a warning when the quiz call throws', async () => {
+    const clean = await generateReviewScript(fake(), INPUTS);
+    const gen = fake({ quizThrows: true });
+    const { script, quiz, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(quiz).toBeNull();
+    expect(warnings).toEqual([QUIZ_FAILED_WARNING]);
+    expect(script).toEqual(clean.script);
+  });
+
+  it('warns and returns no quiz when every question is dropped by validation', async () => {
+    const gen = fake({
+      quiz: {
+        questions: [
+          // roadmap section — never quizzable
+          { sectionTitle: 'Overview', sceneIndex: 0, question: 'q', choices: ['a', 'b', 'c', 'd'], correctIndex: 0, explanation: 'e' },
+          // sceneIndex out of range
+          { sectionTitle: 'Layers', sceneIndex: 99, question: 'q', choices: ['a', 'b', 'c', 'd'], correctIndex: 0, explanation: 'e' },
+          // wrong number of choices
+          { sectionTitle: 'Layers', sceneIndex: 1, question: 'q', choices: ['a', 'b'], correctIndex: 0, explanation: 'e' },
+        ],
+      },
+    });
+    const { script, quiz, warnings } = await generateReviewScript(gen, INPUTS);
+    expect(quiz).toBeNull();
+    expect(warnings).toEqual([QUIZ_EMPTY_WARNING]);
+    expect(script.scenes).toHaveLength(4);
+  });
+
+  it('still generates a quiz for a deck-only job with no transcript', async () => {
+    const gen = fake();
+    const { quiz, warnings } = await generateReviewScript(gen, { ...INPUTS, segments: null });
+    expect(gen.calls.some((c) => c.prompt.startsWith('Write ACTIVE-RECALL'))).toBe(true);
+    expect(quiz).toHaveLength(2);
+    expect(warnings).toEqual([]);
+  });
+});
+
+describe('buildQuizPrompt', () => {
+  const script = validateReviewScript(REVIEW_SCRIPT, PAGES);
+
+  it('allows only body sections — never the roadmap or checklist', () => {
+    const prompt = buildQuizPrompt(script);
+    const rule = prompt.split('\n').find((line) => line.startsWith('1.'))!;
+    const allowed = rule.match(/and no others: (.*?)\. Never write/)![1];
+    expect(allowed).toBe('"Layers", "Performance"'); // roadmap 'Overview' and checklist 'Key takeaways' excluded
+    expect(prompt).toContain('Never write questions for "Overview" or "Key takeaways"');
+  });
+
+  it('lists every scene with its 0-based index and section', () => {
+    const prompt = buildQuizPrompt(script);
+    script.scenes.forEach((s, i) => {
+      expect(prompt).toContain(`Scene ${i} [section: ${s.sectionTitle}]: ${s.narration}`);
+    });
   });
 });
 
