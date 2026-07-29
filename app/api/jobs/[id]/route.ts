@@ -53,9 +53,20 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
 export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   if (!getJob(id)) return NextResponse.json({ error: 'Job not found' }, { status: 404 });
-  deleteJob(id);
-  for (const dir of [path.join(jobsDataDir(), id), path.join(outputsDir(), id)]) {
-    fs.rmSync(dir, { recursive: true, force: true });
+
+  // Delete files first (before DB row) so deletion is retryable on failure
+  try {
+    for (const dir of [path.join(jobsDataDir(), id), path.join(outputsDir(), id)]) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    return NextResponse.json(
+      { error: "Couldn't delete the job's files. Try again." },
+      { status: 500 }
+    );
   }
+
+  // Only delete DB row after files are removed
+  deleteJob(id);
   return NextResponse.json({ success: true });
 }
