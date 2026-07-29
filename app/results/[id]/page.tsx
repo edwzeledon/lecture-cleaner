@@ -97,6 +97,8 @@ interface JobPayload {
   qaDigestUrl: string | null;
   /** Scene manifest for the study player; null for jobs rendered before it existed. */
   scenesUrl: string | null;
+  /** Active-recall quiz; null for jobs rendered before it existed. */
+  quizUrl: string | null;
 }
 
 export default function ResultsPage() {
@@ -274,7 +276,7 @@ export default function ResultsPage() {
       </main>
     );
   }
-  const { job, outputUrl, qaDigestUrl, scenesUrl } = data;
+  const { job, outputUrl, qaDigestUrl, scenesUrl, quizUrl } = data;
   const stageIndex = ORDER.indexOf(job.status);
 
   // Timeline reference index: the current node's ORDER position.
@@ -532,6 +534,7 @@ export default function ResultsPage() {
               outputUrl={outputUrl}
               qaDigestUrl={qaDigestUrl}
               scenesUrl={scenesUrl ?? null}
+              quizUrl={quizUrl ?? null}
               indexTab={<IndexTab n={CARD_INDEX.player} />}
             />
             {digest && (

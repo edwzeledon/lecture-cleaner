@@ -2,11 +2,14 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { Skeleton } from '@/app/components/skeleton';
+import { isQuizManifest } from '@/lib/player/quiz';
 import { findActiveSceneIndex } from '@/lib/player/scenes';
 import { scenesToVtt } from '@/lib/player/vtt';
-import type { SceneManifest, SceneManifestEntry } from '@/lib/types';
+import type { QuizManifest, SceneManifest, SceneManifestEntry } from '@/lib/types';
 import NowPlayingStrip from './NowPlayingStrip';
+import QuizCheckpointCard from './QuizCheckpointCard';
 import RailTabs from './RailTabs';
+import { useQuizSession } from './useQuizSession';
 import VideoStage from './VideoStage';
 
 /** Nudge past the scene boundary so a seek lands inside the scene, not on its edge. */
@@ -61,6 +64,8 @@ interface StudyPlayerProps {
   outputUrl: string;
   qaDigestUrl: string | null;
   scenesUrl: string | null;
+  /** Active-recall quiz; null for jobs rendered before it existed. */
+  quizUrl?: string | null;
   /** Index tab element, rendered by the page so card numbering stays sequential. */
   indexTab: React.ReactNode;
 }
@@ -75,9 +80,12 @@ export default function StudyPlayer({
   outputUrl,
   qaDigestUrl,
   scenesUrl,
+  quizUrl = null,
   indexTab,
 }: StudyPlayerProps) {
   const [manifest, setManifest] = useState<ManifestState>(null);
+  /** Fetched quiz manifest, or null for "no quiz" — including every failure mode (see the fetch below). */
+  const [fetchedQuiz, setFetchedQuiz] = useState<QuizManifest | null>(null);
   /** Blob URL for the WebVTT captions; set once the manifest they serialize lands. */
   const [tracksUrl, setTracksUrl] = useState<string | null>(null);
   const [trackedSceneIndex, setTrackedSceneIndex] = useState(-1);
@@ -132,25 +140,31 @@ export default function StudyPlayer({
     };
   }, [scenesUrl]);
 
-  // currentTime is never state: each timeupdate only pushes the derived scene
-  // index, and React bails out of re-rendering when it is unchanged.
-  const handleTimeUpdate = useCallback(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    setTrackedSceneIndex(findActiveSceneIndex(v.currentTime, scenes));
-  }, [scenes]);
+  // The quiz is an enhancement, never a requirement: a missing file, a bad
+  // status, unparseable JSON or a manifest that fails the guard all land on the
+  // same silent `null`. There is no error UI, because there is nothing a
+  // student could do about it and the player itself is unaffected.
+  useEffect(() => {
+    if (!quizUrl) return;
+    let cancelled = false;
+    fetch(quizUrl)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((data: unknown) => {
+        if (cancelled) return;
+        setFetchedQuiz(isQuizManifest(data) ? data : null);
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedQuiz(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [quizUrl]);
 
-  const handleLoadedMetadata = useCallback(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    const pending = pendingSeekRef.current;
-    if (pending !== null) {
-      pendingSeekRef.current = null;
-      v.currentTime = pending + SEEK_EPSILON;
-      v.play().catch(() => {});
-    }
-    setTrackedSceneIndex(findActiveSceneIndex(v.currentTime, scenes));
-  }, [scenes]);
+  // Derived rather than cleared in the effect: with no quizUrl there is nothing
+  // to fetch and nothing to reset, and "no URL means no quiz" is a fact about
+  // this render, not a state transition to schedule.
+  const quiz = quizUrl ? fetchedQuiz : null;
 
   const seek = useCallback((t: number) => {
     const v = videoRef.current;
@@ -163,6 +177,37 @@ export default function StudyPlayer({
     v.currentTime = t + SEEK_EPSILON;
     v.play().catch(() => {});
   }, []);
+
+  // Taken from the manifest rather than the media element: the scenes tile the
+  // whole render, so the last scene's end IS the duration — and it arrives with
+  // the same render as `scenes`, so buildCheckpoints never sees a length of 0
+  // paired with real scenes (which would keep a final-section checkpoint that
+  // the END_GUARD is there to drop).
+  const duration = scenes.length > 0 ? scenes[scenes.length - 1].end : 0;
+
+  const quizSession = useQuizSession({ videoRef, scenes, duration, quiz, seek });
+  const quizOnTimeUpdate = quizSession.onTimeUpdate;
+
+  // currentTime is never state: each timeupdate only pushes the derived scene
+  // index, and React bails out of re-rendering when it is unchanged.
+  const handleTimeUpdate = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    setTrackedSceneIndex(findActiveSceneIndex(v.currentTime, scenes));
+    quizOnTimeUpdate(v.currentTime);
+  }, [scenes, quizOnTimeUpdate]);
+
+  const handleLoadedMetadata = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const pending = pendingSeekRef.current;
+    if (pending !== null) {
+      pendingSeekRef.current = null;
+      v.currentTime = pending + SEEK_EPSILON;
+      v.play().catch(() => {});
+    }
+    setTrackedSceneIndex(findActiveSceneIndex(v.currentTime, scenes));
+  }, [scenes]);
 
   const downloads = (
     <div className="mt-4 flex flex-wrap gap-3">
@@ -281,6 +326,20 @@ export default function StudyPlayer({
             onLoadedMetadata={handleLoadedMetadata}
             tracksUrl={tracksUrl}
           />
+          {/* Immediately after VideoStage and unkeyed, like its siblings: the
+              <video> has to stay child 0 of this div in every branch and state,
+              and keying only some of these children would break the index match
+              with the loading branch and remount the media element. */}
+          {quizSession.active && (
+            <QuizCheckpointCard
+              checkpoint={quizSession.active}
+              questions={quiz?.questions ?? []}
+              answers={quizSession.answers}
+              onAnswer={quizSession.answer}
+              onContinue={quizSession.continuePlayback}
+              onReviewPart={quizSession.reviewPart}
+            />
+          )}
           {activeScene && <NowPlayingStrip scene={activeScene} total={scenes.length} />}
           {downloads}
         </div>
