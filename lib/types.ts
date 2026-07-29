@@ -90,7 +90,8 @@ export interface Artifact {
     | 'scene_video'
     | 'final_video'
     | 'qa_digest'
-    | 'scenes_manifest';
+    | 'scenes_manifest'
+    | 'quiz';
   filePath: string;
   stage: JobStage;
   checksum?: string;
@@ -113,4 +114,25 @@ export interface SceneManifest {
   jobId: string;
   duration: number;
   scenes: SceneManifestEntry[];
+}
+
+// Active-recall quiz: LLM-generated questions grounded in specific scenes.
+export interface QuizQuestion {
+  /** Verbatim body-section title from the script. */
+  sectionTitle: string;
+  /** 0-based script/manifest scene whose content answers the question. */
+  sceneIndex: number;
+  question: string;
+  /** Exactly 4 (validator-enforced). */
+  choices: string[];
+  /** 0-3. */
+  correctIndex: number;
+  /** One sentence shown after answering. */
+  explanation: string;
+}
+
+export interface QuizManifest {
+  version: 1;
+  jobId: string;
+  questions: QuizQuestion[];
 }

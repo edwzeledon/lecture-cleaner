@@ -1,4 +1,4 @@
-import { LectureScript, Scene, QaItem } from '@/lib/types';
+import { LectureScript, Scene, QaItem, QuizQuestion } from '@/lib/types';
 
 export interface MissingTopic {
   topic: string;
@@ -139,4 +139,81 @@ export function validateReviewScript(data: unknown, pageCount: number): LectureS
     throw new Error('Invalid script: last scene must be a generated checklist slide');
   }
   return { scenes, qa: validateQa(data.qa) };
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.trim() !== '';
+}
+
+function isIntInRange(v: unknown, min: number, max: number): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+}
+
+/**
+ * Active-recall quiz questions. SALVAGING semantics, unlike the load-bearing
+ * validators above: the quiz is an optional enhancement layered on top of an
+ * already-valid script, so individual questions that fail validation are
+ * silently dropped rather than aborting the whole batch. Only an unusable
+ * top level throws — the caller catches that and degrades to a warning.
+ */
+export function validateQuiz(data: unknown, script: LectureScript): QuizQuestion[] {
+  if (!isObj(data) || !Array.isArray(data.questions)) {
+    throw new Error('Invalid quiz: questions must be an array');
+  }
+
+  const roadmapTitle = script.scenes[0]?.sectionTitle;
+  const checklistTitle = script.scenes[script.scenes.length - 1]?.sectionTitle;
+
+  const survivors: QuizQuestion[] = [];
+  for (const raw of data.questions) {
+    const q = sanitizeQuizQuestion(raw, script, roadmapTitle, checklistTitle);
+    if (q) survivors.push(q);
+  }
+
+  // Cap 2 questions per sectionTitle, keeping the first 2 in input order.
+  const perSection = new Map<string, number>();
+  const capped: QuizQuestion[] = [];
+  for (const q of survivors) {
+    const count = perSection.get(q.sectionTitle) ?? 0;
+    if (count >= 2) continue;
+    perSection.set(q.sectionTitle, count + 1);
+    capped.push(q);
+  }
+
+  // Stable sort by sceneIndex ascending.
+  return capped
+    .map((q, i) => ({ q, i }))
+    .sort((a, b) => a.q.sceneIndex - b.q.sceneIndex || a.i - b.i)
+    .map(({ q }) => q);
+}
+
+function sanitizeQuizQuestion(
+  raw: unknown,
+  script: LectureScript,
+  roadmapTitle: string | undefined,
+  checklistTitle: string | undefined
+): QuizQuestion | null {
+  if (!isObj(raw)) return null;
+  if (!isNonEmptyString(raw.question)) return null;
+  if (!isNonEmptyString(raw.explanation)) return null;
+  if (!isNonEmptyString(raw.sectionTitle)) return null;
+  if (!Array.isArray(raw.choices) || raw.choices.length !== 4 || !raw.choices.every(isNonEmptyString)) {
+    return null;
+  }
+  if (!isIntInRange(raw.correctIndex, 0, 3)) return null;
+  if (!isIntInRange(raw.sceneIndex, 0, script.scenes.length - 1)) return null;
+
+  const sceneIndex = raw.sceneIndex;
+  const sectionTitle = raw.sectionTitle;
+  if (sectionTitle !== script.scenes[sceneIndex].sectionTitle) return null;
+  if (sectionTitle === roadmapTitle || sectionTitle === checklistTitle) return null;
+
+  return {
+    sectionTitle,
+    sceneIndex,
+    question: raw.question,
+    choices: raw.choices.slice(),
+    correctIndex: raw.correctIndex,
+    explanation: raw.explanation,
+  };
 }
