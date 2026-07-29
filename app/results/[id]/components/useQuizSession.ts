@@ -10,6 +10,23 @@ export interface QuizAnswer {
   correct: boolean;
 }
 
+/**
+ * First answer wins — the surfaces disable their choices after one, and this
+ * makes that a rule of the session rather than a rule of the markup. Shared by
+ * the playback map and the deck map so the two can never diverge on the rule.
+ */
+function recordAnswer(
+  prev: Map<number, QuizAnswer>,
+  questionIndex: number,
+  choiceIndex: number,
+  correctIndex: number,
+): Map<number, QuizAnswer> {
+  if (prev.has(questionIndex)) return prev;
+  const next = new Map(prev);
+  next.set(questionIndex, { chosen: choiceIndex, correct: choiceIndex === correctIndex });
+  return next;
+}
+
 interface UseQuizSessionArgs {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   /** `[]` until the scene manifest lands. */
@@ -21,13 +38,30 @@ interface UseQuizSessionArgs {
   seek: (t: number) => void;
 }
 
+/** How a question went on its one playback attempt — the review deck's badges. */
+export type PlaybackStatus = 'correct' | 'missed' | 'unanswered';
+
 export interface QuizSession {
   /** The checkpoint whose card is on screen, or null. */
   active: QuizCheckpoint | null;
   /** Keyed by index into `quiz.questions`. First answer wins. */
   answers: Map<number, QuizAnswer>;
+  /** The video has played to its natural end at least once. */
+  ended: boolean;
+  /** The end-of-video review deck is on screen. */
+  deckOpen: boolean;
+  /** Re-answers made inside the deck. Separate map: playback results are the record. */
+  deckAnswers: Map<number, QuizAnswer>;
+  /** Playback outcome per question index, for the deck's badges. */
+  playbackStatus: (questionIndex: number) => PlaybackStatus;
+  /** Header summary counts, over the playback answers only. */
+  playbackSummary: { answered: number; correct: number };
   onTimeUpdate: (t: number) => void;
+  onEnded: () => void;
   answer: (questionIndex: number, choiceIndex: number) => void;
+  answerInDeck: (questionIndex: number, choiceIndex: number) => void;
+  openDeck: () => void;
+  closeDeck: () => void;
   continuePlayback: () => void;
   reviewPart: (questionIndex: number) => void;
 }
@@ -48,6 +82,9 @@ export function useQuizSession({
 }: UseQuizSessionArgs): QuizSession {
   const [active, setActive] = useState<QuizCheckpoint | null>(null);
   const [answers, setAnswers] = useState<Map<number, QuizAnswer>>(() => new Map());
+  const [ended, setEnded] = useState(false);
+  const [deckOpen, setDeckOpen] = useState(false);
+  const [deckAnswers, setDeckAnswers] = useState<Map<number, QuizAnswer>>(() => new Map());
 
   // The previous timeupdate sample. detectCheckpoint reads the gap between two
   // consecutive samples to tell natural playback from a seek, so this is the
@@ -96,20 +133,56 @@ export function useQuizSession({
     (questionIndex: number, choiceIndex: number) => {
       const question = quiz?.questions[questionIndex];
       if (!question) return;
-      setAnswers((prev) => {
-        // First answer wins — the card disables its choices after one, and this
-        // makes that a rule of the session rather than a rule of the markup.
-        if (prev.has(questionIndex)) return prev;
-        const next = new Map(prev);
-        next.set(questionIndex, {
-          chosen: choiceIndex,
-          correct: choiceIndex === question.correctIndex,
-        });
-        return next;
-      });
+      setAnswers((prev) => recordAnswer(prev, questionIndex, choiceIndex, question.correctIndex));
     },
     [quiz],
   );
+
+  // The deck's own map. Kept apart from `answers` so a re-answer at the end of
+  // the video can never rewrite what happened during playback — the badges are
+  // a record of the run, not a running score.
+  const answerInDeck = useCallback(
+    (questionIndex: number, choiceIndex: number) => {
+      const question = quiz?.questions[questionIndex];
+      if (!question) return;
+      setDeckAnswers((prev) =>
+        recordAnswer(prev, questionIndex, choiceIndex, question.correctIndex),
+      );
+    },
+    [quiz],
+  );
+
+  const playbackStatus = useCallback(
+    (questionIndex: number): PlaybackStatus => {
+      const recorded = answers.get(questionIndex);
+      if (!recorded) return 'unanswered';
+      return recorded.correct ? 'correct' : 'missed';
+    },
+    [answers],
+  );
+
+  const playbackSummary = useMemo(() => {
+    let correct = 0;
+    answers.forEach((recorded) => {
+      if (recorded.correct) correct += 1;
+    });
+    return { answered: answers.size, correct };
+  }, [answers]);
+
+  const openDeck = useCallback(() => setDeckOpen(true), []);
+  const closeDeck = useCallback(() => setDeckOpen(false), []);
+
+  // Driven by the media element's own `ended` event, so this is playback
+  // genuinely reaching the end rather than anything the page inferred from a
+  // timeupdate. Defensive clear: a checkpoint card can still be up here (the
+  // native controls stay live behind it, so the video can be scrubbed to the end
+  // and resumed while it shows), and the slot holds one surface at a time.
+  const onEnded = useCallback(() => {
+    setEnded(true);
+    if (!quiz || quiz.questions.length === 0) return;
+    setActiveCheckpoint(null);
+    setDeckOpen(true);
+  }, [quiz, setActiveCheckpoint]);
 
   // Also the Skip path: the checkpoint is already in the fired set, so leaving
   // it unanswered costs the question, not the rest of the video.
@@ -118,9 +191,13 @@ export function useQuizSession({
     videoRef.current?.play().catch(() => {});
   }, [setActiveCheckpoint, videoRef]);
 
+  // Shared by the card and the deck. Closing the deck unconditionally is what
+  // makes it work from there: the seek resumes playback, and a deck covering the
+  // section the student just asked to re-watch would be the wrong answer.
   const reviewPart = useCallback(
     (questionIndex: number) => {
       setActiveCheckpoint(null);
+      setDeckOpen(false);
       const question = quiz?.questions[questionIndex];
       const scene = question ? scenes[question.sceneIndex] : undefined;
       // A quiz.json can name a sceneIndex this manifest doesn't have; the card
@@ -135,5 +212,21 @@ export function useQuizSession({
     [quiz, scenes, seek, setActiveCheckpoint, videoRef],
   );
 
-  return { active, answers, onTimeUpdate, answer, continuePlayback, reviewPart };
+  return {
+    active,
+    answers,
+    ended,
+    deckOpen,
+    deckAnswers,
+    playbackStatus,
+    playbackSummary,
+    onTimeUpdate,
+    onEnded,
+    answer,
+    answerInDeck,
+    openDeck,
+    closeDeck,
+    continuePlayback,
+    reviewPart,
+  };
 }

@@ -16,14 +16,27 @@ interface QuizCheckpointCardProps {
   onReviewPart: (questionIndex: number) => void;
 }
 
+interface QuizChoiceListProps {
+  question: QuizQuestion;
+  /** Index into the manifest's questions — what `onAnswer` is called with. */
+  questionIndex: number;
+  /** The recorded answer from the surface's own map, or undefined while unanswered. */
+  answered: QuizAnswer | undefined;
+  onAnswer: (questionIndex: number, choiceIndex: number) => void;
+}
+
+// `border` with no colour token on purpose: `stateClass` in QuizChoiceList always
+// supplies one (`border-line` when there is no state to show), so a default here
+// would only give two competing tokens in the same class list.
 const CHOICE_BASE =
   'flex min-h-11 w-full items-center gap-3 rounded-lg border bg-surface px-4 py-3 text-left text-sm [transition-property:color,background-color,border-color]';
 
-function CheckGlyph() {
+/** Shared with the review deck, hence the overridable colour. */
+export function CheckGlyph({ className = 'h-4 w-4 shrink-0 text-accent' }: { className?: string }) {
   return (
     <svg
       aria-hidden="true"
-      className="h-4 w-4 shrink-0 text-accent"
+      className={className}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -36,11 +49,16 @@ function CheckGlyph() {
   );
 }
 
-function CrossGlyph() {
+/** Shared with the review deck (badges, and — uncoloured — its Close button). */
+export function CrossGlyph({
+  className = 'h-4 w-4 shrink-0 text-accent-2',
+}: {
+  className?: string;
+}) {
   return (
     <svg
       aria-hidden="true"
-      className="h-4 w-4 shrink-0 text-accent-2"
+      className={className}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -49,6 +67,67 @@ function CrossGlyph() {
     >
       <path d="M6 6l12 12M18 6L6 18" />
     </svg>
+  );
+}
+
+/**
+ * The four choices for one question, with their answered state. Shared verbatim
+ * by the checkpoint card and the end-of-video review deck so the two surfaces
+ * cannot drift: same geometry, same reveal rule, same screen-reader tails. The
+ * `answered` map each surface passes is its own — a deck re-answer never touches
+ * the playback attempt.
+ */
+export function QuizChoiceList({
+  question,
+  questionIndex,
+  answered,
+  onAnswer,
+}: QuizChoiceListProps) {
+  return (
+    <ul className="mt-3 space-y-2">
+      {question.choices.map((choice, i) => {
+        const isChosen = answered?.chosen === i;
+        const isCorrect = i === question.correctIndex;
+        // The correct choice is revealed on a wrong answer, so the right
+        // answer is never left as an exercise. Meaning is carried by the
+        // glyph and the sr-only tail; the border only reinforces it.
+        const revealCorrect = answered != null && !answered.correct && isCorrect;
+        const stateClass =
+          isChosen && answered?.correct
+            ? 'border-accent'
+            : isChosen
+              ? 'border-accent-2'
+              : revealCorrect
+                ? 'border-accent'
+                : 'border-line';
+        return (
+          <li key={i}>
+            <button
+              type="button"
+              disabled={answered != null}
+              onClick={() => onAnswer(questionIndex, i)}
+              className={`${CHOICE_BASE} ${stateClass} ${answered == null ? 'hover:border-accent-2' : 'disabled:cursor-default'}`}
+            >
+              <span className="min-w-0 flex-1 text-ink">{choice}</span>
+              {isChosen && !answered?.correct && (
+                <>
+                  <CrossGlyph />
+                  <span className="sr-only">— your answer, incorrect</span>
+                </>
+              )}
+              {(isChosen && answered?.correct) || revealCorrect ? (
+                <>
+                  <CheckGlyph />
+                  <span className="sr-only">
+                    {isChosen ? '— your answer, correct' : '— correct answer'}
+                  </span>
+                </>
+              ) : null}
+            </button>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -129,50 +208,12 @@ export default function QuizCheckpointCard({
       <p className="font-display text-sm text-muted">Checkpoint · {checkpoint.sectionTitle}</p>
       <h3 className="mt-1 font-display text-base font-semibold text-ink">{question.question}</h3>
 
-      <ul className="mt-3 space-y-2">
-        {question.choices.map((choice, i) => {
-          const isChosen = answered?.chosen === i;
-          const isCorrect = i === question.correctIndex;
-          // The correct choice is revealed on a wrong answer, so the right
-          // answer is never left as an exercise. Meaning is carried by the
-          // glyph and the sr-only tail; the border only reinforces it.
-          const revealCorrect = answered != null && !answered.correct && isCorrect;
-          const stateClass =
-            isChosen && answered?.correct
-              ? 'border-accent'
-              : isChosen
-                ? 'border-accent-2'
-                : revealCorrect
-                  ? 'border-accent'
-                  : 'border-line';
-          return (
-            <li key={i}>
-              <button
-                type="button"
-                disabled={answered != null}
-                onClick={() => onAnswer(questionIndex, i)}
-                className={`${CHOICE_BASE} ${stateClass} ${answered == null ? 'hover:border-accent-2' : 'disabled:cursor-default'}`}
-              >
-                <span className="min-w-0 flex-1 text-ink">{choice}</span>
-                {isChosen && !answered?.correct && (
-                  <>
-                    <CrossGlyph />
-                    <span className="sr-only">— your answer, incorrect</span>
-                  </>
-                )}
-                {(isChosen && answered?.correct) || revealCorrect ? (
-                  <>
-                    <CheckGlyph />
-                    <span className="sr-only">
-                      {isChosen ? '— your answer, correct' : '— correct answer'}
-                    </span>
-                  </>
-                ) : null}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+      <QuizChoiceList
+        question={question}
+        questionIndex={questionIndex}
+        answered={answered}
+        onAnswer={onAnswer}
+      />
 
       {/* Mounted with the card and only then filled: a live region added to the
           page already carrying its text is routinely dropped, so the element has
