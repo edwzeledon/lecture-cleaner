@@ -3,7 +3,7 @@ import {
   generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes, trimToTarget,
 } from '@/lib/script/generate';
 import { validateReviewScript, validateReviewScenes, validateOutline, Outline } from '@/lib/script/schema';
-import { BUDGET_RANGE, buildQuizPrompt } from '@/lib/gemini/prompts';
+import { BUDGET_RANGE, buildQuizPrompt, buildAnalogyPrompt, ANALOGY_JSON_SCHEMA, ANALOGY_IMAGE_STYLE } from '@/lib/gemini/prompts';
 import { JsonGenerator } from '@/lib/gemini';
 import { Scene } from '@/lib/types';
 
@@ -544,6 +544,36 @@ describe('buildQuizPrompt', () => {
     script.scenes.forEach((s, i) => {
       expect(prompt).toContain(`Scene ${i} [section: ${s.sectionTitle}]: ${s.narration}`);
     });
+  });
+});
+
+describe('buildAnalogyPrompt', () => {
+  const script = validateReviewScript(REVIEW_SCRIPT, PAGES);
+
+  it('starts with the exact "Write ANALOGY" prefix', () => {
+    expect(buildAnalogyPrompt(script).startsWith('Write ANALOGY')).toBe(true);
+  });
+
+  it('includes the ANALOGY_JSON_SCHEMA', () => {
+    expect(buildAnalogyPrompt(script)).toContain(ANALOGY_JSON_SCHEMA);
+  });
+
+  it('names only the body sections and excludes the roadmap/checklist titles', () => {
+    const prompt = buildAnalogyPrompt(script);
+    const rule = prompt.split('\n').find((line) => line.startsWith('1.'))!;
+    const allowed = rule.match(/and no others: (.*?)\. Never write/)![1];
+    expect(allowed).toBe('"Layers", "Performance"'); // roadmap 'Overview' and checklist 'Key takeaways' excluded
+    expect(prompt).toContain('Never write one for "Overview" or "Key takeaways"');
+  });
+
+  it('includes the no-text-in-image instruction', () => {
+    expect(buildAnalogyPrompt(script)).toMatch(/do not request any text, words, letters, labels/i);
+  });
+});
+
+describe('ANALOGY_IMAGE_STYLE', () => {
+  it('guards the no-text constraint', () => {
+    expect(ANALOGY_IMAGE_STYLE).toContain('No text');
   });
 });
 

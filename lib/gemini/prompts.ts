@@ -72,6 +72,20 @@ const QUIZ_JSON_SCHEMA = `{
   ]
 }`;
 
+export const ANALOGY_JSON_SCHEMA = `[
+  {
+    "sectionTitle": "<one of the allowed body section titles, verbatim>",
+    "title": "<2-6 word everyday-life metaphor name>",
+    "narration": "<40-90 word narration: the everyday scenario first, then each element explicitly mapped onto the concept>",
+    "bullets": ["<metaphor mapping in shorthand, at most 60 chars>"],
+    "imagePrompt": "<1-3 sentences describing ONE concrete visual scene of the metaphor only>"
+  }
+]`;
+
+/** Appended to analogy image prompts by a later task (v11 body-section illustrations). */
+export const ANALOGY_IMAGE_STYLE =
+  'Flat editorial illustration, warm paper-toned background, ink outlines, limited palette of deep blue and raspberry accents, single focal subject, generous negative space. No text, no words, no letters, no labels anywhere in the image. 16:9 composition.';
+
 function contextBlock(context: LectureContext): string {
   return [
     context.courseName ? `Course: ${context.courseName}` : null,
@@ -186,5 +200,28 @@ export function buildQuizPrompt(script: LectureScript): string {
 5. Set "sceneIndex" to the scene whose content answers the question; its section must match "sectionTitle" exactly.
 6. "explanation" is ONE sentence a student reads after answering; never refer to choices by letter or position.`,
     `Respond with JSON only, exactly this schema:\n${QUIZ_JSON_SCHEMA}`,
+  ].join('\n\n');
+}
+
+/**
+ * One everyday-life analogy per BODY section, to play BEFORE that section's
+ * technical slides as a framing device — the roadmap and checklist scenes are
+ * excluded, same body-section derivation as buildQuizPrompt.
+ */
+export function buildAnalogyPrompt(script: LectureScript): string {
+  const roadmap = script.scenes[0].sectionTitle!;
+  const checklist = script.scenes[script.scenes.length - 1].sectionTitle!;
+  const body = [...new Set(script.scenes.map((s) => s.sectionTitle!))]
+    .filter((t) => t !== roadmap && t !== checklist);
+  return [
+    `Write ANALOGY scenes for the finished review script's body sections. Each analogy plays BEFORE its section's technical slides, so it must frame the topic rather than assume the material was already taught.`,
+    `Rules:
+1. Write exactly one analogy for EACH of these body sections and no others: ${body.map((s) => JSON.stringify(s)).join(', ')}. Never write one for "${roadmap}" or "${checklist}"; set "sectionTitle" to match one of these section titles verbatim.
+2. "title": 2-6 words naming the everyday-life metaphor (e.g. "The shared whiteboard").
+3. "narration": 40-90 words, clear teaching prose ready for text-to-speech — flowing sentences, no stage directions, no markdown, no slide references, calm tone. Introduce the everyday scenario FIRST, then explicitly map each element of the metaphor onto the technical concept (e.g. "the whiteboard is the cache line, the roommates are the cores...").
+4. "bullets": 1-2 lines, each at most 60 characters, giving the metaphor mapping in shorthand — used for a fallback text slide if illustration fails.
+5. "imagePrompt": 1-3 sentences describing ONE concrete visual scene depicting the metaphor — physical objects and people, clear composition. Do NOT request any text, words, letters, labels, arrows, or diagrams in the image, and do not mention the technical concept's jargon — the image shows only the everyday scene.
+6. Output JSON only, matching ANALOGY_JSON_SCHEMA.`,
+    `Respond with JSON only, exactly this schema:\n${ANALOGY_JSON_SCHEMA}`,
   ].join('\n\n');
 }
