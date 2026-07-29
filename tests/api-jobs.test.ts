@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import fs from 'fs';
 import { NextRequest } from 'next/server';
 import { initializeDatabase, closeDatabase, getJob } from '@/lib/db';
 import { POST } from '@/app/api/jobs/route';
-import { GET as getJobRoute, PATCH } from '@/app/api/jobs/[id]/route';
+import { GET as getJobRoute, PATCH, DELETE as deleteJobRoute } from '@/app/api/jobs/[id]/route';
 import { fixturePdf } from './helpers/fixtures';
 
 function pdfFile(): File {
@@ -254,5 +254,98 @@ describe('GET /api/jobs list with thumbUrl and limit', () => {
     const job = body.jobs.find((j: any) => j.id === jobId);
     expect(job).toBeDefined();
     expect(job.thumbUrl).toBeNull();
+  });
+});
+
+describe('DELETE /api/jobs/[id] file deletion ordering', () => {
+  beforeAll(() => {
+    closeDatabase();
+    initializeDatabase();
+  });
+
+  it('returns 404 for a non-existent job', async () => {
+    const res = await deleteJobRoute(new NextRequest('http://localhost', { method: 'DELETE' }), params('does-not-exist'));
+    expect(res.status).toBe(404);
+    expect((await res.json()).error).toMatch(/not found/i);
+  });
+
+  it('returns 500 and preserves job row if file removal fails', async () => {
+    const path = await import('path');
+    const { jobsDataDir } = await import('@/lib/paths');
+
+    // Create a job
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+
+    // Verify job exists in DB
+    expect(getJob(jobId)).not.toBeNull();
+
+    // Create the job's data directory
+    const jobDataDir = path.join(jobsDataDir(), jobId);
+    fs.mkdirSync(jobDataDir, { recursive: true });
+    fs.writeFileSync(path.join(jobDataDir, 'test.txt'), 'content');
+
+    // Mock fs.rmSync to throw on first call
+    const rmSyncSpy = vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => {
+      throw new Error('EBUSY: resource busy');
+    });
+
+    // Call DELETE
+    const res = await deleteJobRoute(new NextRequest('http://localhost', { method: 'DELETE' }), params(jobId));
+
+    // Verify response
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(body.error).toMatch(/Couldn't delete/i);
+
+    // Verify job row still exists
+    expect(getJob(jobId)).not.toBeNull();
+
+    rmSyncSpy.mockRestore();
+  });
+
+  it('deletes job and both directories on success', async () => {
+    const path = await import('path');
+    const { jobsDataDir, outputsDir } = await import('@/lib/paths');
+
+    // Create a job
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+
+    // Verify job exists in DB
+    expect(getJob(jobId)).not.toBeNull();
+
+    // Create job's data directory
+    const jobDataDir = path.join(jobsDataDir(), jobId);
+    fs.mkdirSync(jobDataDir, { recursive: true });
+    fs.writeFileSync(path.join(jobDataDir, 'test.txt'), 'content');
+
+    // Create job's outputs directory
+    const jobOutputDir = path.join(outputsDir(), jobId);
+    fs.mkdirSync(jobOutputDir, { recursive: true });
+    fs.writeFileSync(path.join(jobOutputDir, 'output.txt'), 'output');
+
+    // Verify both directories exist
+    expect(fs.existsSync(jobDataDir)).toBe(true);
+    expect(fs.existsSync(jobOutputDir)).toBe(true);
+
+    // Call DELETE
+    const res = await deleteJobRoute(new NextRequest('http://localhost', { method: 'DELETE' }), params(jobId));
+
+    // Verify response
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.success).toBe(true);
+
+    // Verify job row is gone
+    expect(getJob(jobId)).toBeNull();
+
+    // Verify both directories are gone
+    expect(fs.existsSync(jobDataDir)).toBe(false);
+    expect(fs.existsSync(jobOutputDir)).toBe(false);
   });
 });
