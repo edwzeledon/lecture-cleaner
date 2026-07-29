@@ -58,6 +58,20 @@ function fakeGenerator(script: object = SCRIPT): JsonGenerator & { scriptCalls: 
           sections: [{ title: 'Merge sort', deckPages: [1, 2], priority: 1, wordAllocation: 1000 }],
         };
       }
+      // Quiz call: must route before the default branch, or it counts as a
+      // script call and the script gets validated as a quiz payload.
+      if (prompt.startsWith('Write ACTIVE-RECALL')) {
+        return {
+          questions: [{
+            sectionTitle: 'Merge sort',
+            sceneIndex: 1,
+            question: 'What does the merge step do?',
+            choices: ['Combines sorted halves', 'Picks a pivot', 'Swaps neighbors', 'Builds a heap'],
+            correctIndex: 0,
+            explanation: 'Merging combines two already-sorted halves into one sorted run.',
+          }],
+        };
+      }
       scriptCalls++;
       return script;
     },

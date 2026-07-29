@@ -1,11 +1,13 @@
-import { LectureContext, LectureScript, ReviewMode, Scene, TranscriptSegment } from '@/lib/types';
+import { LectureContext, LectureScript, QuizQuestion, ReviewMode, Scene, TranscriptSegment } from '@/lib/types';
 import { JsonGenerator } from '@/lib/gemini';
 import {
-  buildOutlinePrompt, buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt,
+  buildOutlinePrompt, buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt, buildQuizPrompt,
   BUDGET_RANGE,
 } from '@/lib/gemini/prompts';
 import { estimateMinutes } from '@/lib/duration';
-import { validateOutline, validateReviewScript, validateReviewScenes, validateCoverage, Outline } from './schema';
+import {
+  validateOutline, validateReviewScript, validateReviewScenes, validateCoverage, validateQuiz, Outline,
+} from './schema';
 
 export function formatTranscript(segments: TranscriptSegment[]): string {
   return segments
@@ -104,6 +106,8 @@ export interface ReviewScriptResult {
   targetWords: number;
   /** The outline's one-sentence justification for the chosen length. */
   targetRationale: string;
+  /** Active-recall questions, or null when quiz generation degraded (see warnings). */
+  quiz: QuizQuestion[] | null;
 }
 
 export function countNarrationWords(scenes: Scene[]): number {
@@ -190,7 +194,9 @@ export function trimToTarget(
  * an audit pass repairs exam-critical omissions, and a post-repair trim drops
  * low-priority scenes when the script runs more than 10% over the target —
  * repairs, the roadmap/checklist, and each section's last scene are never
- * dropped. Length handling is advisory: it warns, it never fails the job.
+ * dropped. A final call writes active-recall quiz questions against the
+ * finished scene order. Length handling and the quiz are advisory: they warn,
+ * they never fail the job.
  */
 export async function generateReviewScript(
   generator: JsonGenerator,
@@ -321,5 +327,21 @@ export async function generateReviewScript(
     );
   }
 
-  return { script, warnings, targetWords: target, targetRationale: outline.rationale };
+  // 6. Quiz LAST, so sceneIndex values refer to the final scene order. Pure
+  // enhancement: every failure path degrades to a warning and leaves the
+  // script exactly as it is — a bad quiz never costs the viewer the review.
+  let quiz: QuizQuestion[] | null = null;
+  try {
+    const quizRaw = await generator.generateJsonWithDocument(buildQuizPrompt(script), inputs.deckPdf);
+    const questions = validateQuiz(quizRaw, script);
+    if (questions.length === 0) {
+      warnings.push('Quiz generation produced no usable questions — the review ships without checkpoints.');
+    } else {
+      quiz = questions;
+    }
+  } catch {
+    warnings.push('Quiz generation failed — the review ships without checkpoint questions.');
+  }
+
+  return { script, warnings, targetWords: target, targetRationale: outline.rationale, quiz };
 }
