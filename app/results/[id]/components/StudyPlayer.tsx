@@ -454,6 +454,8 @@ export default function StudyPlayer({
       onAnswer={quizSession.answer}
       onContinue={quizSession.continuePlayback}
       onReviewPart={quizSession.reviewPart}
+      step={quizSession.checkpointStep}
+      onAdvance={quizSession.advanceStep}
     />
   ) : null;
   // At lg the card takes the rail: the video is beside the rail there, so it

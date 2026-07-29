@@ -44,6 +44,16 @@ export type PlaybackStatus = 'correct' | 'missed' | 'unanswered';
 export interface QuizSession {
   /** The checkpoint whose card is on screen, or null. */
   active: QuizCheckpoint | null;
+  /**
+   * Which of the active checkpoint's questions is showing, as an index into
+   * `active.questionIndices`. Lives here rather than in the card so that
+   * remounting the card across the two-slot layout (a viewport crossing the
+   * lg boundary) does not reset it — the card is just a renderer of whatever
+   * question the session says is current.
+   */
+  checkpointStep: number;
+  /** Advance to the next question within the active checkpoint. */
+  advanceStep: () => void;
   /** Keyed by index into `quiz.questions`. First answer wins. */
   answers: Map<number, QuizAnswer>;
   /** The video has played to its natural end at least once. */
@@ -81,6 +91,7 @@ export function useQuizSession({
   seek,
 }: UseQuizSessionArgs): QuizSession {
   const [active, setActive] = useState<QuizCheckpoint | null>(null);
+  const [checkpointStep, setCheckpointStep] = useState(0);
   const [answers, setAnswers] = useState<Map<number, QuizAnswer>>(() => new Map());
   const [ended, setEnded] = useState(false);
   const [deckOpen, setDeckOpen] = useState(false);
@@ -104,10 +115,18 @@ export function useQuizSession({
     [quiz, scenes, duration],
   );
 
+  // Every call here is a transition: a new checkpoint firing, or the active one
+  // clearing (Continue, Skip, Escape, reviewPart, or the video ending). A fresh
+  // fire never follows another fire without a clear in between, so resetting on
+  // every call — rather than only on the fire branch — is equivalent and cheaper
+  // to keep in one place.
   const setActiveCheckpoint = useCallback((checkpoint: QuizCheckpoint | null) => {
     activeRef.current = checkpoint;
     setActive(checkpoint);
+    setCheckpointStep(0);
   }, []);
+
+  const advanceStep = useCallback(() => setCheckpointStep((s) => s + 1), []);
 
   const onTimeUpdate = useCallback(
     (t: number) => {
@@ -214,6 +233,8 @@ export function useQuizSession({
 
   return {
     active,
+    checkpointStep,
+    advanceStep,
     answers,
     ended,
     deckOpen,

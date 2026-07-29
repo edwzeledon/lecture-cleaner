@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import type { QuizCheckpoint } from '@/lib/player/quiz';
 import type { QuizQuestion } from '@/lib/types';
 import type { QuizAnswer } from './useQuizSession';
@@ -14,6 +14,16 @@ interface QuizCheckpointCardProps {
   /** Resume playback — the primary's "Continue" and the pre-answer "Skip" and Escape. */
   onContinue: () => void;
   onReviewPart: (questionIndex: number) => void;
+  /**
+   * Which of `checkpoint.questionIndices` is showing. Owned by useQuizSession
+   * rather than this component: the card renders in one of two slots chosen by
+   * viewport, and a resize across that boundary unmounts and remounts it. Local
+   * state would reset to 0 on that remount even though the checkpoint is still
+   * the same one — lifting it is what lets the surviving question show.
+   */
+  step: number;
+  /** Advance to the next question within the checkpoint. */
+  onAdvance: () => void;
 }
 
 interface QuizChoiceListProps {
@@ -141,8 +151,9 @@ export function QuizChoiceList({
  * have to dismiss the card first. It is a labelled region with managed focus,
  * and Escape resumes, which is the part of dialog behaviour that is honest here.
  *
- * Mounted only while a checkpoint is active, so every piece of per-checkpoint
- * state (which question is showing) resets by unmounting rather than by effect.
+ * Mounted only while a checkpoint is active. `step` is owned by the session
+ * (see the prop doc above) rather than reset by unmounting here, because the
+ * card itself can remount mid-checkpoint when the layout moves it between slots.
  */
 export default function QuizCheckpointCard({
   checkpoint,
@@ -151,8 +162,9 @@ export default function QuizCheckpointCard({
   onAnswer,
   onContinue,
   onReviewPart,
+  step,
+  onAdvance,
 }: QuizCheckpointCardProps) {
-  const [step, setStep] = useState(0);
   const cardRef = useRef<HTMLElement>(null);
   const primaryRef = useRef<HTMLButtonElement>(null);
 
@@ -196,7 +208,7 @@ export default function QuizCheckpointCard({
   if (!question) return null;
 
   const primaryLabel = answered ? (isLast ? 'Continue' : 'Next question') : 'Skip';
-  const onPrimary = answered && !isLast ? () => setStep((s) => s + 1) : onContinue;
+  const onPrimary = answered && !isLast ? onAdvance : onContinue;
 
   return (
     <section
