@@ -67,6 +67,12 @@ interface StudyPlayerProps {
   scenesUrl: string | null;
   /** Active-recall quiz; null for jobs rendered before it existed. */
   quizUrl?: string | null;
+  /** Target word count for the completed-state summary; rendered by the rail summary block (v10.1 Task 2). */
+  targetWords?: number | null;
+  /** Rationale for the target word count; rendered by the rail summary block (v10.1 Task 2). */
+  targetRationale?: string | null;
+  /** Formatted "Ready · rendered in Xm Ys" line; rendered by the rail summary block (v10.1 Task 2). */
+  readySummary?: string | null;
   /** Index tab element, rendered by the page so card numbering stays sequential. */
   indexTab: React.ReactNode;
 }
@@ -82,6 +88,8 @@ export default function StudyPlayer({
   qaDigestUrl,
   scenesUrl,
   quizUrl = null,
+  // targetWords/targetRationale/readySummary are accepted (typed above) but not yet
+  // destructured — the rail summary block that renders them lands in v10.1 Task 2.
   indexTab,
 }: StudyPlayerProps) {
   const [manifest, setManifest] = useState<ManifestState>(null);

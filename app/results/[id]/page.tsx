@@ -45,7 +45,10 @@ const MID_NODE_CLASS = 'flex-1';
  * and "03" on one with them. The numbers below are assigned in DOM order and
  * never move: the visible sequence always ascends, and a given card carries the
  * same number in every state of every job. Gaps (a completed job with no
- * warnings shows 01 · 04 · 05) are the intended cost of that stability.
+ * warnings shows 01 · 04 · 05) are the intended cost of that stability. On the
+ * completed screen 01 (Targeted) is not rendered at all — its data moves to
+ * the player rail (Command Rail, v10.1); the gap-tolerant policy above already
+ * covers a missing number, so nothing else here needs to change.
  */
 const CARD_INDEX = {
   targeted: 1,
@@ -320,6 +323,10 @@ export default function ResultsPage() {
   const startedAt = parseDbDate(job.createdAt);
   const finishedAt = parseDbDate(job.completedAt ?? job.updatedAt);
   const renderedIn = startedAt && finishedAt ? formatElapsed(finishedAt.getTime() - startedAt.getTime()) : null;
+  // Same expression the completed-state "Ready" line rendered inline before —
+  // moved, not rewritten, since it now travels to StudyPlayer as a prop
+  // (Command Rail, v10.1 Task 1); the rail block itself is Task 2.
+  const readySummary = renderedIn ? `Ready · rendered in ${renderedIn}` : 'Ready';
 
   const failedStageLabel = STAGES.find((s) => s.stage === job.errorStage)?.label.toLowerCase() ?? 'processing';
 
@@ -346,14 +353,13 @@ export default function ResultsPage() {
           </div>
         )}
 
-        {completed ? (
-          // A finished job doesn't need five solid-blue nodes above the video —
-          // the timeline has no information left to give (audit P3).
-          <p className="flex items-center gap-2 text-sm text-muted">
-            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-accent" />
-            {renderedIn ? `Ready · rendered in ${renderedIn}` : 'Ready'}
-          </p>
-        ) : (
+        {/* A finished job doesn't need five solid-blue nodes above the video —
+            the timeline has no information left to give (audit P3). Its
+            replacement, the "Ready · rendered in Xm Ys" line, no longer
+            renders here at all: that data now travels to StudyPlayer as the
+            readySummary prop and is rendered by the rail summary block
+            (Command Rail, v10.1 Task 2). */}
+        {!completed && (
           /* Syllabus timeline — pure render from status/progress/currentStep.
              Under md the horizontal rail hid two of five stages behind an
              unindicated scroll (I3), so that breakpoint gets a compact stepper
@@ -468,7 +474,9 @@ export default function ResultsPage() {
           </div>
         )}
 
-        {job.targetWords != null && (
+        {/* On a completed job this card's data moves to the player rail instead
+            (Command Rail, v10.1) — see the CARD_INDEX comment above. */}
+        {job.targetWords != null && !completed && (
           <div className="relative rounded-xl border border-line bg-surface p-5 text-sm">
             <IndexTab n={CARD_INDEX.targeted} />
             <h2 className="pr-10 font-medium text-ink">
@@ -535,6 +543,9 @@ export default function ResultsPage() {
               qaDigestUrl={qaDigestUrl}
               scenesUrl={scenesUrl ?? null}
               quizUrl={quizUrl ?? null}
+              targetWords={job.targetWords ?? null}
+              targetRationale={job.targetRationale ?? null}
+              readySummary={readySummary}
               indexTab={<IndexTab n={CARD_INDEX.player} />}
             />
             {digest && (
