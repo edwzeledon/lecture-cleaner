@@ -85,7 +85,7 @@ type ManifestState = SceneManifest | null | 'error';
  * Structural validation of a fetched scenes.json. Anything unexpected falls back
  * to the plain-video experience rather than rendering a half-broken player.
  */
-function isSceneManifest(value: unknown): value is SceneManifest {
+export function isSceneManifest(value: unknown): value is SceneManifest {
   if (typeof value !== 'object' || value === null) return false;
   const m = value as Record<string, unknown>;
   if (m.version !== 1 || !Array.isArray(m.scenes) || m.scenes.length === 0) return false;
