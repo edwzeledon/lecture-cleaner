@@ -16,6 +16,9 @@ function jobResponse(id: string) {
     scenesUrl: done && fs.existsSync(path.join(outputsDir(), job.id, 'scenes.json'))
       ? `/outputs/${job.id}/scenes.json`
       : null,
+    quizUrl: done && fs.existsSync(path.join(outputsDir(), job.id, 'quiz.json'))
+      ? `/outputs/${job.id}/quiz.json`
+      : null,
   };
 }
 

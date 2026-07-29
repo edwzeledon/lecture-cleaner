@@ -20,7 +20,7 @@ import {
 import { getVideoDuration } from '@/lib/ffmpeg';
 import { jobsDataDir, outputsDir } from '@/lib/paths';
 import {
-  Job, JobStage, LectureContext, LectureScript, ReviewMode, Scene,
+  Job, JobStage, LectureContext, LectureScript, QuizManifest, ReviewMode, Scene,
   SceneManifest, SceneManifestEntry,
 } from '@/lib/types';
 
@@ -242,7 +242,7 @@ export class ProcessingOrchestrator {
     const notesText =
       job.notesPath && fs.existsSync(job.notesPath) ? fs.readFileSync(job.notesPath, 'utf-8') : null;
 
-    const { script, warnings, targetWords, targetRationale } = await generateReviewScript(generator, {
+    const { script, warnings, targetWords, targetRationale, quiz } = await generateReviewScript(generator, {
       context: job.lectureContext,
       deckPdf,
       pageCount,
@@ -269,6 +269,14 @@ export class ProcessingOrchestrator {
     fs.writeFileSync(scriptPath, JSON.stringify(script, null, 2));
     updateJobPaths(jobId, { scriptPath });
     saveArtifact(jobId, 'script', scriptPath, 'SCRIPT_GENERATION');
+
+    if (quiz && quiz.length > 0) {
+      const quizManifest: QuizManifest = { version: 1, jobId, questions: quiz };
+      const quizPath = path.join(this.dirs(jobId).work, 'quiz.json');
+      fs.writeFileSync(quizPath, JSON.stringify(quizManifest, null, 2));
+      saveArtifact(jobId, 'quiz', quizPath, 'SCRIPT_GENERATION');
+    }
+
     updateJobProgress(
       jobId, 'SCRIPT_GENERATION', 45,
       warnings.length > 0 ? `Script ready — ${warnings[0]}` : 'Script ready'
@@ -392,6 +400,13 @@ export class ProcessingOrchestrator {
     const scenesJsonPath = path.join(d.outputs, 'scenes.json');
     fs.writeFileSync(scenesJsonPath, JSON.stringify(manifest, null, 2));
     saveArtifact(jobId, 'scenes_manifest', scenesJsonPath, 'VIDEO_RENDER');
+
+    // Quiz manifest is optional (degrades to a warning in SCRIPT_GENERATION) —
+    // copy it to the outputs dir only when SCRIPT_GENERATION actually wrote one.
+    const quizWorkPath = path.join(d.work, 'quiz.json');
+    if (fs.existsSync(quizWorkPath)) {
+      fs.copyFileSync(quizWorkPath, path.join(d.outputs, 'quiz.json'));
+    }
 
     let qaDigestPath: string | null = null;
     if (script.qa.length > 0) {
