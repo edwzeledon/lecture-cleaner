@@ -134,6 +134,9 @@ export function insertRepairScenes(scenes: Scene[], repairs: Scene[]): Scene[] {
 /** Overshoot up to this factor of the target ships as-is (inside wpm measurement noise). */
 export const TRIM_TOLERANCE = 1.1;
 
+/** Advisory threshold for individual scene narration length. */
+export const SCENE_WORDS_ADVISORY = 110;
+
 /**
  * Scene-level priority trim: within the tolerance band the script ships
  * unchanged; past it, scenes are dropped from the lowest-priority outline
@@ -304,6 +307,17 @@ export async function generateReviewScript(
   if (words > target) {
     warnings.push(
       `Narration is ${words} words (target ${target}) — output may run ~${estimateMinutes(words)} minutes.`
+    );
+  }
+
+  // Check for individual scenes exceeding advisory threshold
+  const longScenes = script.scenes
+    .map((s) => countNarrationWords([s]))
+    .filter((w) => w > SCENE_WORDS_ADVISORY);
+  if (longScenes.length > 0) {
+    const max = Math.max(...longScenes);
+    warnings.push(
+      `${longScenes.length} scene(s) exceed ${SCENE_WORDS_ADVISORY} words of narration (longest ${max}) — long scenes hold one still image for 50+ seconds.`
     );
   }
 

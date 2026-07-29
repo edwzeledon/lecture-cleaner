@@ -365,6 +365,39 @@ describe('generateReviewScript', () => {
       warnings.some((w) => /invented sections not in the outline/.test(w) && w.includes('Layerz'))
     ).toBe(true);
   });
+
+  it('warns when a scene exceeds the long-scene advisory threshold', async () => {
+    const w = (n: number) => Array(n).fill('word').join(' ');
+    const longNarration = w(120); // 120 words > 110 advisory threshold
+    const scriptWithLongScene = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: w(10) },
+        { sectionTitle: 'Layers', slideTitle: 'L', narration: longNarration },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: w(10) },
+      ],
+      qa: [],
+    };
+    const gen = fake({ script: scriptWithLongScene });
+    const { warnings } = await generateReviewScript(gen, INPUTS);
+    expect(warnings.some((w) => /words of narration/.test(w))).toBe(true);
+    expect(warnings.some((w) => w.includes('1 scene(s) exceed 110'))).toBe(true);
+  });
+
+  it('does not warn when all scenes are at or below the long-scene advisory threshold', async () => {
+    const w = (n: number) => Array(n).fill('word').join(' ');
+    const allShort = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'O', narration: w(50) },
+        { sectionTitle: 'Layers', slideTitle: 'L', narration: w(110) }, // exactly at threshold
+        { sectionTitle: 'Performance', slideTitle: 'P', narration: w(80) },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', narration: w(40) },
+      ],
+      qa: [],
+    };
+    const gen = fake({ script: allShort });
+    const { warnings } = await generateReviewScript(gen, INPUTS);
+    expect(warnings.some((w) => /words of narration/.test(w))).toBe(false);
+  });
 });
 
 describe('filterDuplicateScenes with optional source ranges', () => {
