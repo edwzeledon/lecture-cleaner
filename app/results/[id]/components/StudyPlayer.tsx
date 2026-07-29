@@ -526,15 +526,21 @@ export default function StudyPlayer({
               tabs come back on continue/skip/review. It is a modal-ish
               interruption without being a modal, so taking the column it fires
               into is the honest version of that; the swap is instant, and the
-              video (the thing being interrupted) never moves. */}
-          {checkpointInRail ? (
-            checkpointCard
-          ) : (
-            <>
-              {summaryBlock}
-              <RailTabs scenes={scenes} activeSceneIndex={activeSceneIndex} onSeek={seek} />
-            </>
-          )}
+              video (the thing being interrupted) never moves.
+
+              The rail body is hidden, not unmounted, while the card is up:
+              unmounting would destroy RailTabs' selected tab and any typed
+              search query along with it. `hidden` removes the subtree from
+              layout and the accessibility tree (and from focus) while
+              preserving its React state, so continuing (or skipping/reviewing)
+              back out of the checkpoint returns the student to exactly the tab
+              and query they left. The summary block sits inside the same
+              wrapper so the whole rail body hides as one unit. */}
+          {checkpointInRail && checkpointCard}
+          <div hidden={checkpointInRail} className="min-w-0">
+            {summaryBlock}
+            <RailTabs scenes={scenes} activeSceneIndex={activeSceneIndex} onSeek={seek} />
+          </div>
         </div>
       </div>
     </section>
