@@ -10,7 +10,7 @@ import { ProcessingOrchestrator } from '@/lib/processing';
 import { parseZoomTranscript } from '@/lib/transcript';
 import { JsonGenerator } from '@/lib/gemini';
 import { TtsEngine } from '@/lib/tts/types';
-import { SceneManifest } from '@/lib/types';
+import { QuizManifest, SceneManifest } from '@/lib/types';
 import { fixturePdf } from './helpers/fixtures';
 
 function slideTextsPath(jobId: string): string {
@@ -156,6 +156,10 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(job.status).toBe('COMPLETED');
     expect(job.warnings).toBeDefined();
     expect(job.warnings!.some((w) => w.includes('target 1000'))).toBe(true);
+    // overBudget's script is roadmap+checklist-only — the fake's quiz question
+    // targets a 'Merge sort' section that doesn't exist, so it's filtered out.
+    expect(job.warnings!.some((w) => w.includes('no usable questions'))).toBe(true);
+    expect(fs.existsSync(outputsPath(jobId, 'quiz.json'))).toBe(false);
   }, 180_000);
 
   it('runs a slides+transcript job to COMPLETED with a Q&A digest', async () => {
@@ -291,8 +295,36 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     await orch.processJob(jobId);
     expect(getJob(jobId)!.status).toBe('COMPLETED');
     expect(gen.scriptCalls()).toBe(1);
+
+    const quizPath = outputsPath(jobId, 'quiz.json');
+    expect(fs.existsSync(quizPath)).toBe(true);
+    const quizBefore = fs.readFileSync(quizPath, 'utf-8');
+
     await orch.processJob(jobId);
     expect(gen.scriptCalls()).toBe(1);
     expect(getJob(jobId)!.status).toBe('COMPLETED');
+    expect(fs.existsSync(quizPath)).toBe(true);
+    expect(fs.readFileSync(quizPath, 'utf-8')).toBe(quizBefore);
+  }, 180_000);
+
+  it('writes a quiz manifest for the study player', async () => {
+    const orch = new ProcessingOrchestrator({ generator: fakeGenerator(), tts: fakeTts });
+    const jobId = await orch.prepareJob({
+      slides: deck(),
+      lectureContext: { lectureTopic: 'Sorting' },
+    });
+    await orch.processJob(jobId);
+
+    const job = getJob(jobId)!;
+    expect(job.status).toBe('COMPLETED');
+
+    const quizPath = outputsPath(jobId, 'quiz.json');
+    expect(fs.existsSync(quizPath)).toBe(true);
+    const manifest = JSON.parse(fs.readFileSync(quizPath, 'utf-8')) as QuizManifest;
+    expect(manifest.version).toBe(1);
+    expect(manifest.jobId).toBe(jobId);
+    expect(manifest.questions).toHaveLength(1);
+    expect(manifest.questions[0].question).toBe('What does the merge step do?');
+    expect(artifactTypes(jobId)).toContain('quiz');
   }, 180_000);
 });

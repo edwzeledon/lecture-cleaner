@@ -168,6 +168,79 @@ describe('GET /api/jobs/[id] scenesUrl field', () => {
   });
 });
 
+describe('GET /api/jobs/[id] quizUrl field', () => {
+  beforeAll(() => {
+    closeDatabase();
+    initializeDatabase();
+  });
+
+  it('returns quizUrl: null for a completed job without quiz.json', async () => {
+    const { completeJob } = await import('@/lib/db');
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+
+    // Mark job as completed
+    completeJob(jobId, `/outputs/${jobId}/condensed_lecture.mp4`, null, 120);
+
+    const res = await getJobRoute(new NextRequest('http://localhost'), params(jobId));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.quizUrl).toBeNull();
+  });
+
+  it('returns quizUrl with the correct path when quiz.json exists', async () => {
+    const path = await import('path');
+    const { completeJob } = await import('@/lib/db');
+    const { outputsDir } = await import('@/lib/paths');
+
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+
+    // Mark job as completed
+    completeJob(jobId, `/outputs/${jobId}/condensed_lecture.mp4`, null, 120);
+
+    // Create the output directory and write a stub quiz.json
+    const jobOutputDir = path.join(outputsDir(), jobId);
+    fs.mkdirSync(jobOutputDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobOutputDir, 'quiz.json'),
+      JSON.stringify({ version: 1, jobId, questions: [] })
+    );
+
+    const res = await getJobRoute(new NextRequest('http://localhost'), params(jobId));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.quizUrl).toBe(`/outputs/${jobId}/quiz.json`);
+  });
+
+  it('returns quizUrl: null for a non-completed job even when quiz.json exists', async () => {
+    const path = await import('path');
+    const { outputsDir } = await import('@/lib/paths');
+
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    const created = await (await POST(makeRequest(form))).json();
+    const jobId = created.jobId;
+    // job stays UPLOADED — not completed
+
+    const jobOutputDir = path.join(outputsDir(), jobId);
+    fs.mkdirSync(jobOutputDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobOutputDir, 'quiz.json'),
+      JSON.stringify({ version: 1, jobId, questions: [] })
+    );
+
+    const res = await getJobRoute(new NextRequest('http://localhost'), params(jobId));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.quizUrl).toBeNull();
+  });
+});
+
 describe('GET /api/jobs list with thumbUrl and limit', () => {
   beforeAll(() => {
     closeDatabase();
