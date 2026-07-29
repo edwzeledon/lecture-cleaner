@@ -7,6 +7,8 @@ interface VideoStageProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   onTimeUpdate: () => void;
   onLoadedMetadata: () => void;
+  /** Natural end of playback — the end-of-video quiz review deck's trigger. Omitted where there is none. */
+  onEnded?: () => void;
   /** WebVTT captions for the narration; omitted/null until (or unless) they exist. */
   tracksUrl?: string | null;
 }
@@ -26,6 +28,7 @@ const VideoStage = memo(function VideoStage({
   videoRef,
   onTimeUpdate,
   onLoadedMetadata,
+  onEnded,
   tracksUrl = null,
 }: VideoStageProps) {
   return (
@@ -37,6 +40,7 @@ const VideoStage = memo(function VideoStage({
       preload="metadata"
       onTimeUpdate={onTimeUpdate}
       onLoadedMetadata={onLoadedMetadata}
+      onEnded={onEnded}
       className="aspect-video w-full rounded-lg bg-black"
     >
       {tracksUrl && (

@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Skeleton } from '@/app/components/skeleton';
 import { isQuizManifest } from '@/lib/player/quiz';
 import { findActiveSceneIndex } from '@/lib/player/scenes';
@@ -8,6 +8,7 @@ import { scenesToVtt } from '@/lib/player/vtt';
 import type { QuizManifest, SceneManifest, SceneManifestEntry } from '@/lib/types';
 import NowPlayingStrip from './NowPlayingStrip';
 import QuizCheckpointCard from './QuizCheckpointCard';
+import QuizReviewDeck from './QuizReviewDeck';
 import RailTabs from './RailTabs';
 import { useQuizSession } from './useQuizSession';
 import VideoStage from './VideoStage';
@@ -187,6 +188,30 @@ export default function StudyPlayer({
 
   const quizSession = useQuizSession({ videoRef, scenes, duration, quiz, seek });
   const quizOnTimeUpdate = quizSession.onTimeUpdate;
+  // Stable identity, so the deck's section-grouping memo actually holds across
+  // the re-render every scene boundary causes.
+  const quizQuestions = useMemo(() => quiz?.questions ?? [], [quiz]);
+
+  const reopenDeckRef = useRef<HTMLButtonElement>(null);
+  // Armed only by the deck's Close button. Closing via "Review this part" resumes
+  // playback instead, and yanking focus down to a button then would be a
+  // non-sequitur — the student asked to re-watch, not to press something.
+  const restoreReopenFocusRef = useRef(false);
+  const closeDeck = quizSession.closeDeck;
+  const handleCloseDeck = useCallback(() => {
+    restoreReopenFocusRef.current = true;
+    closeDeck();
+  }, [closeDeck]);
+
+  // Closing unmounts the deck (and the ✕ that was focused), dropping focus to
+  // <body>, from which Tab would restart at the top of the document. Same guard
+  // as JobCard's delete-confirm restore: only claim focus if nothing else took it.
+  useEffect(() => {
+    if (quizSession.deckOpen || !restoreReopenFocusRef.current) return;
+    restoreReopenFocusRef.current = false;
+    const el = document.activeElement;
+    if (!el || el === document.body) reopenDeckRef.current?.focus();
+  }, [quizSession.deckOpen]);
 
   // currentTime is never state: each timeupdate only pushes the derived scene
   // index, and React bails out of re-rendering when it is unchanged.
@@ -324,22 +349,53 @@ export default function StudyPlayer({
             videoRef={videoRef}
             onTimeUpdate={handleTimeUpdate}
             onLoadedMetadata={handleLoadedMetadata}
+            onEnded={quizSession.onEnded}
             tracksUrl={tracksUrl}
           />
           {/* Immediately after VideoStage and unkeyed, like its siblings: the
               <video> has to stay child 0 of this div in every branch and state,
               and keying only some of these children would break the index match
-              with the loading branch and remount the media element. */}
+              with the loading branch and remount the media element.
+
+              The next three expressions are one slot: the checkpoint card, the
+              end-of-video review deck, and the deck's reopen affordance are
+              mutually exclusive by construction, and each stays its own direct
+              child (rendering `false` when it is not the one showing) so the
+              sibling indices below never shift. */}
           {quizSession.active && (
             <QuizCheckpointCard
               checkpoint={quizSession.active}
-              questions={quiz?.questions ?? []}
+              questions={quizQuestions}
               answers={quizSession.answers}
               onAnswer={quizSession.answer}
               onContinue={quizSession.continuePlayback}
               onReviewPart={quizSession.reviewPart}
             />
           )}
+          {!quizSession.active && quizSession.deckOpen && (
+            <QuizReviewDeck
+              questions={quizQuestions}
+              deckAnswers={quizSession.deckAnswers}
+              playbackStatus={quizSession.playbackStatus}
+              playbackSummary={quizSession.playbackSummary}
+              onAnswer={quizSession.answerInDeck}
+              onClose={handleCloseDeck}
+              onReviewPart={quizSession.reviewPart}
+            />
+          )}
+          {!quizSession.active &&
+            !quizSession.deckOpen &&
+            quizSession.ended &&
+            quizQuestions.length > 0 && (
+              <button
+                ref={reopenDeckRef}
+                type="button"
+                onClick={quizSession.openDeck}
+                className="mt-4 inline-flex min-h-11 items-center rounded-xl border border-line px-5 text-sm font-medium text-ink [transition-property:color,background-color,border-color] hover:border-accent"
+              >
+                Reopen quiz review
+              </button>
+            )}
           {activeScene && <NowPlayingStrip scene={activeScene} total={scenes.length} />}
           {downloads}
         </div>
