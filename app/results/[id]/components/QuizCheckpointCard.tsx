@@ -203,7 +203,7 @@ export default function QuizCheckpointCard({
       ref={cardRef}
       tabIndex={-1}
       aria-label={`Checkpoint: ${checkpoint.sectionTitle}`}
-      className="mt-4 rounded-xl border border-line bg-bg p-4 sm:p-5"
+      className="mt-4 rounded-xl border border-line bg-bg p-4 sm:p-5 lg:mt-0"
     >
       <p className="font-display text-sm text-muted">Checkpoint · {checkpoint.sectionTitle}</p>
       <h3 className="mt-1 font-display text-base font-semibold text-ink">{question.question}</h3>
