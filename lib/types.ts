@@ -37,6 +37,10 @@ export interface Scene {
   slideBullets?: string[];
   /** Topic section this scene belongs to (v5: validator-required; optional in TS for legacy scripts). */
   sectionTitle?: string;
+  /** v11: marks a section-opening everyday-life metaphor scene, generated (not extracted from the deck). */
+  kind?: 'analogy';
+  /** v11: image-generation prompt for the analogy illustration; a constraint on rendering, never narration. */
+  imagePrompt?: string;
 }
 
 export interface QaItem {
@@ -135,4 +139,14 @@ export interface QuizManifest {
   version: 1;
   jobId: string;
   questions: QuizQuestion[];
+}
+
+// Analogy scenes: LLM-proposed everyday-life metaphors, one per body section.
+export interface AnalogyProposal {
+  /** Verbatim body-section title from the script. */
+  sectionTitle: string;
+  title: string;
+  narration: string;
+  bullets: string[];
+  imagePrompt: string;
 }

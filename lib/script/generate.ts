@@ -1,12 +1,15 @@
-import { LectureContext, LectureScript, QuizQuestion, ReviewMode, Scene, TranscriptSegment } from '@/lib/types';
+import {
+  AnalogyProposal, LectureContext, LectureScript, QuizQuestion, ReviewMode, Scene, TranscriptSegment,
+} from '@/lib/types';
 import { JsonGenerator } from '@/lib/gemini';
 import {
   buildOutlinePrompt, buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt, buildQuizPrompt,
-  BUDGET_RANGE,
+  buildAnalogyPrompt, BUDGET_RANGE,
 } from '@/lib/gemini/prompts';
 import { estimateMinutes } from '@/lib/duration';
 import {
-  validateOutline, validateReviewScript, validateReviewScenes, validateCoverage, validateQuiz, Outline,
+  validateOutline, validateReviewScript, validateReviewScenes, validateCoverage, validateQuiz, validateAnalogies,
+  Outline,
 } from './schema';
 
 export function formatTranscript(segments: TranscriptSegment[]): string {
@@ -131,6 +134,29 @@ export function insertRepairScenes(scenes: Scene[], repairs: Scene[]): Scene[] {
         break;
       }
     }
+  }
+  return result;
+}
+
+/**
+ * Splice each analogy in as the opening scene of its target section (i.e.
+ * immediately before the first scene whose sectionTitle matches). A proposal
+ * whose section isn't found is skipped silently — validateAnalogies already
+ * filtered these; this is belt-and-braces. Pure; exported for tests.
+ */
+export function insertAnalogyScenes(scenes: Scene[], analogies: AnalogyProposal[]): Scene[] {
+  const result = [...scenes];
+  for (const proposal of analogies) {
+    const idx = result.findIndex((s) => s.sectionTitle === proposal.sectionTitle);
+    if (idx === -1) continue;
+    result.splice(idx, 0, {
+      kind: 'analogy',
+      slideTitle: proposal.title,
+      slideBullets: proposal.bullets,
+      narration: proposal.narration,
+      sectionTitle: proposal.sectionTitle,
+      imagePrompt: proposal.imagePrompt,
+    });
   }
   return result;
 }
@@ -309,6 +335,26 @@ export async function generateReviewScript(
     const sections = [...new Set(dropped.map((s) => s.sectionTitle))].join(', ');
     warnings.push(`Trimmed ${dropped.length} scene(s) to fit the ${target}-word target (from: ${sections}).`);
   }
+
+  // 6. Analogy scenes (degrades gracefully): one section-opening everyday-life
+  // metaphor per body section. Runs AFTER the trim and BEFORE the quiz call
+  // AND before the word-count/long-scene checks below — those must measure
+  // the FINAL scene array, since analogy narration legitimately counts
+  // toward the total and is itself subject to the per-scene advisory.
+  try {
+    const analogyRaw = await generator.generateJsonWithDocument(buildAnalogyPrompt(script), inputs.deckPdf);
+    const analogies = validateAnalogies(analogyRaw, script);
+    if (analogies.length === 0) {
+      warnings.push('Analogy generation produced no usable analogies — the review ships without analogy scenes.');
+    } else {
+      script = { ...script, scenes: insertAnalogyScenes(script.scenes, analogies) };
+    }
+  } catch {
+    warnings.push('Analogy generation failed — the review ships without analogy scenes.');
+  }
+
+  // Word-count and per-scene advisories run against the FINAL scene array
+  // (post-trim, post-analogy-splice) so analogy narration is reflected.
   const words = countNarrationWords(script.scenes);
   if (words > target) {
     warnings.push(
@@ -327,9 +373,10 @@ export async function generateReviewScript(
     );
   }
 
-  // 6. Quiz LAST, so sceneIndex values refer to the final scene order. Pure
-  // enhancement: every failure path degrades to a warning and leaves the
-  // script exactly as it is — a bad quiz never costs the viewer the review.
+  // 7. Quiz LAST, so sceneIndex values refer to the final scene order (after
+  // analogy splicing). Pure enhancement: every failure path degrades to a
+  // warning and leaves the script exactly as it is — a bad quiz never costs
+  // the viewer the review.
   let quiz: QuizQuestion[] | null = null;
   try {
     const quizRaw = await generator.generateJsonWithDocument(buildQuizPrompt(script), inputs.deckPdf);

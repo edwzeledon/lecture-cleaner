@@ -58,6 +58,8 @@ function fakeGenerator(script: object = SCRIPT): JsonGenerator & { scriptCalls: 
           sections: [{ title: 'Merge sort', deckPages: [1, 2], priority: 1, wordAllocation: 1000 }],
         };
       }
+      // Analogy call: must route before the default branch too, same reason.
+      if (prompt.startsWith('Write ANALOGY')) return [];
       // Quiz call: must route before the default branch, or it counts as a
       // script call and the script gets validated as a quiz payload.
       if (prompt.startsWith('Write ACTIVE-RECALL')) {
