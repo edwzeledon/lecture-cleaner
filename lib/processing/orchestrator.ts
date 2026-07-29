@@ -15,6 +15,7 @@ import { EdgeTtsEngine } from '@/lib/tts/edgeTts';
 import { TtsEngine } from '@/lib/tts/types';
 import {
   renderScene, concatScenes, buildChapterMetadata, addChapters, validateRender, makeThumbnail,
+  leadInMsFor,
 } from '@/lib/render/video';
 import { getVideoDuration } from '@/lib/ffmpeg';
 import { jobsDataDir, outputsDir } from '@/lib/paths';
@@ -330,6 +331,7 @@ export class ProcessingOrchestrator {
     const chapters: { title: string; start: number; end: number }[] = [];
     const manifestScenes: SceneManifestEntry[] = [];
     let t = 0;
+    let prevSectionTitle: string | null = null;
 
     const sectionIndex = new Map<string, number>();
     for (const s of script.scenes) {
@@ -343,7 +345,9 @@ export class ProcessingOrchestrator {
       const png = this.scenePng(jobId, scene, i, slidePngs);
       const audio = path.join(d.audio, `scene_${String(i).padStart(3, '0')}.mp3`);
       const out = path.join(d.video, `scene_${String(i).padStart(3, '0')}.mp4`);
-      if (!fs.existsSync(out)) await renderScene(png, audio, out);
+      const leadInMs = leadInMsFor(prevSectionTitle, scene.sectionTitle);
+      if (!fs.existsSync(out)) await renderScene(png, audio, out, leadInMs);
+      prevSectionTitle = scene.sectionTitle ?? null;
       const dur = await getVideoDuration(out);
       const label = scene.slideTitle ?? (scene.originalSlide ? `Slide ${scene.originalSlide}` : `Part ${i + 1}`);
       chapters.push({
