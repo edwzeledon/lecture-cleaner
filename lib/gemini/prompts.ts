@@ -24,7 +24,7 @@ Rules:
    - set "originalSlide" to a 1-based page number when that page is a HIGH-VALUE VISUAL you can see in the PDF (a diagram, chart, graph, worked figure, annotated example) that words alone cannot replace; OR
    - provide "slideTitle" plus 3-5 short "slideBullets" for a clean generated review slide (the default for text-heavy or bullet-point pages — re-synthesize those, do not show them verbatim).
    Never set both. Most scenes should be generated; reserve originalSlide for pages that are genuinely visual.
-4. NARRATION is clear teaching prose in the instructor's voice, ready for text-to-speech: no stage directions, no markdown, spell out symbols (say "big O of n squared", not "O(n^2)").
+4. NARRATION is clear teaching prose in the instructor's voice, ready for text-to-speech: no stage directions, no markdown, spell out symbols (say "big O of n squared", not "O(n^2)"). Write complete, flowing sentences — never verbless fragments or colon-chained lists read aloud. Never refer to slide numbers, "this slide", or the deck itself — teach the content directly. Keep the tone warm but calm: at most one exclamation mark in the entire script.
 5. TRANSCRIPT HANDLING (only when a transcript is provided): set "sourceStart"/"sourceEnd" (seconds) on each scene for the material it reviews, and put every real student question with the instructor's answer in "qa" (never in narration). When NO transcript is provided, omit sourceStart/sourceEnd and return "qa": [].
 
 Always respond with valid JSON only, matching the schema in the user message exactly.`;
@@ -116,6 +116,7 @@ export function buildReviewScriptPrompt(
 - The FIRST scene is a ROADMAP: a generated slide (sectionTitle "Overview") whose bullets list the sections, with narration previewing what matters most in this lecture.
 - Then the body sections from the outline, in order. The first scene of each section opens with a one-sentence transition into that topic.
 - The LAST scene is a CHECKLIST: a generated slide (sectionTitle "Key takeaways") titled like "If you remember nothing else", with the key definitions/formulas as bullets and narration recapping them.
+- Keep each scene's narration roughly 40-90 words; when a topic needs more, split it into additional scenes in the same section rather than one long monologue.
 - TOTAL narration across ALL scenes (roadmap and checklist included) must be at most ${budget} words.`,
     `Produce the review script as JSON with this exact schema:\n${REVIEW_JSON_SCHEMA}`,
   ]
