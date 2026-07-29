@@ -1,7 +1,16 @@
 'use client';
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { Skeleton } from '@/app/components/skeleton';
+import { estimateMinutes } from '@/lib/duration';
 import { isQuizManifest } from '@/lib/player/quiz';
 import { findActiveSceneIndex } from '@/lib/player/scenes';
 import { scenesToVtt } from '@/lib/player/vtt';
@@ -30,6 +39,41 @@ const PLAYER_GRID_CLASS = 'mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]';
 // the fallback branch has no rail to make room for.
 const FALLBACK_SECTION_CLASS =
   'relative overflow-hidden rounded-xl border border-line bg-surface p-4 pl-5 sm:p-6 sm:pl-8';
+// The rail is a column now, not a single card: the summary block sits above the
+// tabs card, and the checkpoint card replaces both while it is up.
+const RAIL_COLUMN_CLASS = 'flex min-w-0 flex-col';
+// Shared by the loading and loaded branches for the same reason as the classes
+// above: the skeleton has to sit at the summary block's exact box, or the rail
+// card jumps when the manifest lands.
+const RAIL_SUMMARY_CLASS = 'mb-3 border-b border-line pb-3';
+
+/** The breakpoint at which the grid gains its side-by-side rail column (Tailwind `lg`). */
+const LG_QUERY = '(min-width: 1024px)';
+
+// Module scope, so the identities are stable and the subscription is set up once.
+const subscribeLg = (onChange: () => void) => {
+  const mql = window.matchMedia(LG_QUERY);
+  mql.addEventListener('change', onChange);
+  return () => mql.removeEventListener('change', onChange);
+};
+const getLgSnapshot = () => window.matchMedia(LG_QUERY).matches;
+// There is no viewport during SSR and guessing one would mean a hydration
+// mismatch, so the server (and the hydrating client render) says `false` — the
+// mobile slot — and React re-renders with the real answer immediately after.
+const getLgServerSnapshot = () => false;
+
+/**
+ * True once the viewport is at least Tailwind's `lg`. `useSyncExternalStore`
+ * rather than useState + effect: matchMedia *is* an external store, and reading
+ * it through the store API is what keeps the server and client renders honest
+ * about each other (the useState version also trips react-hooks/set-state-in-effect
+ * on its initial read). Lives here rather than in useQuizSession because it is a
+ * fact about the layout, not about the quiz: the session decides *whether* a
+ * checkpoint is up, this decides *where* it goes.
+ */
+function useIsLgViewport(): boolean {
+  return useSyncExternalStore(subscribeLg, getLgSnapshot, getLgServerSnapshot);
+}
 
 /**
  * `null` = still loading (when `scenesUrl` is set) or never requested (when it is
@@ -67,11 +111,11 @@ interface StudyPlayerProps {
   scenesUrl: string | null;
   /** Active-recall quiz; null for jobs rendered before it existed. */
   quizUrl?: string | null;
-  /** Target word count for the completed-state summary; rendered by the rail summary block (v10.1 Task 2). */
+  /** Target word count for the completed-state summary; rendered by the rail summary block. */
   targetWords?: number | null;
-  /** Rationale for the target word count; rendered by the rail summary block (v10.1 Task 2). */
+  /** Rationale for the target word count; the summary block's "Why this length" disclosure. */
   targetRationale?: string | null;
-  /** Formatted "Ready · rendered in Xm Ys" line; rendered by the rail summary block (v10.1 Task 2). */
+  /** Formatted "Ready · rendered in Xm Ys" line; rendered by the rail summary block. */
   readySummary?: string | null;
   /** Index tab element, rendered by the page so card numbering stays sequential. */
   indexTab: React.ReactNode;
@@ -88,8 +132,9 @@ export default function StudyPlayer({
   qaDigestUrl,
   scenesUrl,
   quizUrl = null,
-  // targetWords/targetRationale/readySummary are accepted (typed above) but not yet
-  // destructured — the rail summary block that renders them lands in v10.1 Task 2.
+  targetWords = null,
+  targetRationale = null,
+  readySummary = null,
   indexTab,
 }: StudyPlayerProps) {
   const [manifest, setManifest] = useState<ManifestState>(null);
@@ -101,6 +146,8 @@ export default function StudyPlayer({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   // A seek requested before metadata arrived, re-applied on loadedmetadata.
   const pendingSeekRef = useRef<number | null>(null);
+  // Which slot a checkpoint card fires into — see the two slots below.
+  const isLgViewport = useIsLgViewport();
 
   const scenes = manifest && manifest !== 'error' ? manifest.scenes : NO_SCENES;
   // The loading branch now mounts a live VideoStage, so timeupdate/loadedmetadata
@@ -297,19 +344,35 @@ export default function StudyPlayer({
             </div>
             {downloads}
           </div>
-          {/* Stand-in for RailTabs: tab header + six chapter rows. */}
-          <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
-            <Skeleton className="m-2 h-9" />
-            <div className="max-h-[50vh] overflow-hidden py-2 lg:max-h-[32rem]">
-              {[0, 1, 2, 3, 4, 5].map((i) => (
-                <div key={i} className="flex items-start gap-3 border-l-2 border-transparent px-3 py-2">
-                  <Skeleton className="aspect-video w-20 shrink-0 rounded-md" />
-                  <div className="min-w-0 flex-1">
-                    <Skeleton className="h-3 w-3/4" />
-                    <Skeleton className="mt-1.5 h-2.5 w-1/2" />
+          <div className={RAIL_COLUMN_CLASS}>
+            {/* Stand-in for the summary block, at its exact box: two text-sm
+                lines (h-5 each, the line box they occupy) and the disclosure's
+                44px hit row. Unconditional, unlike the block itself, which needs
+                summary data to render — a job with none gets 100px of skeleton
+                that resolves to nothing. Same accepted posture as the rest of
+                this branch: mirroring the common case beats a second fetch to
+                find out which case this is. */}
+            <div className={RAIL_SUMMARY_CLASS}>
+              <Skeleton className="h-5 w-48" />
+              <Skeleton className="mt-1 h-5 w-44" />
+              <div className="flex min-h-11 items-center">
+                <Skeleton className="h-4 w-28" />
+              </div>
+            </div>
+            {/* Stand-in for RailTabs: tab header + six chapter rows. */}
+            <div className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
+              <Skeleton className="m-2 h-9" />
+              <div className="max-h-[50vh] overflow-hidden py-2 lg:max-h-[32rem]">
+                {[0, 1, 2, 3, 4, 5].map((i) => (
+                  <div key={i} className="flex items-start gap-3 border-l-2 border-transparent px-3 py-2">
+                    <Skeleton className="aspect-video w-20 shrink-0 rounded-md" />
+                    <div className="min-w-0 flex-1">
+                      <Skeleton className="h-3 w-3/4" />
+                      <Skeleton className="mt-1.5 h-2.5 w-1/2" />
+                    </div>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -342,6 +405,64 @@ export default function StudyPlayer({
 
   const activeScene = activeSceneIndex >= 0 ? scenes[activeSceneIndex] : null;
 
+  // The completed-state summary, relocated out of the page's "Targeted" card
+  // and into the rail (Command Rail, v10.1). No index tab and no border box on
+  // purpose: it is a caption for the rail under it, not another card in the
+  // page's numbered stack.
+  const summaryBlock =
+    targetWords != null || readySummary || targetRationale ? (
+      <div className={RAIL_SUMMARY_CLASS}>
+        <h3 className="sr-only">Review summary</h3>
+        {targetWords != null && (
+          <p className="text-sm text-ink">
+            ~{estimateMinutes(targetWords)} min target · {targetWords.toLocaleString()} words
+          </p>
+        )}
+        {readySummary && <p className="mt-1 text-sm text-muted">{readySummary}</p>}
+        {targetRationale && (
+          <details className="group">
+            {/* min-h-11 is the touch target, not decoration: the row is a 20px
+                label and the padding around it is the rest of the 44px. */}
+            <summary className="flex min-h-11 cursor-pointer list-none items-center gap-1.5 text-sm text-muted [transition-property:color] hover:text-ink [&::-webkit-details-marker]:hidden">
+              Why this length
+              <svg
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-180 motion-reduce:transition-none"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M6 9l6 6 6-6" />
+              </svg>
+            </summary>
+            <p className="pb-1 font-display text-sm italic text-muted">“{targetRationale}”</p>
+          </details>
+        )}
+      </div>
+    ) : null;
+
+  // One card, two possible slots. Built once so the two can never drift on
+  // props, and rendered in exactly one of them at a time.
+  const checkpointCard = quizSession.active ? (
+    <QuizCheckpointCard
+      checkpoint={quizSession.active}
+      questions={quizQuestions}
+      answers={quizSession.answers}
+      onAnswer={quizSession.answer}
+      onContinue={quizSession.continuePlayback}
+      onReviewPart={quizSession.reviewPart}
+    />
+  ) : null;
+  // At lg the card takes the rail: the video is beside the rail there, so it
+  // stays put and fully visible while the question is answered — nothing
+  // scrolls, nothing shrinks. Below lg the rail is stacked under the video
+  // anyway, so putting the card there would only push it further down the page;
+  // it keeps its original slot directly under the video instead.
+  const checkpointInRail = quizSession.active != null && isLgViewport;
+
   return (
     // At lg the player breaks out of the page's max-w-3xl column so the video
     // still reads large next to the 340px rail; it stays centered on the column.
@@ -368,18 +489,11 @@ export default function StudyPlayer({
               The next three expressions are one slot: the checkpoint card, the
               end-of-video review deck, and the deck's reopen affordance are
               mutually exclusive by construction, and each stays its own direct
-              child (rendering `false` when it is not the one showing) so the
-              sibling indices below never shift. */}
-          {quizSession.active && (
-            <QuizCheckpointCard
-              checkpoint={quizSession.active}
-              questions={quizQuestions}
-              answers={quizSession.answers}
-              onAnswer={quizSession.answer}
-              onContinue={quizSession.continuePlayback}
-              onReviewPart={quizSession.reviewPart}
-            />
-          )}
+              child (rendering `false`/`null` when it is not the one showing) so
+              the sibling indices below never shift. That is why the first one
+              stays here even at lg, where the card fires in the rail instead:
+              the expression holds its position and renders nothing. */}
+          {!checkpointInRail && checkpointCard}
           {!quizSession.active && quizSession.deckOpen && (
             <QuizReviewDeck
               questions={quizQuestions}
@@ -407,7 +521,21 @@ export default function StudyPlayer({
           {activeScene && <NowPlayingStrip scene={activeScene} total={scenes.length} />}
           {downloads}
         </div>
-        <RailTabs scenes={scenes} activeSceneIndex={activeSceneIndex} onSeek={seek} />
+        <div className={RAIL_COLUMN_CLASS}>
+          {/* The checkpoint owns the whole rail while it is up — summary and
+              tabs come back on continue/skip/review. It is a modal-ish
+              interruption without being a modal, so taking the column it fires
+              into is the honest version of that; the swap is instant, and the
+              video (the thing being interrupted) never moves. */}
+          {checkpointInRail ? (
+            checkpointCard
+          ) : (
+            <>
+              {summaryBlock}
+              <RailTabs scenes={scenes} activeSceneIndex={activeSceneIndex} onSeek={seek} />
+            </>
+          )}
+        </div>
       </div>
     </section>
   );
