@@ -3,7 +3,11 @@ export {
   createGeminiClient,
   isGeminiConfigured,
   extractJson,
+  extractImageBytes,
+  isHardQuotaExhausted,
+  HardQuotaExhaustedError,
   type JsonGenerator,
+  type ImageGenerator,
   type GeminiConfig,
 } from './client';
 export {
@@ -14,4 +18,7 @@ export {
   buildReviewScriptPrompt,
   buildAuditPrompt,
   buildRepairScenesPrompt,
+  buildAnalogyPrompt,
+  ANALOGY_JSON_SCHEMA,
+  ANALOGY_IMAGE_STYLE,
 } from './prompts';

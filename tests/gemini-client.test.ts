@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { extractJson, isGeminiConfigured } from '@/lib/gemini';
+import { extractJson, isGeminiConfigured, extractImageBytes, isHardQuotaExhausted, HardQuotaExhaustedError } from '@/lib/gemini';
 
 describe('extractJson', () => {
   it('parses plain JSON', () => {
@@ -32,5 +32,101 @@ describe('isGeminiConfigured', () => {
   it('is true when a key is set', () => {
     process.env.GOOGLE_API_KEY = 'test-key';
     expect(isGeminiConfigured()).toBe(true);
+  });
+});
+
+describe('extractImageBytes', () => {
+  it('base64-decodes the first image part', () => {
+    const png = Buffer.from('fake-png-bytes');
+    const response = {
+      candidates: [
+        { content: { parts: [{ inlineData: { mimeType: 'image/png', data: png.toString('base64') } }] } },
+      ],
+    };
+    expect(extractImageBytes(response)).toEqual(png);
+  });
+
+  it('skips non-image parts and non-image mime types to find the image part', () => {
+    const png = Buffer.from('second-part-bytes');
+    const response = {
+      candidates: [
+        {
+          content: {
+            parts: [
+              { text: 'here is the image' },
+              { inlineData: { mimeType: 'audio/mp3', data: 'irrelevant' } },
+              { inlineData: { mimeType: 'image/jpeg', data: png.toString('base64') } },
+            ],
+          },
+        },
+      ],
+    };
+    expect(extractImageBytes(response)).toEqual(png);
+  });
+
+  it('throws a descriptive error when no candidates are present', () => {
+    expect(() => extractImageBytes({})).toThrow(/no image part/i);
+  });
+
+  it('throws a descriptive error when no part has image inlineData', () => {
+    const response = { candidates: [{ content: { parts: [{ text: 'no image here' }] } }] };
+    expect(() => extractImageBytes(response)).toThrow(/no image part/i);
+  });
+});
+
+describe('isHardQuotaExhausted', () => {
+  // Real error captured from a live gemini-2.5-flash-image call on a free-tier
+  // key during the v11 Task 1 preflight spike (2026-07-29). All three violated
+  // quota buckets report "limit: 0" — a hard, non-transient denial.
+  const REAL_QUOTA_ZERO_ERROR = JSON.stringify({
+    error: {
+      code: 429,
+      message:
+        'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-2.5-flash-preview-image\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-2.5-flash-preview-image\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_input_token_count, limit: 0, model: gemini-2.5-flash-preview-image\nPlease retry in 8.757195704s.',
+      status: 'RESOURCE_EXHAUSTED',
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [
+            {
+              quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+              quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+              quotaDimensions: { location: 'global', model: 'gemini-2.5-flash-preview-image' },
+            },
+          ],
+        },
+        { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '8s' },
+      ],
+    },
+  });
+
+  it('is true for the real captured free-tier limit:0 quota error', () => {
+    expect(isHardQuotaExhausted(REAL_QUOTA_ZERO_ERROR)).toBe(true);
+  });
+
+  it('is false for an ordinary transient 429 with a nonzero limit', () => {
+    const transient = JSON.stringify({
+      error: {
+        code: 429,
+        status: 'RESOURCE_EXHAUSTED',
+        message: 'Quota exceeded for metric: requests, limit: 60, model: gemini-2.5-flash. Please retry shortly.',
+      },
+    });
+    expect(isHardQuotaExhausted(transient)).toBe(false);
+  });
+
+  it('is false for unrelated errors', () => {
+    expect(isHardQuotaExhausted('network timeout while fetching')).toBe(false);
+    expect(isHardQuotaExhausted('500 internal server error')).toBe(false);
+  });
+});
+
+describe('HardQuotaExhaustedError', () => {
+  it('carries a stable code and preserves the message', () => {
+    const err = new HardQuotaExhaustedError('quota exhausted detail');
+    expect(err).toBeInstanceOf(Error);
+    expect(err.code).toBe('GEMINI_HARD_QUOTA_EXHAUSTED');
+    expect(err.message).toBe('quota exhausted detail');
+    expect(err.name).toBe('HardQuotaExhaustedError');
   });
 });
