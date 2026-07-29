@@ -16,22 +16,40 @@ function runFFmpeg(args: string[]): Promise<void> {
   });
 }
 
+export const SECTION_LEAD_IN_MS = 1500;
+export const SLIDE_LEAD_IN_MS = 500;
+
+/** Lead-in silence before a scene's narration: a long beat when a new section starts
+ *  (including the very first scene), a short breath on every other slide change. */
+export function leadInMsFor(prevSectionTitle: string | null, sectionTitle: string | undefined): number {
+  return (sectionTitle ?? null) !== prevSectionTitle ? SECTION_LEAD_IN_MS : SLIDE_LEAD_IN_MS;
+}
+
 /**
- * Compose one scene: a still slide image shown for the duration of its narration audio.
+ * Compose one scene: a still slide image shown for the duration of its narration audio,
+ * preceded by leadInMs of silence so the slide is on screen before narration begins.
  * All scenes use identical encoding parameters so concatScenes can stream-copy.
  */
-export async function renderScene(imagePath: string, audioPath: string, outputPath: string): Promise<void> {
+export async function renderScene(
+  imagePath: string,
+  audioPath: string,
+  outputPath: string,
+  leadInMs: number
+): Promise<void> {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  await runFFmpeg([
+  const args = [
     '-loop', '1', '-i', imagePath,
     '-i', audioPath,
     '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'fast',
     '-c:a', 'aac', '-b:a', '160k', '-ar', '44100', '-ac', '2',
     '-pix_fmt', 'yuv420p', '-r', '30',
     '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:white',
-    '-shortest',
-    '-y', outputPath,
-  ]);
+  ];
+  if (leadInMs !== 0) {
+    args.push('-af', `adelay=${leadInMs}:all=1`);
+  }
+  args.push('-shortest', '-y', outputPath);
+  await runFFmpeg(args);
 }
 
 /** Concatenate identically-encoded scene files losslessly via the concat demuxer. */
