@@ -234,7 +234,9 @@ function wordCount(s: string): number {
  * that fail validation are silently dropped rather than aborting the whole
  * batch. Only an unusable top level throws — the caller catches that and
  * degrades to a warning. Validator bounds are deliberately looser than the
- * prompt's (25-120 words vs the prompt's 40-90) to salvage near-misses.
+ * prompt's (25-120 words vs the prompt's 40-90) to salvage near-misses, and
+ * `bullets` beyond the prompt's requested 1-2 lines are truncated rather
+ * than rejected (real responses often emit one bullet per metaphor element).
  */
 export function validateAnalogies(raw: unknown, script: LectureScript): AnalogyProposal[] {
   if (!Array.isArray(raw)) {
@@ -276,16 +278,23 @@ function sanitizeAnalogy(raw: unknown, bodySet: Set<string>): AnalogyProposal | 
   const words = wordCount(raw.narration);
   if (words < 25 || words > 120) return null;
   if (!isNonEmptyString(raw.imagePrompt)) return null;
-  if (!Array.isArray(raw.bullets) || raw.bullets.length < 1 || raw.bullets.length > 2) return null;
-  if (!raw.bullets.every((b) => typeof b === 'string' && b.trim() !== '' && b.trim().length <= 80)) {
-    return null;
-  }
+  if (!Array.isArray(raw.bullets)) return null;
+
+  // Salvage, don't hard-drop: real responses often emit one bullet per
+  // metaphor element (3+) despite the prompt asking for at most 2. Filter to
+  // valid bullets, then truncate to the first 2, rather than rejecting the
+  // whole item — only an item with zero valid bullets is unusable.
+  const validBullets = raw.bullets.filter(
+    (b): b is string => typeof b === 'string' && b.trim() !== '' && b.trim().length <= 80
+  );
+  if (validBullets.length === 0) return null;
+  const bullets = validBullets.slice(0, 2);
 
   return {
     sectionTitle: raw.sectionTitle,
     title: raw.title,
     narration: raw.narration,
-    bullets: raw.bullets.slice(),
+    bullets,
     imagePrompt: raw.imagePrompt,
   };
 }

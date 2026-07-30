@@ -219,7 +219,7 @@ export function buildAnalogyPrompt(script: LectureScript): string {
 1. Write exactly one analogy for EACH of these body sections and no others: ${body.map((s) => JSON.stringify(s)).join(', ')}. Never write one for "${roadmap}" or "${checklist}"; set "sectionTitle" to match one of these section titles verbatim.
 2. "title": 2-6 words naming the everyday-life metaphor (e.g. "The shared whiteboard").
 3. "narration": 40-90 words, clear teaching prose ready for text-to-speech — flowing sentences, no stage directions, no markdown, no slide references, calm tone. Introduce the everyday scenario FIRST, then explicitly map each element of the metaphor onto the technical concept (e.g. "the whiteboard is the cache line, the roommates are the cores...").
-4. "bullets": 1-2 lines, each at most 60 characters, giving the metaphor mapping in shorthand — used for a fallback text slide if illustration fails.
+4. "bullets": 1-2 lines, each at most 60 characters, giving the metaphor mapping in shorthand — used for a fallback text slide if illustration fails. If the metaphor has more than two elements to map, COMBINE multiple mappings onto a single bullet line separated by semicolons (e.g. "whiteboard = cache line; roommates = cores") — never emit a third bullet line.
 5. "imagePrompt": 1-3 sentences describing ONE concrete visual scene depicting the metaphor — physical objects and people, clear composition. Do NOT request any text, words, letters, labels, arrows, or diagrams in the image, and do not mention the technical concept's jargon — the image shows only the everyday scene.
 6. Output JSON only, matching ANALOGY_JSON_SCHEMA.`,
     `Respond with JSON only, exactly this schema:\n${ANALOGY_JSON_SCHEMA}`,

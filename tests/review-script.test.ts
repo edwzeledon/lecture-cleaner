@@ -783,6 +783,12 @@ describe('buildAnalogyPrompt', () => {
   it('includes the no-text-in-image instruction', () => {
     expect(buildAnalogyPrompt(script)).toMatch(/do not request any text, words, letters, labels/i);
   });
+
+  it('instructs combining 3+ metaphor mappings into at most 2 bullet lines via semicolons', () => {
+    const prompt = buildAnalogyPrompt(script);
+    expect(prompt).toMatch(/combine multiple mappings onto a single bullet line/i);
+    expect(prompt).toMatch(/never emit a third bullet line/i);
+  });
 });
 
 describe('ANALOGY_IMAGE_STYLE', () => {
