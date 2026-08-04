@@ -341,16 +341,23 @@ export async function generateReviewScript(
   // AND before the word-count/long-scene checks below — those must measure
   // the FINAL scene array, since analogy narration legitimately counts
   // toward the total and is itself subject to the per-scene advisory.
-  try {
-    const analogyRaw = await generator.generateJsonWithDocument(buildAnalogyPrompt(script), inputs.deckPdf);
-    const analogies = validateAnalogies(analogyRaw, script);
-    if (analogies.length === 0) {
-      warnings.push('Analogy generation produced no usable analogies — the review ships without analogy scenes.');
-    } else {
-      script = { ...script, scenes: insertAnalogyScenes(script.scenes, analogies) };
+  // Skip entirely (no call, no warning) when there are no body sections to
+  // open with an analogy — e.g. a roadmap+checklist-only script.
+  const analogyBodySections = new Set(script.scenes.map((s) => s.sectionTitle!));
+  analogyBodySections.delete(script.scenes[0].sectionTitle!);
+  analogyBodySections.delete(script.scenes[script.scenes.length - 1].sectionTitle!);
+  if (analogyBodySections.size > 0) {
+    try {
+      const analogyRaw = await generator.generateJsonWithDocument(buildAnalogyPrompt(script), inputs.deckPdf);
+      const analogies = validateAnalogies(analogyRaw, script);
+      if (analogies.length === 0) {
+        warnings.push('Analogy generation produced no usable analogies — the review ships without analogy scenes.');
+      } else {
+        script = { ...script, scenes: insertAnalogyScenes(script.scenes, analogies) };
+      }
+    } catch {
+      warnings.push('Analogy generation failed — the review ships without analogy scenes.');
     }
-  } catch {
-    warnings.push('Analogy generation failed — the review ships without analogy scenes.');
   }
 
   // Word-count and per-scene advisories run against the FINAL scene array

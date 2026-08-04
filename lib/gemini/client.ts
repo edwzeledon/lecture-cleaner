@@ -146,7 +146,11 @@ export class GeminiClient implements JsonGenerator, ImageGenerator {
           model: this.imageModel,
           contents: prompt,
           config: {
-            responseModalities: ['IMAGE'],
+            // gemini-2.5-flash-image (and the wider native image-gen family) reject
+            // IMAGE-only responseModalities — TEXT must be requested alongside IMAGE
+            // or the call 400s. extractImageBytes already skips text parts to find
+            // the image, so no downstream change is needed.
+            responseModalities: ['TEXT', 'IMAGE'],
             imageConfig: { aspectRatio: '16:9' },
           },
         });
