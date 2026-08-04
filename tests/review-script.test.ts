@@ -406,8 +406,11 @@ describe('generateReviewScript', () => {
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(countNarrationWords(script.scenes)).toBe(1235);
     expect(warnings.some((w) => w.includes('target 1200'))).toBe(true);
-    // outline, script, audit, analogy, quiz — no compression call
-    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc', 'doc', 'doc']);
+    // outline, script, audit, quiz — no compression call, and no analogy call
+    // either: this script has only a roadmap and checklist scene, zero body
+    // sections to open with an analogy.
+    expect(gen.calls.map((c) => c.kind)).toEqual(['doc', 'doc', 'doc', 'doc']);
+    expect(warnings.some((w) => w.includes('Analogy'))).toBe(false);
   });
 
   it('trims low-priority scenes past the tolerance band and warns with sections', async () => {
@@ -739,6 +742,20 @@ describe('generateReviewScript', () => {
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(script).toEqual(clean.script);
     expect(warnings).toEqual([ANALOGY_EMPTY_WARNING]);
+  });
+
+  it('skips the analogy call entirely when the script has no body sections (roadmap+checklist only)', async () => {
+    const roadmapChecklistOnly = {
+      scenes: [
+        { sectionTitle: 'Overview', slideTitle: 'Overview', slideBullets: ['x'], narration: 'roadmap narration' },
+        { sectionTitle: 'Key takeaways', slideTitle: 'K', slideBullets: ['y'], narration: 'checklist narration' },
+      ],
+      qa: [],
+    };
+    const gen = fake({ script: roadmapChecklistOnly });
+    const { warnings } = await generateReviewScript(gen, INPUTS);
+    expect(gen.calls.some((c) => c.prompt.startsWith('Write ANALOGY'))).toBe(false);
+    expect(warnings.some((wn) => wn.includes('Analogy'))).toBe(false);
   });
 });
 
