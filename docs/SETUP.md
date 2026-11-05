@@ -11,6 +11,7 @@ Gemini API (script generation) and Microsoft's edge-tts service (narration).
 ## Prerequisites
 
 - **Node.js 18+**
+- **Docker with Compose** — local Redis for the queue
 - **ffmpeg** — composes narration audio with slide images into video
 - **poppler** (`pdftoppm`, `pdftotext`) — renders slide PDFs to PNGs and
   extracts slide text
@@ -75,14 +76,54 @@ Edit `.env.local`:
 | `GOOGLE_API_KEY` | Yes | — | Gemini API key for script generation. Get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). The free tier is enough; a job makes 3–5 requests. |
 | `GEMINI_MODEL` | No | `gemini-2.5-flash` | Overrides the Gemini model used for script generation, the coverage audit, and the repair pass. |
 | `PYTHON` | No | `python3` | Python executable path, if not on `PATH`. |
+| `REDIS_URL` | No | `redis://127.0.0.1:6379` | Queue Redis address; web and worker must use the same instance. |
 
 ### 5. Start the app
 
+Start Docker, then start Redis and wait until it is healthy:
+
 ```bash
+docker compose up -d
+docker compose ps
+docker compose exec redis redis-cli ping
+```
+
+Start the worker in one terminal and the web server in another:
+
+```bash
+npm run worker
 npm run dev
 ```
 
+The worker prints `ready` after connecting and reconciling. Both processes need
+the same database, job files, output files, and `REDIS_URL`. Check the web app
+at `/api/health`; this checks its processing dependencies, not worker liveness.
+
 Open [http://localhost:3000](http://localhost:3000).
+
+## Shutdown and recovery
+
+Stop the web server with Ctrl-C. Stop the worker with Ctrl-C and allow its active
+job to finish; its graceful shutdown waits for work before closing connections.
+Then run `docker compose stop` to stop Redis while retaining its named volume.
+`docker compose down` also retains the volume; `down -v` deletes queue data.
+Keep SQLite and the job/output directories: they are the durable application
+state. Redis uses AOF with `appendfsync everysec`, so a host failure can lose
+recent queue writes; the worker reconciles ready rows on startup and every 30
+seconds.
+
+For a stuck job, check the worker terminal, `docker compose ps`, and
+`docker compose exec redis redis-cli ping`. Inspect persistence settings with
+`docker compose exec redis redis-cli CONFIG GET appendonly appendfsync maxmemory-policy`.
+Restore Redis and restart a stopped worker; an expired lease and stalled queue
+job may take time to recover. The job page reports retry or recovery state.
+If the job reaches `FAILED`, use its retry control. Do not delete active jobs
+or remove the Redis volume to attempt recovery.
+
+Run the separate process recovery test with `npm run test:worker`. It requires
+access to the Docker daemon, starts an isolated Compose project on a temporary
+port, and removes that project's container and volume on exit. It uses
+temporary SQLite and output directories and test-only processing.
 
 ## Resetting the database
 
@@ -98,9 +139,8 @@ schema is created on next request. Existing job files under `data/jobs/` and
 `public/outputs/` are not touched by this command — remove them by hand if you
 want a fully clean slate.
 
-A database from an earlier v3 install migrates automatically on first run — no
-reset needed: v5 adds the `mode` and `warnings` columns via an additive
-`ALTER TABLE`, leaving existing job rows intact.
+A supported database from an earlier install migrates automatically on first
+run, preserving existing job rows and completed output paths.
 
 ## Usage
 
@@ -137,7 +177,7 @@ Other things worth checking if a job fails partway through:
 - **Database schema mismatch on startup** — run `npm run db:reset` (see
   above).
 - Processing logs (including Gemini retries and ffmpeg output) print to the
-  terminal running `npm run dev`.
+  terminal running `npm run worker`.
 
 ## See also
 

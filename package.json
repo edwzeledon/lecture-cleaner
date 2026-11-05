@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
+    "test:worker": "vitest run --config vitest.worker.config.ts",
     "db:reset": "rm -f data/lecture-cleaner.db && npm run dev",
     "worker": "tsx scripts/worker.ts",
     "wpm:report": "tsx scripts/wpm-report.ts"
