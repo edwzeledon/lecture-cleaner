@@ -18,16 +18,15 @@ export function isDispatchReady(dispatch: Dispatch, nowMs: number): boolean {
 
 /** `present` also means SQLite already owns or finished this dispatch; no add is needed. */
 export async function enqueueDispatch(
-  dispatch: Dispatch, queue?: DispatchQueue,
+  dispatch: Dispatch, queue?: DispatchQueue, nowMs?: number,
 ): Promise<'present' | 'added' | 'deferred'> {
   const id = queueJobId(dispatch);
-  if (!isDispatchReady(dispatch, Date.now())) return 'present';
+  if (!isDispatchReady(dispatch, nowMs ?? Date.now())) return 'present';
   try {
-    const broker = queue ?? getLectureQueue();
-    await waitForBroker(broker);
+    const broker = await waitForBroker(queue ?? getLectureQueue());
     if (await broker.getJob(id)) return 'present';
     // Recheck after network I/O: a worker may have claimed/completed the row.
-    if (!isDispatchReady(dispatch, Date.now())) return 'present';
+    if (!isDispatchReady(dispatch, nowMs ?? Date.now())) return 'present';
     await broker.add('lecture', { jobId: dispatch.jobId, generation: dispatch.generation }, {
       ...LECTURE_JOB_OPTIONS, jobId: id,
     });

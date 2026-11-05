@@ -6,7 +6,7 @@ import * as db from '@/lib/db';
 import type { Dispatch } from '@/lib/db';
 import { enqueueDispatch, queueJobId } from '@/lib/queue/dispatch';
 import { reconcileOnce, startReconciliation } from '@/lib/queue/reconcile';
-import { createLectureQueue, prepareQueueForWorkers, workerConnectionOptions, LECTURE_WORKER_OPTIONS, type DispatchQueue, type QueueRecord } from '@/lib/queue/queue';
+import { createLectureQueue, createRecoverableQueue, prepareQueueForWorkers, workerConnectionOptions, LECTURE_WORKER_OPTIONS, type DispatchQueue, type QueueRecord } from '@/lib/queue/queue';
 
 const now = 1_800_000_000_000;
 const day = 86_400_000;
@@ -106,6 +106,28 @@ describe('durable queue dispatch', () => {
 });
 
 describe('live reconciliation', () => {
+  it('recovers from a rejected broker initialization using the queue retained by the timer', async () => {
+    const dispatch = queued();
+    let brokerRecovered = false;
+    let closed = 0;
+    const retained = createRecoverableQueue(() => {
+      const failsInitialization = !brokerRecovered;
+      return Object.assign(new MemoryQueue(), {
+        waitUntilReady: async () => { if (failsInitialization) throw new Error('INFO failed'); },
+        close: async () => { closed++; },
+      });
+    });
+    const loop = startReconciliation(retained);
+    await loop.ready;
+    expect(db.getJob(dispatch.jobId)?.status).toBe('QUEUED');
+    brokerRecovered = true;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(db.getJob(dispatch.jobId)?.status).toBe('QUEUED');
+    expect(await enqueueDispatch(dispatch, retained)).toBe('present');
+    await loop.stop();
+    await retained.close();
+    expect(closed).toBe(2);
+  });
   it('recovers a handoff gap on a later timer tick without restarting the running service', async () => {
     const loop = startReconciliation(queue);
     await loop.ready;
@@ -128,7 +150,6 @@ describe('live reconciliation', () => {
     db.updateRunProgress({ ...dispatch, token: 'owner' }, 'AUDIO_SYNTHESIS', 50, 'Narrating');
     await reconcileOnce(queue, now + 89_999);
     expect(queue.records.size).toBe(0);
-    vi.setSystemTime(now + 90_000);
     await reconcileOnce(queue, now + 90_000);
     expect(queue.records.has(queueJobId(dispatch))).toBe(true);
   });

@@ -48,15 +48,39 @@ export function producerConnectionOptions(redisUrl = process.env.REDIS_URL ?? 'r
 export function workerConnectionOptions(redisUrl = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379'): RedisOptions {
   return { ...redisConnectionOptions(redisUrl), enableOfflineQueue: true, maxRetriesPerRequest: null };
 }
+type ClosableQueue = DispatchQueue & { close(): Promise<void> };
+type QueueHolder = { current?: ClosableQueue; factory: () => ClosableQueue; closed: boolean };
+const queueHolders = new WeakMap<DispatchQueue, QueueHolder>();
+
+/** Keep a stable handle while replacing a permanently rejected BullMQ initialization. */
+export function createRecoverableQueue<T extends ClosableQueue>(factory: () => T): T {
+  const first = factory();
+  const holder: QueueHolder = { current: first, factory, closed: false };
+  queueHolders.set(first, holder);
+  const closeFirst = first.close.bind(first);
+  first.close = async () => {
+    if (holder.closed) return;
+    holder.closed = true;
+    const current = holder.current;
+    holder.current = undefined;
+    if (current === first) await closeFirst();
+    else if (current) await current.close();
+  };
+  // Closing a rejected first instance must bypass the stable handle above.
+  firstClose.set(first, closeFirst);
+  return first;
+}
+const firstClose = new WeakMap<ClosableQueue, () => Promise<void>>();
+
 export function createLectureQueue(redisUrl?: string): Queue<Dispatch> {
-  const queue = new Queue<Dispatch>(LECTURE_QUEUE_NAME, {
-    connection: producerConnectionOptions(redisUrl),
-    defaultJobOptions: LECTURE_JOB_OPTIONS,
+  return createRecoverableQueue(() => {
+    const queue = new Queue<Dispatch>(LECTURE_QUEUE_NAME, {
+      connection: producerConnectionOptions(redisUrl),
+      defaultJobOptions: LECTURE_JOB_OPTIONS,
+    });
+    queue.on('error', () => {});
+    return queue;
   });
-  // ioredis/BullMQ still emit errors when no command is in flight. Commands
-  // reject normally; reconciliation retries them on its next independent tick.
-  queue.on('error', () => {});
-  return queue;
 }
 let producerQueue: Queue<Dispatch> | undefined;
 export function getLectureQueue(): Queue<Dispatch> {
@@ -68,16 +92,26 @@ export async function prepareQueueForWorkers(queue: Pick<DispatchQueue, 'setGlob
 }
 
 /** Bound initial connection waits without allowing a timed-out add to execute later. */
-export async function waitForBroker(queue: DispatchQueue): Promise<void> {
-  if (!queue.waitUntilReady) return;
+export async function waitForBroker(queue: DispatchQueue): Promise<DispatchQueue> {
+  const holder = queueHolders.get(queue);
+  if (holder?.closed) throw new Error('Queue is closed');
+  const current = holder ? (holder.current ??= holder.factory()) : queue;
+  if (!current.waitUntilReady) return current;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Error('Redis connection timed out');
   try {
     await Promise.race([
-      queue.waitUntilReady(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Redis connection timed out')), 5_000);
-      }),
+      current.waitUntilReady(),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeout), 5_000); }),
     ]);
+    return current;
+  } catch (error) {
+    if (holder && error !== timeout && holder.current === current) {
+      holder.current = undefined;
+      const close = firstClose.get(current as ClosableQueue) ?? (current as ClosableQueue).close.bind(current);
+      void close().catch(() => {});
+    }
+    throw error;
   } finally {
     if (timer) clearTimeout(timer);
   }

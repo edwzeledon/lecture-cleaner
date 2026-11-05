@@ -61,14 +61,14 @@ async function pruneFailures(queue: DispatchQueue, nowMs: number, summary: Recon
 export async function reconcileOnce(queue: DispatchQueue, nowMs = Date.now()): Promise<ReconcileSummary> {
   const summary: ReconcileSummary = { added: 0, present: 0, deferred: 0, failed: 0, uploadsFailed: 0, pruned: 0 };
   summary.uploadsFailed = failInterruptedUploads(nowMs);
-  try { await waitForBroker(queue); } catch { summary.deferred++; return summary; }
+  try { queue = await waitForBroker(queue); } catch { summary.deferred++; return summary; }
   for (const job of getAllJobs()) {
     const dispatch = { jobId: job.id, generation: job.queueGeneration };
     if (!isDispatchReady(dispatch, nowMs)) continue;
     try {
       const record = await queue.getJob(queueJobId(dispatch));
       if (!record) {
-        summary[await enqueueDispatch(dispatch, queue)]++;
+        summary[await enqueueDispatch(dispatch, queue, nowMs)]++;
         continue;
       }
       const state = await record.getState();
