@@ -1,7 +1,7 @@
 import fs from 'fs';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { ProcessingOrchestrator } from '@/lib/processing/orchestrator';
-import { claimRun, closeDatabase, getDatabase, getJob, getSegmentCount, initializeDatabase, markInputsReady, readArtifactSelection, releaseRun, type Run } from '@/lib/db';
+import { claimRun, closeDatabase, getDatabase, getJob, getSegmentCount, initializeDatabase, markInputsReady, readArtifactSelection, releaseRun, updateRunProgress, type Run } from '@/lib/db';
 import type { JsonGenerator } from '@/lib/gemini';
 import { fixturePdf } from './helpers/fixtures';
 
@@ -138,6 +138,29 @@ describe('script and quiz recovery', () => {
     await expect(orch.processRun(run)).rejects.toThrow(/ownership/i);
     expect(fake.calls).toEqual([]);
     releaseRun(replacement);
+  });
+
+  it('renews the compatibility claim through a long run and records failure', async () => {
+    const { orch, run, jobId } = await setup(generator().gen);
+    releaseRun(run);
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.spyOn(orch, 'processRun').mockImplementation(async claimed => {
+        await new Promise(resolve => setTimeout(resolve, 105_000));
+        expect(updateRunProgress(claimed, 'SCRIPT_GENERATION', 30, 'Still running')).toBe(true);
+        throw new Error('simulated failure');
+      });
+      const processing = orch.processJob(jobId);
+      await vi.advanceTimersByTimeAsync(105_000);
+      await processing;
+      expect(getJob(jobId)?.status).toBe('FAILED');
+      expect(getJob(jobId)?.errorMessage).toBe('simulated failure');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      log.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('parses transcripts idempotently and rejects stale progress and warning writes', async () => {

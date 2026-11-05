@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes,
+  generateReviewScript, generateFinalReviewScript, generateReviewQuiz, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes,
   insertAnalogyScenes, trimToTarget,
 } from '@/lib/script/generate';
 import {
@@ -114,6 +114,26 @@ const INPUTS = {
   notesText: null,
   mode: 'standard' as const,
 };
+
+describe('independent script and quiz generation', () => {
+  it('finishes the script without requesting the quiz', async () => {
+    const generator = fake();
+    const result = await generateFinalReviewScript(generator, INPUTS);
+    expect(result.script.scenes).toHaveLength(4);
+    expect(generator.calls.some(call => call.prompt.startsWith('Write ACTIVE-RECALL'))).toBe(false);
+  });
+
+  it('validates quiz questions independently and preserves warnings', async () => {
+    const script = validateReviewScript(REVIEW_SCRIPT, PAGES);
+    const valid = await generateReviewQuiz(fake(), script, PDF);
+    expect(valid.quiz).toHaveLength(2);
+    expect(valid.warning).toBeUndefined();
+    const invalid = await generateReviewQuiz(fake({ quiz: { questions: [{ ...QUIZ.questions[0], sceneIndex: 99 }] } }), script, PDF);
+    expect(invalid).toEqual({ quiz: null, warning: QUIZ_EMPTY_WARNING });
+    const failed = await generateReviewQuiz(fake({ quizThrows: true }), script, PDF);
+    expect(failed).toEqual({ quiz: null, warning: QUIZ_FAILED_WARNING });
+  });
+});
 
 describe('validateReviewScript', () => {
   it('accepts originalSlide scenes and generated-spec scenes', () => {

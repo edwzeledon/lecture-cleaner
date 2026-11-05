@@ -5,7 +5,7 @@ import { inflateSync } from 'zlib';
 import {
   createJob, getJob, updateJobPaths,
   failJob, completeJob, saveArtifact,
-  getSegments, getSegmentCount, markInputsReady, claimRun, markTerminalFailure, releaseRun,
+  getSegments, getSegmentCount, markInputsReady, claimRun, renewRun, markTerminalFailure, releaseRun,
   updateRunProgress, updateRunMetadata, replaceRunTranscript, withRunOwnership, readArtifactSelection, type Run,
 } from '@/lib/db';
 import { parseZoomTranscript } from '@/lib/transcript';
@@ -159,12 +159,22 @@ export class ProcessingOrchestrator {
     const current = this.mustGet(jobId);
     const claim = claimRun(jobId, current.queueGeneration, randomUUID(), Date.now());
     if (claim.status !== 'claimed') return;
+    // This compatibility entry point owns its claim; worker-driven processRun
+    // receives its heartbeat from the worker instead.
+    const heartbeat = setInterval(() => {
+      try {
+        if (!renewRun(jobId, claim.run.generation, claim.run.token, Date.now())) clearInterval(heartbeat);
+      } catch (err) {
+        console.error(`[orchestrator] failed to renew job ${jobId} lease:`, err);
+      }
+    }, 15_000);
+    heartbeat.unref();
     try { await this.processRun(claim.run); }
     catch (err) {
       const stage = (getJob(jobId)?.status ?? 'UPLOADED') as JobStage;
       markTerminalFailure(jobId, claim.run.generation, err instanceof Error ? err.message : String(err), stage, claim.run.token);
       console.error(`[orchestrator] job ${jobId} failed at ${stage}:`, err);
-    } finally { releaseRun(claim.run); }
+    } finally { clearInterval(heartbeat); releaseRun(claim.run); }
   }
 
   /** Claimed-entry API; errors propagate so the queue can retry. */
