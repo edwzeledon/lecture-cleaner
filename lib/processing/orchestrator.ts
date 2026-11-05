@@ -46,6 +46,8 @@ export interface OrchestratorDeps {
   generator?: JsonGenerator | null;
   imageGenerator?: ImageGenerator | null;
   tts?: TtsEngine;
+  /** Optional fault-injection observer for tests, after validation and before selection. */
+  checkpoint?: (key: string, path: string) => Promise<void>;
 }
 
 /** Pushed once per job when the image quota is hard-exhausted (never clears on retry). */
@@ -236,6 +238,8 @@ export class ProcessingOrchestrator {
     this.owned(run, () => {});
     const result = await publishArtifact(run, key, temp, fingerprint, async file => {
       const metadata = await validate(file);
+      run.signal?.throwIfAborted();
+      await this.deps.checkpoint?.(key, file);
       run.signal?.throwIfAborted();
       return metadata;
     });
@@ -594,6 +598,7 @@ export class ProcessingOrchestrator {
         size: fs.statSync(filePath).size, fingerprint: artifactFingerprint(['output-package-v1', packageId, sha256]),
         producerToken: run.token, generation: run.generation, ...(member.key === 'final_video' ? { duration: t } : {}) });
     }
+    await this.deps.checkpoint?.('final_package', packageDir);
     this.owned(run, () => {});
     if (!completeRun(run, { artifacts, duration: t })) throw new Error('Run lost ownership');
     // Selected clips/thumbnails live in immutable subdirectories of scratch; retain them for retries.

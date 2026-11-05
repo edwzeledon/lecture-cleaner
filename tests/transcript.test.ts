@@ -20,6 +20,12 @@ describe('parseZoomTranscript', () => {
     expect(starts).toEqual([...starts].sort((a, b) => a - b));
   });
 
+  it('keeps valid JSON segments when other entries are malformed', () => {
+    const segments = parseZoomTranscript(JSON.stringify([null, { text: 7 }, { text: ' valid ', start: 1, end: 2 }]));
+    expect(segments).toHaveLength(1);
+    expect(segments[0]).toMatchObject({ text: 'valid', start: 1, end: 2 });
+  });
+
   it('parses a Whisper-style JSON transcript', () => {
     const segments = parseZoomTranscript(fixture('sample.json'));
     expect(segments).toHaveLength(2);
