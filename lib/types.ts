@@ -10,6 +10,9 @@ export type JobStage =
   | 'COMPLETED'
   | 'FAILED';
 
+/** Public activity derived from SQLite status and current run ownership. */
+export type JobActivity = 'uploading' | 'queued' | 'retrying' | 'processing' | 'recovering' | 'completed' | 'failed';
+
 export type AudienceLevel = 'high_school' | 'undergraduate' | 'graduate' | 'professional';
 
 export type ReviewMode = 'quick' | 'standard';

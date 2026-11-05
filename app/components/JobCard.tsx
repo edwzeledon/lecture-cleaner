@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { isJobActive, jobStatusLabel } from '@/lib/job-display';
 import type { RailJob } from './JobsRail';
 
 interface JobCardProps {
@@ -29,11 +30,13 @@ function fmtDate(iso: string): string {
 export default function JobCard({
   job,
   deleting,
-  confirming,
+  confirming: requestedConfirming,
   onRequestDelete,
   onConfirmDelete,
   onCancelDelete,
 }: JobCardProps) {
+  const active = isJobActive(job.status);
+  const confirming = requestedConfirming && !active;
   const cancelRef = useRef<HTMLButtonElement>(null);
   const deleteRef = useRef<HTMLButtonElement>(null);
   const wasConfirming = useRef(false);
@@ -59,7 +62,7 @@ export default function JobCard({
   const failed = job.status === 'FAILED';
   const dotClass = done ? 'bg-accent' : failed ? 'bg-warn' : 'bg-muted';
   const labelClass = done ? 'text-accent' : failed ? 'text-warn' : 'text-muted';
-  const label = done ? 'Done' : failed ? 'Failed' : `${job.progress}%`;
+  const label = jobStatusLabel(job);
 
   const { courseName, lectureTopic } = job.lectureContext ?? {};
   const contextLine = [courseName, lectureTopic].filter(Boolean).join(' · ');
@@ -125,14 +128,14 @@ export default function JobCard({
           <p className={`mt-1 flex min-w-0 items-center gap-2 text-xs ${labelClass}`}>
             <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
             <span className="shrink-0">{label}</span>
-            {!done && !failed && job.currentStep && (
+            {!done && !failed && job.currentStep && job.currentStep !== label && (
               <span className="truncate text-muted">{job.currentStep}</span>
             )}
           </p>
         </div>
       </div>
 
-      {!confirming && (
+      {!confirming && !active && (
         <button
           ref={deleteRef}
           type="button"

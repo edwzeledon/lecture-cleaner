@@ -121,3 +121,77 @@ describe('humanizeError', () => {
     expect(humanizeError('   ')).toBe(generic);
   });
 });
+
+describe('durable job activity', () => {
+  it('keeps queued automatic retries active and stops polling only at a terminal result', async () => {
+    const { isJobActive, jobStatusLabel, jobActivityMessage } = await import('@/lib/job-display');
+    for (const status of ['UPLOADED', 'QUEUED', 'PARSING_INPUTS', 'SCRIPT_GENERATION', 'AUDIO_SYNTHESIS', 'VIDEO_RENDER'] as const) {
+      expect(isJobActive(status)).toBe(true);
+    }
+    expect(jobStatusLabel({ status: 'QUEUED', activity: 'queued', progress: 0 })).toBe('Queued');
+    expect(jobStatusLabel({ status: 'QUEUED', activity: 'retrying', progress: 72 })).toBe('Retrying automatically');
+    expect(jobActivityMessage('retrying')).toMatch(/automatically/i);
+    expect(isJobActive('FAILED')).toBe(false);
+    expect(isJobActive('COMPLETED')).toBe(false);
+    expect(jobStatusLabel({ status: 'FAILED', activity: 'failed', progress: 72 })).toBe('Failed');
+    // A manual retry must reactivate polling after the previous terminal state.
+    expect(isJobActive('QUEUED')).toBe(true);
+  });
+
+  it('uses current ownership rather than old progress timestamps to identify recovery', async () => {
+    const { getJobActivity, jobActivityMessage } = await import('@/lib/job-display');
+    const now = 100_000;
+    const processing = { status: 'AUDIO_SYNTHESIS' as const, currentStep: 'Synthesizing',
+      runToken: 'live', leaseUntilMs: now + 1 };
+    expect(getJobActivity(processing, now)).toBe('processing');
+    expect(jobActivityMessage('processing')).toBeNull();
+    expect(getJobActivity({ ...processing, leaseUntilMs: now }, now)).toBe('recovering');
+    expect(getJobActivity({ ...processing, runToken: undefined, leaseUntilMs: undefined }, now)).toBe('recovering');
+    expect(jobActivityMessage('recovering')).toMatch(/recovery/i);
+    expect(getJobActivity({ status: 'QUEUED', currentStep: 'Queued' }, now)).toBe('queued');
+    expect(getJobActivity({ status: 'QUEUED', currentStep: 'Queued for retry' }, now)).toBe('retrying');
+    expect(getJobActivity({ status: 'QUEUED', currentStep: 'Queued', runToken: 'live', leaseUntilMs: now + 1 }, now)).toBe('processing');
+  });
+});
+
+describe('job card controls and status', () => {
+  it.each([
+    ['QUEUED', 'queued', 'Queued', false],
+    ['QUEUED', 'retrying', 'Retrying automatically', false],
+    ['AUDIO_SYNTHESIS', 'processing', '45%', false],
+    ['FAILED', 'failed', 'Failed', true],
+    ['COMPLETED', 'completed', 'Done', true],
+  ] as const)('renders %s/%s with terminal-only delete controls', async (status, activity, label, deletable) => {
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { default: JobCard } = await import('@/app/components/JobCard');
+    const job = { id: 'card', status, activity, progress: 45, currentStep: '',
+      originalFilename: 'lecture.pdf', lectureContext: { audienceLevel: 'undergraduate' as const },
+      mode: 'standard' as const, retryCount: 0, createdAt: '2026-11-05 00:00:00',
+      updatedAt: '2026-11-05 00:00:00', thumbUrl: null, originalDuration: undefined, outputDuration: undefined,
+      errorStage: undefined, errorMessage: undefined, completedAt: undefined, warnings: undefined,
+      targetWords: undefined, targetRationale: undefined };
+    const markup = renderToStaticMarkup(createElement(JobCard, { job, deleting: false, confirming: false,
+      onRequestDelete() {}, onConfirmDelete() {}, onCancelDelete() {} }));
+    expect(markup).toContain(label);
+    expect(markup.includes('aria-label="Delete lecture.pdf"')).toBe(deletable);
+  });
+});
+
+describe('active card after manual retry', () => {
+  it('keeps its review link focusable when an old delete confirmation is still set', async () => {
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { default: JobCard } = await import('@/app/components/JobCard');
+    const job = { id: 'retry-card', status: 'QUEUED' as const, activity: 'queued' as const,
+      progress: 0, currentStep: 'Queued', originalFilename: 'lecture.pdf',
+      lectureContext: { audienceLevel: 'undergraduate' as const }, mode: 'standard' as const,
+      retryCount: 1, createdAt: '2026-11-05 00:00:00', updatedAt: '2026-11-05 00:00:00', thumbUrl: null, originalDuration: undefined, outputDuration: undefined,
+      errorStage: undefined, errorMessage: undefined, completedAt: undefined, warnings: undefined,
+      targetWords: undefined, targetRationale: undefined };
+    const markup = renderToStaticMarkup(createElement(JobCard, { job, deleting: false, confirming: true,
+      onRequestDelete() {}, onConfirmDelete() {}, onCancelDelete() {} }));
+    expect(markup).not.toContain('tabindex="-1"');
+    expect(markup).not.toContain('Delete lecture.pdf');
+  });
+});

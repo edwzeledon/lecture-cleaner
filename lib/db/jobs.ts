@@ -1,3 +1,4 @@
+import { getJobActivity } from '@/lib/job-display';
 import { v4 as uuidv4 } from 'uuid';
 import { safeRun, safeGet, safeAll } from './client';
 import { Job, JobStage, LectureContext, ReviewMode } from '@/lib/types';
@@ -137,6 +138,7 @@ export function toPublicJob(job: Job) {
   return {
     id: job.id,
     status: job.status,
+    activity: getJobActivity(job),
     progress: job.progress,
     currentStep: job.currentStep,
     originalFilename: job.originalFilename,

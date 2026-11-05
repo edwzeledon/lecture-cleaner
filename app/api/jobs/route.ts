@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
-import { getAllJobs, toPublicJob } from '@/lib/db';
+import { getAllJobs, getJob, markInputsReady, toPublicJob } from '@/lib/db';
+import { enqueueDispatch } from '@/lib/queue/dispatch';
 import { getOrchestrator } from '@/lib/processing';
 import { outputUrl, outputPackageDir } from '@/lib/processing/output-paths';
 import { AudienceLevel, JobStage, ReviewMode } from '@/lib/types';
@@ -70,7 +71,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "mode must be 'quick' or 'standard'" }, { status: 400 });
     }
 
-    const jobId = await getOrchestrator().startJob({
+    const jobId = await getOrchestrator().prepareJob({
       slides,
       transcript,
       notes,
@@ -81,7 +82,13 @@ export async function POST(request: NextRequest) {
         audienceLevel: (form.get('audienceLevel')?.toString() as AudienceLevel) || 'undergraduate',
       },
     });
-    return NextResponse.json({ jobId, status: 'UPLOADED' }, { status: 201 });
+    const saved = getJob(jobId)!;
+    const dispatch = markInputsReady(jobId, {
+      slidesPath: saved.slidesPath, transcriptPath: saved.transcriptPath, notesPath: saved.notesPath,
+    });
+    await enqueueDispatch(dispatch);
+    // An unavailable broker leaves the durable row for worker reconciliation.
+    return NextResponse.json({ jobId, status: 'QUEUED' }, { status: 201 });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Upload failed' },

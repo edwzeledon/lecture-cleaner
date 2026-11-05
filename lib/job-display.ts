@@ -1,3 +1,5 @@
+import type { Job, JobActivity, JobStage } from '@/lib/types';
+
 /**
  * Presentation helpers for job data. Pure and React-free so they stay unit-testable
  * and usable from both server and client components.
@@ -73,4 +75,41 @@ export function humanizeError(message: string | null | undefined): string {
     if (CONNECTION.test(msg)) return 'The connection to an external service dropped — retrying usually works.';
   }
   return 'Something went wrong during processing.';
+}
+
+/** Queue backoff and lease recovery remain active until SQLite records a terminal result. */
+export function isJobActive(status: JobStage | undefined): boolean {
+  return status !== 'COMPLETED' && status !== 'FAILED';
+}
+
+export function getJobActivity(
+  job: Pick<Job, 'status' | 'currentStep'> & Partial<Pick<Job, 'runToken' | 'leaseUntilMs'>>,
+  nowMs: number = Date.now(),
+): JobActivity {
+  if (job.status === 'COMPLETED') return 'completed';
+  if (job.status === 'FAILED') return 'failed';
+  if (job.status === 'UPLOADED') return 'uploading';
+  if (job.runToken && job.leaseUntilMs !== undefined && job.leaseUntilMs > nowMs) return 'processing';
+  if (job.status === 'QUEUED') return job.currentStep === 'Queued for retry' ? 'retrying' : 'queued';
+  return 'recovering';
+}
+
+export function jobActivityMessage(activity: JobActivity): string | null {
+  switch (activity) {
+    case 'uploading': return 'Saving inputs before this review can be queued.';
+    case 'queued': return 'Queued — waiting for the worker. Processing starts when the worker and queue are available.';
+    case 'retrying': return 'A processing attempt failed. Waiting to retry automatically.';
+    case 'recovering': return 'Waiting for worker recovery. Processing resumes when the worker and queue are available.';
+    default: return null;
+  }
+}
+
+export function jobStatusLabel(job: { status: JobStage; activity: JobActivity; progress: number }): string {
+  if (job.status === 'COMPLETED') return 'Done';
+  if (job.status === 'FAILED') return 'Failed';
+  if (job.activity === 'retrying') return 'Retrying automatically';
+  if (job.activity === 'queued') return 'Queued';
+  if (job.activity === 'recovering') return 'Waiting for recovery';
+  if (job.activity === 'uploading') return 'Saving inputs';
+  return `${job.progress}%`;
 }

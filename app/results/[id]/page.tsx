@@ -6,7 +6,7 @@ import { useParams } from 'next/navigation';
 import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
 import { estimateMinutes } from '@/lib/duration';
-import { formatElapsed, formatStaleness, humanizeError, minutesSince, parseDbDate } from '@/lib/job-display';
+import { formatElapsed, humanizeError, isJobActive, jobActivityMessage, parseDbDate } from '@/lib/job-display';
 import { IndexTab } from '@/app/components/index-tab';
 import { Skeleton } from '@/app/components/skeleton';
 import StudyPlayer from './components/StudyPlayer';
@@ -17,15 +17,12 @@ const STAGES: { stage: JobStage; label: string }[] = [
   { stage: 'AUDIO_SYNTHESIS', label: 'Synthesizing narration' },
   { stage: 'VIDEO_RENDER', label: 'Rendering video' },
 ];
-const ORDER: JobStage[] = ['UPLOADED', ...STAGES.map((s) => s.stage), 'COMPLETED'];
+const ORDER: JobStage[] = ['UPLOADED', 'QUEUED', ...STAGES.map((s) => s.stage), 'COMPLETED'];
 // Syllabus timeline nodes: the four processing stages plus the finish line.
 const TIMELINE: { stage: JobStage; label: string }[] = [
   ...STAGES,
   { stage: 'COMPLETED', label: 'Ready' },
 ];
-
-/** A non-terminal job whose row hasn't been touched in this long is treated as stalled. */
-const STALL_MINUTES = 10;
 
 /**
  * Rail cell sizing. The end nodes sit flush with the column's edges (audit P2),
@@ -111,14 +108,9 @@ export default function ResultsPage() {
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
-  // Advanced by the same interval that polls, so staleness re-evaluates without
-  // reading the clock during render. Only ever consulted once `data` is loaded,
-  // so it cannot desync between the server and client renders.
-  const [now, setNow] = useState(() => Date.now());
   const stopped = useRef(false);
   // Latest known status, for the poll to read without going through state. A
-  // terminal job must not tick `now`: that would re-render the whole page —
-  // StudyPlayer included — every 2s forever, for a clock nothing is reading.
+  // terminal job stops polling until a manual retry changes its status.
   const statusRef = useRef<JobStage | undefined>(undefined);
 
   const load = useCallback(async () => {
@@ -146,21 +138,20 @@ export default function ResultsPage() {
     // terminal job there is nothing left to fetch, and re-issuing the request
     // only risks stranding a loadError banner that nothing will ever clear —
     // the poll below is gone by then, so no later success would reset it.
-    const done = statusRef.current === 'COMPLETED' || statusRef.current === 'FAILED';
+    const done = !isJobActive(statusRef.current);
     if (done) return;
 
     load();
     const interval = setInterval(() => {
       const status = statusRef.current;
-      if (stopped.current || status === 'COMPLETED' || status === 'FAILED') {
+      if (stopped.current || !isJobActive(status)) {
         clearInterval(interval);
         return;
       }
-      setNow(Date.now());
       load();
     }, 2000);
     return () => clearInterval(interval);
-  }, [load]);
+  }, [load, data?.job.status]);
 
   async function retry() {
     setRetrying(true);
@@ -306,16 +297,16 @@ export default function ResultsPage() {
     : activeNode
       ? `Step ${stepNumber} of ${TIMELINE.length} · ${activeNode.label}`
       // UPLOADED: no node has started, so naming a step number would be a lie.
-      : `Waiting to start · ${TIMELINE.length} steps`;
+      : job.activity === 'retrying'
+        ? 'Waiting to retry automatically'
+        : `Queued · ${TIMELINE.length} steps`;
 
   const progress = Math.max(0, Math.min(100, Math.round(job.progress ?? 0)));
   // Suppressed when it merely repeats the node label — the audit found the same
   // string printed twice, verbatim, on the processing screen (I2).
   const detailLine = job.currentStep && job.currentStep !== activeNode?.label ? job.currentStep : null;
 
-  const staleMinutes = failed || completed ? null : minutesSince(job.updatedAt, now);
-  // Non-null carries the staleness, so the notice below needs no assertion.
-  const stalledFor = staleMinutes !== null && staleMinutes >= STALL_MINUTES ? staleMinutes : null;
+  const activityMessage = jobActivityMessage(job.activity);
 
   // "rendered in": prefer completed_at, which is pinned at the moment the job
   // finished; updated_at is a live column and would drift if the row is ever
@@ -448,29 +439,15 @@ export default function ResultsPage() {
 
             {detailLine && <p className="text-xs text-muted">{detailLine}</p>}
 
-            {!failed && stalledFor === null && (
-              <p className="text-xs text-muted">You can close this tab — processing continues on the server.</p>
+            {!failed && (
+              <p className="text-xs text-muted">You can close this tab — your review is saved on the server.</p>
             )}
           </section>
         )}
 
-        {stalledFor !== null && (
-          // The PATCH resume endpoint gates on status === 'FAILED' (409
-          // otherwise), so a stalled-but-not-FAILED job cannot use the retry
-          // affordance below. Reload is the honest action available here.
-          <div role="status" className="rounded-xl border border-line bg-surface p-4 text-sm">
-            <p className="font-medium text-ink">
-              This job looks stalled — it hasn&rsquo;t updated in {formatStaleness(stalledFor)}.
-            </p>
-            <p className="mt-1 text-muted">
-              Processing may have stopped on the server. Reload to re-check its status, or start a new review.
-            </p>
-            <button
-              onClick={() => window.location.reload()}
-              className="mt-3 rounded-xl border border-line px-4 py-3 text-sm font-medium text-ink [transition-property:color,background-color,border-color] hover:border-accent hover:text-accent"
-            >
-              Reload
-            </button>
+        {activityMessage && (
+          <div role="status" className="rounded-xl border border-line bg-surface p-4 text-sm text-muted">
+            {activityMessage}
           </div>
         )}
 

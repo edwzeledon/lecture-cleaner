@@ -1,10 +1,41 @@
-import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import fs from 'fs';
+import path from 'path';
+import { ProcessingOrchestrator } from '@/lib/processing';
+import * as db from '@/lib/db';
+import { jobsDataDir, outputsDir } from '@/lib/paths';
+import type { Dispatch } from '@/lib/db/job-runs';
+import type { JobsOptions } from 'bullmq';
 import { NextRequest } from 'next/server';
 import { initializeDatabase, closeDatabase, getJob } from '@/lib/db';
 import { POST } from '@/app/api/jobs/route';
 import { GET as getJobRoute, PATCH, DELETE as deleteJobRoute } from '@/app/api/jobs/[id]/route';
 import { fixturePdf } from './helpers/fixtures';
+
+// The broker is external; keep enqueueDispatch and all SQLite transitions real.
+const broker = vi.hoisted(() => ({ available: true, records: new Map<string, Dispatch>() }));
+vi.mock('@/lib/queue/queue', async importOriginal => {
+  const original = await importOriginal<typeof import('@/lib/queue/queue')>();
+  return { ...original, getLectureQueue: () => ({
+    async getJob(id: string) {
+      if (!broker.available) throw new Error('Broker unavailable');
+      return broker.records.get(id);
+    },
+    async add(_name: string, dispatch: Dispatch, options: JobsOptions) {
+      const ready = db.getJob(dispatch.jobId)!;
+      expect(ready.status).toBe('QUEUED');
+      expect(ready.queueGeneration).toBe(dispatch.generation);
+      expect(fs.readFileSync(ready.slidesPath!)).toEqual(fs.readFileSync(fixturePdf()));
+      broker.records.set(options.jobId!, dispatch);
+    },
+  }) };
+});
+
+beforeAll(() => {
+  // A route must never execute processing. Also keeps the RED run offline.
+  vi.spyOn(ProcessingOrchestrator.prototype, 'processJob').mockRejectedValue(new Error('Web processing forbidden'));
+});
+beforeEach(() => { broker.available = true; broker.records.clear(); });
 
 function pdfFile(): File {
   return new File([fs.readFileSync(fixturePdf())], 'deck.pdf', { type: 'application/pdf' });
@@ -55,7 +86,7 @@ describe('POST /api/jobs (v4: slides required, transcript optional)', () => {
     const res = await POST(makeRequest(form));
     expect(res.status).toBe(201);
     const body = await res.json();
-    expect(body.status).toBe('UPLOADED');
+    expect(body.status).toBe('QUEUED');
     const job = getJob(body.jobId)!;
     expect(job.lectureContext.courseName).toBe('CS101');
     expect(job.slidesPath).toBeDefined();
@@ -83,13 +114,12 @@ describe('PATCH /api/jobs/[id] resume gate', () => {
     expect(res.status).toBe(404);
   });
 
-  it('409s when the job is not FAILED', async () => {
-    const form = new FormData();
-    form.set('slides', pdfFile());
-    const created = await (await POST(makeRequest(form))).json();
+  it.each(['UPLOADED', 'COMPLETED'] as const)('409s when %s cannot be resumed', async status => {
+    const job = db.createJob('gate.pdf');
+    if (status === 'COMPLETED') db.completeJob(job.id, '/outputs/legacy.mp4', null, 1);
     const res = await PATCH(
       new NextRequest('http://localhost', { method: 'PATCH', body: JSON.stringify({ resume: true }) }),
-      params(created.jobId)
+      params(job.id)
     );
     expect(res.status).toBe(409);
   });
@@ -360,6 +390,8 @@ describe('DELETE /api/jobs/[id] file deletion ordering', () => {
     fs.mkdirSync(jobDataDir, { recursive: true });
     fs.writeFileSync(path.join(jobDataDir, 'test.txt'), 'content');
 
+    db.failJob(jobId, 'terminal', 'VIDEO_RENDER');
+
     // Mock fs.rmSync to throw on first call
     const rmSyncSpy = vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => {
       throw new Error('EBUSY: resource busy');
@@ -406,6 +438,8 @@ describe('DELETE /api/jobs/[id] file deletion ordering', () => {
     expect(fs.existsSync(jobDataDir)).toBe(true);
     expect(fs.existsSync(jobOutputDir)).toBe(true);
 
+    db.completeJob(jobId, `/outputs/${jobId}/video.mp4`, null, 10);
+
     // Call DELETE
     const res = await deleteJobRoute(new NextRequest('http://localhost', { method: 'DELETE' }), params(jobId));
 
@@ -444,5 +478,150 @@ describe('versioned completed output URLs', () => {
     expect(body.qaDigestUrl).toBe(`/outputs/${job.id}/g1-package/qa_digest.md`);
     const listing = await (await GET(new NextRequest('http://localhost/api/jobs'))).json();
     expect(listing.jobs.find((j: { id: string }) => j.id === job.id)?.thumbUrl).toBe(`/outputs/${job.id}/g1-package/thumbs/scene-000.png`);
+  });
+});
+
+
+describe('durable API handoff and retry', () => {
+  it('returns a durable QUEUED job when the broker is unavailable', async () => {
+    broker.available = false;
+    const form = new FormData();
+    form.set('slides', pdfFile());
+    form.set('transcript', new File(['hello transcript'], 'lecture.txt'));
+    form.set('notes', new File(['study notes'], 'notes.txt'));
+    const res = await POST(makeRequest(form));
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body).toMatchObject({ jobId: expect.any(String), status: 'QUEUED' });
+    const saved = db.getJob(body.jobId)!;
+    expect(saved).toMatchObject({ status: 'QUEUED', queueGeneration: 1, runToken: undefined });
+    expect(fs.readFileSync(saved.transcriptPath!, 'utf8')).toBe('hello transcript');
+    expect(fs.readFileSync(saved.notesPath!, 'utf8')).toBe('study notes');
+    const visible = await (await getJobRoute(new NextRequest('http://localhost'), params(saved.id))).json();
+    expect(visible.job.activity).toBe('queued');
+    expect(visible.job).not.toHaveProperty('runToken');
+    expect(visible.job).not.toHaveProperty('leaseUntilMs');
+  });
+
+  it('dispatches once per generation and preserves selected artifacts across repeated manual retries', async () => {
+    const job = db.createJob('retry.pdf');
+    const input = path.join(jobsDataDir(), job.id, 'slides.pdf');
+    fs.mkdirSync(path.dirname(input), { recursive: true });
+    fs.copyFileSync(fixturePdf(), input);
+    db.markInputsReady(job.id, { slidesPath: input });
+    const claim = db.claimRun(job.id, 1, 'first', Date.now());
+    if (claim.status !== 'claimed') throw new Error('Missing claim');
+    const selected = { jobId: job.id, logicalKey: 'script', outcome: 'available' as const,
+      filePath: input, fingerprint: 'fingerprint', sha256: 'hash', size: fs.statSync(input).size,
+      producerToken: 'first', generation: 1 };
+    expect(db.selectArtifact(claim.run, selected)).toBe(true);
+    expect(db.markTerminalFailure(job.id, 1, 'exhausted', 'SCRIPT_GENERATION', 'first')).toBe(true);
+    const resume = () => PATCH(new NextRequest('http://localhost', {
+      method: 'PATCH', body: JSON.stringify({ resume: true }),
+    }), params(job.id));
+    const responses = await Promise.all([resume(), resume()]);
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      expect((await res.json()).job).toMatchObject({ id: job.id, status: 'QUEUED', activity: 'queued' });
+    }
+    expect(db.getJob(job.id)).toMatchObject({ queueGeneration: 2, runToken: undefined, errorMessage: undefined });
+    expect([...broker.records.keys()]).toEqual([`lecture-${job.id}-g2`]);
+    expect(db.readArtifactSelection(job.id, 'script')).toEqual(selected);
+  });
+
+  it('keeps an automatic retry active until terminal failure is persisted', async () => {
+    const form = new FormData(); form.set('slides', pdfFile());
+    const { jobId } = await (await POST(makeRequest(form))).json();
+    expect(db.markQueueRetry(jobId, 1, 'Transient failure')).toBe(true);
+    const retrying = await (await getJobRoute(new NextRequest('http://localhost'), params(jobId))).json();
+    expect(retrying.job).toMatchObject({ status: 'QUEUED', activity: 'retrying' });
+    expect(db.markTerminalFailure(jobId, 1, 'Attempts exhausted', 'VIDEO_RENDER')).toBe(true);
+    const failed = await (await getJobRoute(new NextRequest('http://localhost'), params(jobId))).json();
+    expect(failed.job).toMatchObject({ status: 'FAILED', activity: 'failed', errorMessage: 'Attempts exhausted' });
+  });
+
+  it.each(['UPLOADED', 'QUEUED', 'PARSING_INPUTS', 'SCRIPT_GENERATION', 'AUDIO_SYNTHESIS', 'VIDEO_RENDER'] as const)(
+    'rejects deletion of %s before touching files', async status => {
+      const job = db.createJob('active.pdf');
+      const dir = path.join(jobsDataDir(), job.id);
+      fs.mkdirSync(dir, { recursive: true });
+      const marker = path.join(dir, 'keep.txt'); fs.writeFileSync(marker, 'keep');
+      if (status !== 'UPLOADED') db.markInputsReady(job.id, { slidesPath: marker });
+      if (status !== 'UPLOADED' && status !== 'QUEUED') {
+        const claim = db.claimRun(job.id, 1, 'active', Date.now());
+        if (claim.status !== 'claimed') throw new Error('Missing claim');
+        db.updateRunProgress(claim.run, status, 30, 'Working');
+      }
+      const res = await deleteJobRoute(new NextRequest('http://localhost', { method: 'DELETE' }), params(job.id));
+      expect(res.status).toBe(409);
+      expect(db.getJob(job.id)?.status).toBe(status);
+      expect(fs.readFileSync(marker, 'utf8')).toBe('keep');
+    }
+  );
+});
+
+describe('selected final package compatibility', () => {
+  it('preserves legacy public video and digest URLs', async () => {
+    const job = db.createJob('legacy.pdf');
+    db.completeJob(job.id, `/outputs/${job.id}/condensed_lecture.mp4`, `/outputs/${job.id}/qa_digest.md`, 30);
+    const body = await (await getJobRoute(new NextRequest('http://localhost'), params(job.id))).json();
+    expect(body.outputUrl).toBe(`/outputs/${job.id}/condensed_lecture.mp4`);
+    expect(body.qaDigestUrl).toBe(`/outputs/${job.id}/qa_digest.md`);
+    expect(body.job).toMatchObject({ status: 'COMPLETED', activity: 'completed' });
+  });
+
+  it('serves the atomically selected package and ignores unselected legacy files', async () => {
+    const job = db.createJob('selected.pdf');
+    const input = path.join(jobsDataDir(), job.id, 'slides.pdf');
+    fs.mkdirSync(path.dirname(input), { recursive: true }); fs.copyFileSync(fixturePdf(), input);
+    db.markInputsReady(job.id, { slidesPath: input });
+    const claim = db.claimRun(job.id, 1, 'publisher', Date.now());
+    if (claim.status !== 'claimed') throw new Error('Missing claim');
+    const dir = path.join(outputsDir(), job.id, 'g1-selected');
+    fs.mkdirSync(dir, { recursive: true });
+    // An orphan quiz in the old root must not become part of the selected package.
+    fs.writeFileSync(path.join(outputsDir(), job.id, 'quiz.json'), '{}');
+    const artifacts = [['final_video', 'condensed_lecture.mp4'], ['scenes_manifest', 'scenes.json']].map(([logicalKey, name]) => {
+      const filePath = path.join(dir, name); fs.writeFileSync(filePath, 'fixture');
+      return { jobId: job.id, logicalKey, filePath, outcome: 'available' as const,
+        producerToken: 'publisher', generation: 1, fingerprint: 'package', size: 7, sha256: 'hash' };
+    });
+    expect(db.completeRun(claim.run, { artifacts, duration: 3 })).toBe(true);
+    const body = await (await getJobRoute(new NextRequest('http://localhost'), params(job.id))).json();
+    expect(body.outputUrl).toBe(`/outputs/${job.id}/g1-selected/condensed_lecture.mp4`);
+    expect(body.scenesUrl).toBe(`/outputs/${job.id}/g1-selected/scenes.json`);
+    expect(body.quizUrl).toBeNull();
+    expect(body.qaDigestUrl).toBeNull();
+  });
+
+  it('keeps an unavailable-broker manual retry queued without incrementing again', async () => {
+    const job = db.createJob('deferred-retry.pdf');
+    const file = path.join(jobsDataDir(), job.id, 'slides.pdf');
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.copyFileSync(fixturePdf(), file);
+    db.markInputsReady(job.id, { slidesPath: file });
+    db.markTerminalFailure(job.id, 1, 'exhausted', 'SCRIPT_GENERATION');
+    broker.available = false;
+    for (let i = 0; i < 2; i++) {
+      const res = await PATCH(new NextRequest('http://localhost', { method: 'PATCH', body: JSON.stringify({ resume: true }) }), params(job.id));
+      expect(res.status).toBe(200);
+      expect((await res.json()).job).toMatchObject({ id: job.id, status: 'QUEUED', activity: 'queued' });
+      expect(db.getJob(job.id)?.queueGeneration).toBe(2);
+    }
+  });
+});
+
+describe('retry request state races', () => {
+  it('returns conflict if a terminal result changes while the request body is read', async () => {
+    const job = db.createJob('race.pdf');
+    db.markInputsReady(job.id, { slidesPath: '/saved/slides.pdf' });
+    db.markTerminalFailure(job.id, 1, 'failed', 'SCRIPT_GENERATION');
+    const request = new NextRequest('http://localhost', { method: 'PATCH', body: JSON.stringify({ resume: true }) });
+    vi.spyOn(request, 'json').mockImplementation(async () => {
+      db.completeJob(job.id, `/outputs/${job.id}/legacy.mp4`, null, 1);
+      return { resume: true };
+    });
+    const res = await PATCH(request, params(job.id));
+    expect(res.status).toBe(409);
+    expect(db.getJob(job.id)).toMatchObject({ status: 'COMPLETED', queueGeneration: 1 });
   });
 });
