@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import Database from 'better-sqlite3';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -133,20 +132,26 @@ describe('durable dispatch and ownership', () => {
     expect(db.getJob(failed.jobId)).toMatchObject({ status: 'FAILED', runToken: undefined, leaseUntilMs: undefined });
   });
 
-  it('migrates v5 records without changing completed output or active job state', () => {
-    const old = new Database(process.env.DB_PATH!);
-    old.exec(`CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT, original_filename TEXT,
-      created_at TEXT, updated_at TEXT, output_path TEXT);
-      INSERT INTO jobs VALUES ('done','COMPLETED','t.vtt','created','updated','/output/video.mp4');
-      INSERT INTO jobs VALUES ('active','SCRIPT_GENERATION','t.vtt','created','updated',NULL);
-      PRAGMA user_version = 5;`);
-    old.close();
-    const migrated = db.initializeDatabase();
-    try {
-      expect(migrated.pragma('user_version', { simple: true })).toBe(7);
-      expect(migrated.prepare('SELECT status, output_path, queue_generation, run_token, lease_until_ms FROM jobs WHERE id=?').get('done'))
-        .toEqual({ status: 'COMPLETED', output_path: '/output/video.mp4', queue_generation: 0, run_token: null, lease_until_ms: null });
-      expect(migrated.prepare('SELECT status FROM jobs WHERE id=?').get('active')).toEqual({ status: 'SCRIPT_GENERATION' });
-    } finally { migrated.close(); }
+  it('migrates interrupted v5 processing to recoverable failures without changing uploads or completed jobs', () => {
+    const connection = db.getDatabase();
+    const statuses = ['UPLOADED', 'COMPLETED', 'QUEUED', 'PARSING_INPUTS', 'SCRIPT_GENERATION', 'AUDIO_SYNTHESIS', 'VIDEO_RENDER'];
+    for (const status of statuses) {
+      const job = db.createJob(`${status}.vtt`);
+      connection.prepare(`UPDATE jobs SET id=?, status=?, current_step='Working', transcript_path='/input/t.vtt', output_path='/output/video.mp4' WHERE id=?`)
+        .run(status, status, job.id);
+    }
+    connection.exec(`DROP TABLE selected_artifacts; ALTER TABLE jobs DROP COLUMN queue_generation;
+      ALTER TABLE jobs DROP COLUMN run_token; ALTER TABLE jobs DROP COLUMN lease_until_ms; PRAGMA user_version = 5;`);
+    db.closeDatabase();
+    expect(db.getDatabase().pragma('user_version', { simple: true })).toBe(7);
+    for (const status of statuses.slice(2)) {
+      expect(db.getJob(status)).toMatchObject({ status: 'FAILED', errorStage: status, currentStep: 'Failed',
+        queueGeneration: 0, transcriptPath: '/input/t.vtt', outputPath: '/output/video.mp4' });
+      expect(db.getJob(status)?.errorMessage).toMatch(/upgrade.*interrupt/i);
+      expect(db.beginManualRetry(status)).toEqual({ jobId: status, generation: 1 });
+      expect(db.claimRun(status, 1, 'worker', now).status).toBe('claimed');
+    }
+    expect(db.getJob('UPLOADED')).toMatchObject({ status: 'UPLOADED', queueGeneration: 0 });
+    expect(db.getJob('COMPLETED')).toMatchObject({ status: 'COMPLETED', outputPath: '/output/video.mp4' });
   });
 });

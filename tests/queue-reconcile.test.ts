@@ -206,6 +206,17 @@ describe('live reconciliation', () => {
     expect(queue.records.has(queueJobId(live))).toBe(true);
     expect(queue.records.has(queueJobId(fresh))).toBe(true);
   });
+  it('prunes expired failed records after their terminal job is deleted while protecting retries', async () => {
+    const deleted = queued(); db.markTerminalFailure(deleted.jobId, 1, 'failed', 'QUEUED');
+    queue.record(deleted, 'failed', now - 31 * day);
+    expect(db.deleteJob(deleted.jobId)).toBe(true);
+    const retry = queued(); db.markTerminalFailure(retry.jobId, 1, 'failed', 'QUEUED');
+    queue.record(retry, 'failed', now - 31 * day); db.beginManualRetry(retry.jobId);
+    const result = await reconcileOnce(queue, now);
+    expect(result.pruned).toBe(1);
+    expect(queue.records.has(queueJobId(deleted))).toBe(false);
+    expect(queue.records.has(queueJobId(retry))).toBe(true);
+  });
   it('retains the newest 1000 failures and does not prune a previous generation while its row is active', async () => {
     const retry = queued(); db.markTerminalFailure(retry.jobId, 1, 'failed', 'QUEUED');
     const retryRecord = queue.record(retry, 'failed', now - 31 * day); db.beginManualRetry(retry.jobId);

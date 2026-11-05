@@ -14,7 +14,7 @@ export interface ReconcileSummary {
   pruned: number;
 }
 const active = "status IN ('QUEUED','PARSING_INPUTS','SCRIPT_GENERATION','AUDIO_SYNTHESIS','VIDEO_RENDER')";
-const terminal = (status?: JobStage) => status === 'FAILED' || status === 'COMPLETED';
+const terminalOrAbsent = (status?: JobStage) => status === undefined || status === 'FAILED' || status === 'COMPLETED';
 
 function failDispatch(dispatch: Dispatch, message: string, nowMs: number): boolean {
   // Use the supplied reconciliation clock and recheck generation/ownership in
@@ -44,14 +44,14 @@ async function pruneFailures(queue: DispatchQueue, nowMs: number, summary: Recon
   // Never queue.clean('failed'): it cannot check SQLite before deletion.
   const eligible: QueueRecord[] = [];
   for (const record of await queue.getFailed(0, -1)) {
-    if (record.data && terminal(getJob(record.data.jobId)?.status)) eligible.push(record);
+    if (record.data && terminalOrAbsent(getJob(record.data.jobId)?.status)) eligible.push(record);
   }
   eligible.sort((a, b) => (b.finishedOn ?? Infinity) - (a.finishedOn ?? Infinity));
   for (const [index, record] of eligible.entries()) {
     if (index < 1_000 && !(record.finishedOn !== undefined && record.finishedOn < nowMs - 30 * 86_400_000)) continue;
     try {
       // A manual retry can change SQLite while Redis is being read.
-      if (await record.getState() !== 'failed' || !terminal(getJob(record.data.jobId)?.status)) continue;
+      if (await record.getState() !== 'failed' || !terminalOrAbsent(getJob(record.data.jobId)?.status)) continue;
       await record.remove();
       summary.pruned++;
     } catch { summary.deferred++; }

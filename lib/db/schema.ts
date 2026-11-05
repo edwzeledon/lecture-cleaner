@@ -60,7 +60,10 @@ export function initializeDatabase(): Database.Database {
     db.transaction(() => {
       db.exec(`ALTER TABLE jobs ADD COLUMN queue_generation INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE jobs ADD COLUMN run_token TEXT;
-        ALTER TABLE jobs ADD COLUMN lease_until_ms INTEGER;`);
+        ALTER TABLE jobs ADD COLUMN lease_until_ms INTEGER;
+        UPDATE jobs SET error_stage=status, status='FAILED', current_step='Failed',
+          error_message='Upgrade interrupted processing; retry manually to resume'
+        WHERE status IN ('QUEUED','PARSING_INPUTS','SCRIPT_GENERATION','AUDIO_SYNTHESIS','VIDEO_RENDER');`);
       db.pragma('user_version = 6');
     })();
     version = 6;

@@ -220,6 +220,27 @@ describe('checked media validation', () => {
     await expect(validateVideo(input, NaN)).rejects.toThrow(/duration/i);
   });
 
+  it('maps moving video rather than an attached cover stream', async () => {
+    const cover = path.join(dir, 'cover.png');
+    const input = path.join(dir, 'cover-first.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=red:s=64x64', '-frames:v', '1', cover]);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', cover, '-f', 'lavfi', '-i', 'color=blue:s=64x64:r=10',
+      '-f', 'lavfi', '-i', 'sine=frequency=440', '-map', '0:v', '-map', '1:v', '-map', '2:a', '-t', '1',
+      '-c:v:0', 'png', '-disposition:v:0', 'attached_pic', '-c:v:1', 'libx264', '-c:a', 'aac', input]);
+    const probe = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries',
+      'stream=codec_type:stream_disposition=attached_pic', '-of', 'json', input], { encoding: 'utf8' }));
+    expect(probe.streams.some((stream: { disposition?: { attached_pic?: number } }) => stream.disposition?.attached_pic === 1)).toBe(true);
+    const binary = execFileSync('which', ['ffmpeg'], { encoding: 'utf8' }).trim();
+    const wrapper = path.join(dir, 'ffmpeg');
+    const log = path.join(dir, 'ffmpeg-args');
+    await fs.writeFile(wrapper, `#!/bin/sh\nprintf '%s\\n' "$@" > "${log}"\nexec "${binary}" "$@"\n`, { mode: 0o755 });
+    const previous = process.env.PATH;
+    process.env.PATH = `${dir}:${previous}`;
+    try { await validateVideo(input); } finally { process.env.PATH = previous; }
+    const args = (await fs.readFile(log, 'utf8')).split('\n');
+    expect(args[args.indexOf('-map') + 1]).toBe('0:V:0');
+  });
+
   it('rejects a corrupt video payload even when FFprobe can read the container', async () => {
     const input = media('corrupt-payload.mp4', 'both');
     const bytes = await fs.readFile(input);

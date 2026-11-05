@@ -22,7 +22,7 @@ async function validate(filePath: string, video: boolean): Promise<MediaMetadata
   }
   const duration = Number(probe.format?.duration);
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('Media duration must be positive');
-  const maps = video ? ['-map', '0:v:0', '-map', '0:a:0'] : ['-map', '0:a:0'];
+  const maps = video ? ['-map', '0:V:0', '-map', '0:a:0'] : ['-map', '0:a:0'];
   const decoded = await execute('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode',
     '-i', input, ...maps, '-progress', 'pipe:1', '-stats_period', '60', '-nostats', '-f', 'null', '-'],
   { maxBuffer: 4 * 1024 * 1024 });
