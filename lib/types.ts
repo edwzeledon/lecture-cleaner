@@ -2,6 +2,7 @@
 
 export type JobStage =
   | 'UPLOADED'
+  | 'QUEUED'
   | 'PARSING_INPUTS'
   | 'SCRIPT_GENERATION'
   | 'AUDIO_SYNTHESIS'
@@ -77,6 +78,9 @@ export interface Job {
   errorMessage?: string;
   errorStage?: string;
   retryCount: number;
+  queueGeneration: number;
+  runToken?: string;
+  leaseUntilMs?: number;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;

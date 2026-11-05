@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 export function getDatabasePath(): string {
   return process.env.DB_PATH || path.join(process.cwd(), 'data', 'lecture-cleaner.db');
@@ -30,9 +30,18 @@ export function initializeDatabase(): Database.Database {
       // schema v5 hop (shipped in product v6): agent-chosen length target. No data rewrite.
       db.exec(`ALTER TABLE jobs ADD COLUMN target_words INTEGER;`);
       db.exec(`ALTER TABLE jobs ADD COLUMN target_rationale TEXT;`);
-      db.pragma(`user_version = ${SCHEMA_VERSION}`);
+      db.pragma('user_version = 5');
     })();
-    version = SCHEMA_VERSION;
+    version = 5;
+  }
+  if (existed && version === 5) {
+    db.transaction(() => {
+      db.exec(`ALTER TABLE jobs ADD COLUMN queue_generation INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE jobs ADD COLUMN run_token TEXT;
+        ALTER TABLE jobs ADD COLUMN lease_until_ms INTEGER;`);
+      db.pragma('user_version = 6');
+    })();
+    version = 6;
   }
   if (existed && version !== SCHEMA_VERSION) {
     db.close();
@@ -67,6 +76,9 @@ export function initializeDatabase(): Database.Database {
       error_message TEXT,
       error_stage TEXT,
       retry_count INTEGER NOT NULL DEFAULT 0,
+      queue_generation INTEGER NOT NULL DEFAULT 0,
+      run_token TEXT,
+      lease_until_ms INTEGER,
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       completed_at DATETIME
