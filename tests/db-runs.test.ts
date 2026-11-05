@@ -143,7 +143,7 @@ describe('durable dispatch and ownership', () => {
     old.close();
     const migrated = db.initializeDatabase();
     try {
-      expect(migrated.pragma('user_version', { simple: true })).toBe(6);
+      expect(migrated.pragma('user_version', { simple: true })).toBe(7);
       expect(migrated.prepare('SELECT status, output_path, queue_generation, run_token, lease_until_ms FROM jobs WHERE id=?').get('done'))
         .toEqual({ status: 'COMPLETED', output_path: '/output/video.mp4', queue_generation: 0, run_token: null, lease_until_ms: null });
       expect(migrated.prepare('SELECT status FROM jobs WHERE id=?').get('active')).toEqual({ status: 'SCRIPT_GENERATION' });

@@ -2,7 +2,29 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
+
+const SELECTED_ARTIFACT_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS selected_artifacts (
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    logical_key TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('available', 'unavailable')),
+    file_path TEXT,
+    sha256 TEXT,
+    size INTEGER,
+    fingerprint TEXT NOT NULL,
+    producer_token TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    duration REAL,
+    warning TEXT,
+    PRIMARY KEY (job_id, logical_key),
+    CHECK ((outcome = 'available' AND file_path IS NOT NULL AND sha256 IS NOT NULL
+      AND size IS NOT NULL AND size > 0)
+      OR (outcome = 'unavailable' AND logical_key = 'quiz' AND file_path IS NULL
+        AND sha256 IS NULL AND size IS NULL AND warning IS NOT NULL)),
+    CHECK (duration IS NULL OR duration > 0)
+  );
+`;
 
 export function getDatabasePath(): string {
   return process.env.DB_PATH || path.join(process.cwd(), 'data', 'lecture-cleaner.db');
@@ -42,6 +64,13 @@ export function initializeDatabase(): Database.Database {
       db.pragma('user_version = 6');
     })();
     version = 6;
+  }
+  if (existed && version === 6) {
+    db.transaction(() => {
+      db.exec(SELECTED_ARTIFACT_SCHEMA);
+      db.pragma('user_version = 7');
+    })();
+    version = 7;
   }
   if (existed && version !== SCHEMA_VERSION) {
     db.close();
@@ -114,6 +143,7 @@ export function initializeDatabase(): Database.Database {
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS idx_artifacts_job_id ON artifacts(job_id);
+    ${SELECTED_ARTIFACT_SCHEMA}
   `);
 
   db.pragma(`user_version = ${SCHEMA_VERSION}`);

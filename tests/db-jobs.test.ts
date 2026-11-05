@@ -73,7 +73,7 @@ describe('v3 → v5 schema migration', () => {
     process.env.DB_PATH = dbPath;
     try {
       const db = initializeDatabase();
-      expect(db.pragma('user_version', { simple: true })).toBe(6);
+      expect(db.pragma('user_version', { simple: true })).toBe(7);
       const row = db
         .prepare('SELECT mode, warnings, target_words, target_rationale FROM jobs WHERE id = ?')
         .get('old-job') as { mode: string; warnings: string | null; target_words: number | null; target_rationale: string | null };
@@ -116,7 +116,7 @@ describe('v4 → v5 schema migration', () => {
     process.env.DB_PATH = dbPath;
     try {
       const db = initializeDatabase();
-      expect(db.pragma('user_version', { simple: true })).toBe(6);
+      expect(db.pragma('user_version', { simple: true })).toBe(7);
       const row = db.prepare('SELECT mode, target_words FROM jobs WHERE id = ?').get('v4-job') as {
         mode: string; target_words: number | null;
       };
