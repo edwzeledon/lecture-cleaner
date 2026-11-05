@@ -39,7 +39,8 @@ export async function getSelectedArtifact(
 
 /** Producer must finish and close the temporary file before calling. Never write the returned path. */
 export async function publishArtifact(
-  run: Run, key: string, temporaryPath: string, fingerprint: string, validate: ArtifactValidator
+  run: Run, key: string, temporaryPath: string, fingerprint: string, validate: ArtifactValidator,
+  options: { afterRename?: (filePath: string) => Promise<void> } = {},
 ): Promise<SelectedArtifact | 'lost-ownership'> {
   const stat = await fs.lstat(temporaryPath);
   if (!stat.isFile() || stat.size === 0) throw new Error('Artifact must be a nonempty regular file');
@@ -51,6 +52,7 @@ export async function publishArtifact(
     `.artifact-g${run.generation}-${artifactFingerprint([run.token]).slice(0, 16)}-`));
   const filePath = path.join(attempt, `artifact${path.extname(temporaryPath)}`);
   await fs.rename(temporaryPath, filePath);
+  await options.afterRename?.(filePath);
   const selected: SelectedArtifact = { jobId: run.jobId, logicalKey: key, outcome: 'available',
     filePath, sha256, size: stat.size, fingerprint, producerToken: run.token, generation: run.generation,
     ...(metadata?.duration === undefined ? {} : { duration: metadata.duration }) };

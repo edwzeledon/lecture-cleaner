@@ -8,8 +8,8 @@ import net from 'net';
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until<T>(fn: () => Promise<T | false>, timeout = 60_000): Promise<T> {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) { try { const value = await fn(); if (value) return value; } catch { /* retry */ } await pause(250); }
+  // Worker and Redis cannot recover while the host is asleep.
+  for (let elapsed = 0; elapsed < timeout; elapsed += 250) { try { const value = await fn(); if (value) return value; } catch { /* retry */ } await pause(250); }
   throw new Error('Timed out waiting for recovery condition');
 }
 async function freePort(): Promise<number> {

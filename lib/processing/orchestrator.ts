@@ -242,7 +242,7 @@ export class ProcessingOrchestrator {
       await this.deps.checkpoint?.(key, file);
       run.signal?.throwIfAborted();
       return metadata;
-    });
+    }, { afterRename: this.deps.checkpoint && (file => this.deps.checkpoint!(`renamed:${key}`, file)) });
     if (result === 'lost-ownership') throw new Error('Run lost ownership');
     if (result.outcome !== 'available') throw new Error(`Artifact ${key} unavailable`);
     return result;
@@ -556,6 +556,7 @@ export class ProcessingOrchestrator {
       if (thumb.outcome !== 'available') throw new Error('Selected thumbnail unavailable');
       const thumbName = `scene-${String(i).padStart(3, '0')}.png`;
       fs.copyFileSync(thumb.filePath, path.join(temporaryPackage, 'thumbs', thumbName));
+      await this.deps.checkpoint?.(`package_thumb/${i}`, path.join(temporaryPackage, 'thumbs', thumbName));
       manifestScenes.push({ index: i, start: t, end: t + duration, sectionTitle: scene.sectionTitle ?? '',
         title: label, narration: scene.narration, thumbUrl: `/outputs/${jobId}/${packageId}/thumbs/${thumbName}`,
         ...(scene.kind === 'analogy' ? { kind: 'analogy' as const } : {}) });
@@ -572,8 +573,10 @@ export class ProcessingOrchestrator {
     const finalVideo = path.join(temporaryPackage, 'condensed_lecture.mp4');
     await addChapters(joined, metadata, finalVideo);
     await validateVideo(finalVideo, t);
+    await this.deps.checkpoint?.('package_video', finalVideo);
     const manifest: SceneManifest = { version: 1, jobId, duration: t, scenes: manifestScenes };
     fs.writeFileSync(path.join(temporaryPackage, 'scenes.json'), JSON.stringify(manifest, null, 2));
+    await this.deps.checkpoint?.('package_manifest', path.join(temporaryPackage, 'scenes.json'));
     const members = [ { key: 'final_video', name: 'condensed_lecture.mp4' }, { key: 'scenes_manifest', name: 'scenes.json' },
       ...manifestScenes.map(scene => ({ key: `output_thumb/${scene.index}`, name: `thumbs/scene-${String(scene.index).padStart(3, '0')}.png` })) ];
     const quizSelection = readArtifactSelection(jobId, 'quiz');

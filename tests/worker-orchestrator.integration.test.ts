@@ -9,8 +9,9 @@ import Database from 'better-sqlite3';
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until<T>(fn: () => Promise<T | false>, timeout = 60_000): Promise<T> {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) { try { const value = await fn(); if (value) return value; } catch { /* retry */ } await pause(250); }
+  // Count scheduled polls rather than wall time: a sleeping laptop suspends both
+  // the worker and Redis, so time asleep must not consume recovery's budget.
+  for (let elapsed = 0; elapsed < timeout; elapsed += 250) { try { const value = await fn(); if (value) return value; } catch { /* retry */ } await pause(250); }
   throw new Error('Timed out waiting for orchestrator checkpoint');
 }
 async function freePort(): Promise<number> {
@@ -53,7 +54,7 @@ test('real orchestrator checkpoints preserve selected inputs across process cras
     const { closeDatabase, getDatabase } = await import('../lib/db/client');
     closeDb = closeDatabase;
     const { markInputsReady, claimRun, releaseRun } = await import('../lib/db/job-runs');
-    const { enqueueDispatch } = await import('../lib/queue/dispatch');
+    const { enqueueDispatch, queueJobId } = await import('../lib/queue/dispatch');
     const { createLectureQueue } = await import('../lib/queue/queue');
     const { LECTURE_QUEUE_NAME, workerConnectionOptions } = await import('../lib/queue/queue');
     const { readArtifactSelection, selectArtifact } = await import('../lib/db/artifacts');
@@ -85,7 +86,7 @@ test('real orchestrator checkpoints preserve selected inputs across process cras
     try { expect(() => competingDb.prepare('UPDATE jobs SET progress=progress').run()).toThrow(); }
     finally { getDatabase().exec('ROLLBACK'); competingDb.close(); }
     expect((await fs.readFile(path.join(root, 'sqlite-busy'), 'utf8')).trim()).toBe('run');
-    const cases = process.env.RECOVERY_CASES === 'none' ? [] : process.env.RECOVERY_CASES?.split(',') ?? ['generated_slide_0', 'script', 'quiz', 'slide/1', 'audio/0', 'clip/0', 'thumb/0', 'final_package'];
+    const cases = process.env.RECOVERY_CASES === 'none' ? [] : process.env.RECOVERY_CASES?.split(',') ?? ['generated_slide_0', 'script', 'quiz', 'slide/1', 'audio/0', 'clip/0', 'thumb/0', 'final_package', 'renamed:quiz', 'package_thumb/0', 'package_video', 'package_manifest'];
     for (const key of cases) {
       const stallsBefore = stalls;
       const busyBefore = (await fs.readFile(path.join(root, 'sqlite-busy'), 'utf8').catch(() => '')).split('\n').filter(Boolean).length;
@@ -101,7 +102,11 @@ test('real orchestrator checkpoints preserve selected inputs across process cras
       expect(checkpoint.key).toBe(key);
       expect((await fs.stat(checkpoint.file)).size).toBeGreaterThan(0);
       if (key === 'slide/1') expect(await fs.readFile(checkpoint.file)).toEqual(await fs.readFile(path.join(root, 'fixture.png')));
-      expect(readArtifactSelection(jobId, key === 'final_package' ? 'final_video' : key)).toBeNull();
+      const selectedKey = key.startsWith('renamed:') ? key.slice('renamed:'.length)
+        : key.startsWith('package_') || key === 'final_package' ? 'final_video' : key;
+      expect(readArtifactSelection(jobId, selectedKey)).toBeNull();
+      const orphanHash = key.startsWith('renamed:') || key.startsWith('package_') ? await hashFile(checkpoint.file) : undefined;
+      if (key.startsWith('renamed:')) expect(checkpoint.file).toContain('.artifact-g');
       const before = getDatabase().prepare('SELECT logical_key, file_path, sha256 FROM selected_artifacts WHERE job_id=? AND outcome=?').all(jobId, 'available') as { logical_key: string; file_path: string; sha256: string }[];
       const sizesBefore = Number(execFileSync('du', ['-sk', path.join(env.JOBS_DATA_DIR, jobId), path.join(env.OUTPUTS_DIR, jobId)], { encoding: 'utf8' }).trim().split('\n').reduce((sum, line) => sum + Number(line.split(/\s/)[0]), 0)) * 1024;
       const api = `http://127.0.0.1:${webPort}/api/jobs/${jobId}`;
@@ -111,10 +116,28 @@ test('real orchestrator checkpoints preserve selected inputs across process cras
       await stop(worker);
       await fs.rm(path.join(root, 'checkpoint-target'));
       worker = start();
-      const complete = await until(async () => { const state = getJob(jobId); if (state?.status === 'FAILED') throw new Error(`job failed: ${state.errorMessage}`); return state?.status === 'COMPLETED' && state; }, 180_000);
+      let complete;
+      try {
+        complete = await until(async () => { const state = getJob(jobId); return state && ['COMPLETED', 'FAILED'].includes(state.status) ? state : false; }, 180_000);
+      } catch (error) {
+        const diagnosticQueue = createLectureQueue(env.REDIS_URL);
+        try {
+          const record = await diagnosticQueue.getJob(queueJobId(dispatch));
+          const claims = await fs.readFile(path.join(root, 'claims.jsonl'), 'utf8').catch(() => '');
+          throw new Error(`recovery timeout for ${key}; sqlite=${JSON.stringify(getJob(jobId))}; queue=${record ? await record.getState() : 'missing'}; attemptsMade=${record?.attemptsMade}; stalledCounter=${record?.stalledCounter}; failedReason=${record?.failedReason}; workerExit=${worker?.exitCode}/${worker?.signalCode}; workerPid=${worker?.pid}; now=${Date.now()}; claims=${claims}`, { cause: error });
+        } finally { await diagnosticQueue.close(); }
+      }
+      if (complete.status === 'FAILED') throw new Error(`job failed at ${key}: ${complete.errorMessage}`);
       expect(complete.status).toBe('COMPLETED');
       const after = await (await fetch(api)).json();
       expect(after.outputUrl).toBeTruthy();
+      if (orphanHash) {
+        expect(await hashFile(checkpoint.file)).toBe(orphanHash);
+        const selected = readArtifactSelection(jobId, selectedKey);
+        expect(selected?.outcome).toBe('available');
+        if (selected?.outcome !== 'available') throw new Error('missing authoritative selection');
+        expect(selected.filePath).not.toBe(checkpoint.file);
+      }
       for (const selected of before) {
         const current = readArtifactSelection(jobId, selected.logical_key);
         expect(current?.outcome).toBe('available');

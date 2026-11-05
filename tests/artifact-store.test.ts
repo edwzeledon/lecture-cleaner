@@ -46,6 +46,23 @@ afterEach(async () => {
 });
 
 describe('immutable artifact selection', () => {
+  it('exposes the renamed orphan before selecting it, with ownership rechecked afterward', async () => {
+    let renamed = '';
+    const input = await temporary();
+    const result = await publishArtifact(run, 'script', input, fingerprint, validateText, {
+      afterRename: async file => {
+        renamed = file;
+        expect(await fs.readFile(file, 'utf8')).toBe('valid artifact');
+        await expect(fs.stat(input)).rejects.toThrow();
+        expect(db.readArtifactSelection(run.jobId, 'script')).toBeNull();
+        vi.spyOn(Date, 'now').mockReturnValue(now + 90_000);
+      },
+    });
+    expect(result).toBe('lost-ownership');
+    expect(renamed).not.toBe('');
+    expect(await fs.readFile(renamed, 'utf8')).toBe('valid artifact');
+    expect(db.readArtifactSelection(run.jobId, 'script')).toBeNull();
+  });
   it('validates and renames a closed temporary file, persisting metadata and an audit entry', async () => {
     const input = await temporary();
     const selected = await publishArtifact(run, 'script', input, fingerprint, validateText);

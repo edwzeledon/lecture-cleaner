@@ -43,7 +43,10 @@ async function main() {
   observeSqliteBusy(path.join(root, 'sqlite-busy'));
   const queue = createLectureQueue();
   const orchestrator = new ProcessingOrchestrator(deps);
-  const runtime = await createLectureWorker({ queue, processor: run => orchestrator.processRun(run) });
+  const runtime = await createLectureWorker({ queue, processor: async run => {
+    await fs.appendFile(path.join(root, 'claims.jsonl'), `${JSON.stringify({ jobId: run.jobId, token: run.token, pid: process.pid, at: Date.now() })}\n`);
+    await orchestrator.processRun(run);
+  } });
   await fs.writeFile(path.join(root, 'worker-ready'), String(process.pid));
   const stop = async () => { await runtime.close(); await queue.close(); closeDatabase(); };
   process.once('SIGTERM', () => { void stop(); });
