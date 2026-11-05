@@ -110,12 +110,15 @@ describe('live reconciliation', () => {
     const dispatch = queued();
     let brokerRecovered = false;
     let closed = 0;
+    const instances: MemoryQueue[] = [];
     const retained = createRecoverableQueue(() => {
       const failsInitialization = !brokerRecovered;
-      return Object.assign(new MemoryQueue(), {
+      const instance = Object.assign(new MemoryQueue(), {
         waitUntilReady: async () => { if (failsInitialization) throw new Error('INFO failed'); },
         close: async () => { closed++; },
       });
+      instances.push(instance);
+      return instance;
     });
     const loop = startReconciliation(retained);
     await loop.ready;
@@ -124,6 +127,8 @@ describe('live reconciliation', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(db.getJob(dispatch.jobId)?.status).toBe('QUEUED');
     expect(await enqueueDispatch(dispatch, retained)).toBe('present');
+    await prepareQueueForWorkers(retained);
+    expect(instances[1].globalConcurrency).toBe(1);
     await loop.stop();
     await retained.close();
     expect(closed).toBe(2);

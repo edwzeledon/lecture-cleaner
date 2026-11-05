@@ -87,8 +87,9 @@ export function getLectureQueue(): Queue<Dispatch> {
   return producerQueue ??= createLectureQueue();
 }
 /** Await this before constructing/running any Worker. */
-export async function prepareQueueForWorkers(queue: Pick<DispatchQueue, 'setGlobalConcurrency'>): Promise<void> {
-  await queue.setGlobalConcurrency(1);
+export async function prepareQueueForWorkers(queue: DispatchQueue): Promise<void> {
+  const broker = await waitForBroker(queue);
+  await broker.setGlobalConcurrency(1);
 }
 
 /** Bound initial connection waits without allowing a timed-out add to execute later. */
