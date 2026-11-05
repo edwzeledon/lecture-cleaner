@@ -12,7 +12,7 @@ const script = { scenes: [
   { sectionTitle: 'Overview', slideTitle: 'Overview', slideBullets: ['Sorting'], narration: 'This review covers sorting.' },
   { sectionTitle: 'Merge sort', originalSlide: 2, narration: 'This diagram shows merging.' },
   { sectionTitle: 'Key takeaways', slideTitle: 'Takeaways', slideBullets: ['Compare'], narration: 'Remember the key idea.' },
-], qa: [] };
+], qa: [{ question: 'What does merging do?', answer: 'It combines sorted halves.', timestamp: 1 }] };
 const deps = {
   generator: {
     async generateJson() { throw new Error('unexpected text generation'); },

@@ -86,13 +86,14 @@ test('real orchestrator checkpoints preserve selected inputs across process cras
     try { expect(() => competingDb.prepare('UPDATE jobs SET progress=progress').run()).toThrow(); }
     finally { getDatabase().exec('ROLLBACK'); competingDb.close(); }
     expect((await fs.readFile(path.join(root, 'sqlite-busy'), 'utf8')).trim()).toBe('run');
-    const cases = process.env.RECOVERY_CASES === 'none' ? [] : process.env.RECOVERY_CASES?.split(',') ?? ['generated_slide_0', 'script', 'quiz', 'slide/1', 'audio/0', 'clip/0', 'thumb/0', 'final_package', 'renamed:quiz', 'package_thumb/0', 'package_video', 'package_manifest'];
+    const cases = process.env.RECOVERY_CASES === 'none' ? [] : process.env.RECOVERY_CASES?.split(',') ?? ['generated_slide_0', 'script', 'quiz', 'slide/1', 'audio/0', 'clip/0', 'thumb/0', 'final_package', 'renamed:quiz', 'package_thumb/0', 'package_video', 'package_manifest', 'package_quiz', 'package_qa_digest'];
     for (const key of cases) {
       const stallsBefore = stalls;
       const busyBefore = (await fs.readFile(path.join(root, 'sqlite-busy'), 'utf8').catch(() => '')).split('\n').filter(Boolean).length;
-      const jobId = await orch.prepareJob({ slides: { name: 'fixture.pdf', content: await fs.readFile(path.join(root, 'fixture.pdf')) }, lectureContext: {} });
+      const jobId = await orch.prepareJob({ slides: { name: 'fixture.pdf', content: await fs.readFile(path.join(root, 'fixture.pdf')) },
+        ...(key === 'package_qa_digest' ? { transcript: { name: 'fixture.vtt', content: Buffer.from('WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nProfessor: This is a lesson.\n') } } : {}), lectureContext: {} });
       const job = getJob(jobId)!;
-      const dispatch = markInputsReady(jobId, { slidesPath: job.slidesPath });
+      const dispatch = markInputsReady(jobId, { slidesPath: job.slidesPath, transcriptPath: job.transcriptPath });
       await fs.writeFile(path.join(root, 'checkpoint-target'), key);
       await fs.rm(path.join(root, 'checkpoint-reached'), { force: true });
       const queue = createLectureQueue(env.REDIS_URL);
@@ -105,13 +106,15 @@ test('real orchestrator checkpoints preserve selected inputs across process cras
       const selectedKey = key.startsWith('renamed:') ? key.slice('renamed:'.length)
         : key.startsWith('package_') || key === 'final_package' ? 'final_video' : key;
       expect(readArtifactSelection(jobId, selectedKey)).toBeNull();
+      if (key === 'package_quiz') expect(readArtifactSelection(jobId, 'output_quiz')).toBeNull();
+      if (key === 'package_qa_digest') expect(readArtifactSelection(jobId, 'qa_digest')).toBeNull();
       const orphanHash = key.startsWith('renamed:') || key.startsWith('package_') ? await hashFile(checkpoint.file) : undefined;
       if (key.startsWith('renamed:')) expect(checkpoint.file).toContain('.artifact-g');
       const before = getDatabase().prepare('SELECT logical_key, file_path, sha256 FROM selected_artifacts WHERE job_id=? AND outcome=?').all(jobId, 'available') as { logical_key: string; file_path: string; sha256: string }[];
       const sizesBefore = Number(execFileSync('du', ['-sk', path.join(env.JOBS_DATA_DIR, jobId), path.join(env.OUTPUTS_DIR, jobId)], { encoding: 'utf8' }).trim().split('\n').reduce((sum, line) => sum + Number(line.split(/\s/)[0]), 0)) * 1024;
       const api = `http://127.0.0.1:${webPort}/api/jobs/${jobId}`;
       const partial = await until(async () => { const response = await fetch(api); return response.ok ? response.json() : false; });
-      expect(partial.outputUrl).toBeNull();
+      expect([partial.outputUrl, partial.qaDigestUrl, partial.scenesUrl, partial.quizUrl]).toEqual([null, null, null, null]);
       const crash = Date.now();
       await stop(worker);
       await fs.rm(path.join(root, 'checkpoint-target'));
@@ -131,6 +134,23 @@ test('real orchestrator checkpoints preserve selected inputs across process cras
       expect(complete.status).toBe('COMPLETED');
       const after = await (await fetch(api)).json();
       expect(after.outputUrl).toBeTruthy();
+      if (key === 'package_quiz' || key === 'package_qa_digest') {
+        const video = readArtifactSelection(jobId, 'final_video');
+        const quiz = readArtifactSelection(jobId, 'output_quiz');
+        expect(video?.outcome).toBe('available');
+        expect(quiz?.outcome).toBe('available');
+        if (video?.outcome !== 'available' || quiz?.outcome !== 'available') throw new Error('missing package selection');
+        expect(path.dirname(quiz.filePath)).toBe(path.dirname(video.filePath));
+        if (key === 'package_quiz') expect(quiz.filePath).not.toBe(checkpoint.file);
+        if (key === 'package_qa_digest') {
+          const digest = readArtifactSelection(jobId, 'qa_digest');
+          expect(digest?.outcome).toBe('available');
+          if (digest?.outcome !== 'available') throw new Error('missing digest selection');
+          expect(path.dirname(digest.filePath)).toBe(path.dirname(video.filePath));
+          expect(digest.filePath).not.toBe(checkpoint.file);
+          expect(after.qaDigestUrl).toBeTruthy();
+        }
+      }
       if (orphanHash) {
         expect(await hashFile(checkpoint.file)).toBe(orphanHash);
         const selected = readArtifactSelection(jobId, selectedKey);

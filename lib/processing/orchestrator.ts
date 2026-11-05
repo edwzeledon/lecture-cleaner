@@ -585,10 +585,12 @@ export class ProcessingOrchestrator {
     if (!quiz) throw new Error('Selected quiz unavailable');
     if (quiz.outcome === 'available') {
       fs.copyFileSync(quiz.filePath, path.join(temporaryPackage, 'quiz.json'));
+      await this.deps.checkpoint?.('package_quiz', path.join(temporaryPackage, 'quiz.json'));
       members.push({ key: 'output_quiz', name: 'quiz.json' });
     }
     if (script.qa.length) {
       fs.writeFileSync(path.join(temporaryPackage, 'qa_digest.md'), this.buildQaDigest(job, script));
+      await this.deps.checkpoint?.('package_qa_digest', path.join(temporaryPackage, 'qa_digest.md'));
       members.push({ key: 'qa_digest', name: 'qa_digest.md' });
     }
     // Rename the closed, validated package before selection. A crash leaves an unselected orphan.
