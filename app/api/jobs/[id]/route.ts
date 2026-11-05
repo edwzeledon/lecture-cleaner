@@ -3,21 +3,23 @@ import fs from 'fs';
 import path from 'path';
 import { getJob, deleteJob, toPublicJob } from '@/lib/db';
 import { getOrchestrator } from '@/lib/processing';
+import { outputUrl, outputPackageDir } from '@/lib/processing/output-paths';
 import { jobsDataDir, outputsDir } from '@/lib/paths';
 
 function jobResponse(id: string) {
   const job = getJob(id);
   if (!job) return null;
   const done = job.status === 'COMPLETED';
+  const packageDir = outputPackageDir(job);
   return {
     job: toPublicJob(job),
-    outputUrl: done && job.outputPath ? `/outputs/${job.id}/condensed_lecture.mp4` : null,
-    qaDigestUrl: done && job.qaDigestPath ? `/outputs/${job.id}/qa_digest.md` : null,
-    scenesUrl: done && fs.existsSync(path.join(outputsDir(), job.id, 'scenes.json'))
-      ? `/outputs/${job.id}/scenes.json`
+    outputUrl: done && job.outputPath ? outputUrl(job.outputPath) : null,
+    qaDigestUrl: done && job.qaDigestPath ? outputUrl(job.qaDigestPath) : null,
+    scenesUrl: done && fs.existsSync(path.join(packageDir, 'scenes.json'))
+      ? outputUrl(path.join(packageDir, 'scenes.json'))
       : null,
-    quizUrl: done && fs.existsSync(path.join(outputsDir(), job.id, 'quiz.json'))
-      ? `/outputs/${job.id}/quiz.json`
+    quizUrl: done && fs.existsSync(path.join(packageDir, 'quiz.json'))
+      ? outputUrl(path.join(packageDir, 'quiz.json'))
       : null,
   };
 }

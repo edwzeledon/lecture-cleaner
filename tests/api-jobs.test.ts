@@ -277,7 +277,7 @@ describe('GET /api/jobs list with thumbUrl and limit', () => {
     const res = await GET(new NextRequest('http://localhost/api/jobs'));
     expect(res.status).toBe(200);
     const body = await res.json();
-    const job = body.jobs.find((j: any) => j.id === created.jobId);
+    const job = body.jobs.find((j: { id: string }) => j.id === created.jobId);
     expect(job).toBeDefined();
     expect(job.thumbUrl).toBeNull();
   });
@@ -304,7 +304,7 @@ describe('GET /api/jobs list with thumbUrl and limit', () => {
     const res = await GET(new NextRequest('http://localhost/api/jobs'));
     expect(res.status).toBe(200);
     const body = await res.json();
-    const job = body.jobs.find((j: any) => j.id === jobId);
+    const job = body.jobs.find((j: { id: string }) => j.id === jobId);
     expect(job).toBeDefined();
     expect(job.thumbUrl).toBe(`/outputs/${jobId}/thumbs/scene-000.png`);
   });
@@ -324,7 +324,7 @@ describe('GET /api/jobs list with thumbUrl and limit', () => {
     const res = await GET(new NextRequest('http://localhost/api/jobs'));
     expect(res.status).toBe(200);
     const body = await res.json();
-    const job = body.jobs.find((j: any) => j.id === jobId);
+    const job = body.jobs.find((j: { id: string }) => j.id === jobId);
     expect(job).toBeDefined();
     expect(job.thumbUrl).toBeNull();
   });
@@ -420,5 +420,29 @@ describe('DELETE /api/jobs/[id] file deletion ordering', () => {
     // Verify both directories are gone
     expect(fs.existsSync(jobDataDir)).toBe(false);
     expect(fs.existsSync(jobOutputDir)).toBe(false);
+  });
+});
+
+describe('versioned completed output URLs', () => {
+  it('serves package URLs and list thumbnails from the completed output directory', async () => {
+    const path = await import('path');
+    const { createJob, completeJob } = await import('@/lib/db');
+    const { outputsDir } = await import('@/lib/paths');
+    const { GET } = await import('@/app/api/jobs/route');
+    const job = createJob('versioned.pdf', {});
+    const output = path.join(outputsDir(), job.id, 'g1-package');
+    fs.mkdirSync(path.join(output, 'thumbs'), { recursive: true });
+    for (const name of ['condensed_lecture.mp4', 'scenes.json', 'quiz.json', 'qa_digest.md', 'thumbs/scene-000.png']) {
+      fs.writeFileSync(path.join(output, name), 'fixture');
+    }
+    completeJob(job.id, path.join(output, 'condensed_lecture.mp4'), path.join(output, 'qa_digest.md'), 3);
+    const response = await getJobRoute(new NextRequest(`http://localhost/api/jobs/${job.id}`), params(job.id));
+    const body = await response.json();
+    expect(body.outputUrl).toBe(`/outputs/${job.id}/g1-package/condensed_lecture.mp4`);
+    expect(body.scenesUrl).toBe(`/outputs/${job.id}/g1-package/scenes.json`);
+    expect(body.quizUrl).toBe(`/outputs/${job.id}/g1-package/quiz.json`);
+    expect(body.qaDigestUrl).toBe(`/outputs/${job.id}/g1-package/qa_digest.md`);
+    const listing = await (await GET(new NextRequest('http://localhost/api/jobs'))).json();
+    expect(listing.jobs.find((j: { id: string }) => j.id === job.id)?.thumbUrl).toBe(`/outputs/${job.id}/g1-package/thumbs/scene-000.png`);
   });
 });

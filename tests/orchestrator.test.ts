@@ -4,7 +4,7 @@ import path from 'path';
 import { execSync } from 'child_process';
 import {
   initializeDatabase, closeDatabase, getJob, getSegmentCount, createSegmentsFromTranscript,
-  safeAll, readArtifactSelection,
+  safeAll, readArtifactSelection, claimRun, markInputsReady, type Run,
 } from '@/lib/db';
 import { ProcessingOrchestrator } from '@/lib/processing';
 import { parseZoomTranscript } from '@/lib/transcript';
@@ -22,12 +22,12 @@ function genSlidePath(jobId: string, index: number): string {
   );
 }
 function analogySlidePath(jobId: string, index: number): string {
-  return path.join(
-    process.env.JOBS_DATA_DIR!, jobId, 'work', 'slides', `analogy-${String(index).padStart(3, '0')}.png`
-  );
+  const selected = readArtifactSelection(jobId, `slide/${index}`);
+  if (selected?.outcome !== 'available') throw new Error(`No selected slide ${index}`);
+  return selected.filePath;
 }
 function outputsPath(jobId: string, ...rest: string[]): string {
-  return path.join(process.env.OUTPUTS_DIR!, jobId, ...rest);
+  return path.join(path.dirname(getJob(jobId)!.outputPath!), ...rest);
 }
 function artifactTypes(jobId: string): string[] {
   return safeAll<{ artifact_type: string }>(
@@ -205,9 +205,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     // no qa audio was synthesized
     expect(fs.existsSync(path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'audio', 'qa.mp3'))).toBe(false);
     // v5: chapters are section-aware and read as a table of contents
-    const chaptersTxt = fs.readFileSync(
-      path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'video', 'chapters.txt'), 'utf-8'
-    );
+    const chaptersTxt = execSync(`ffprobe -v error -show_chapters -of json "${job.outputPath}"`).toString();
     expect(chaptersTxt).toContain('1. Overview — Overview');
     expect(chaptersTxt).toContain('2. Merge sort — Slide 2');
     expect(chaptersTxt).toContain('3. Key takeaways — If you remember nothing else');
@@ -338,10 +336,11 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(manifest.scenes.map((s) => s.narration)).toEqual(
       SCRIPT.scenes.map((s) => s.narration)
     );
+    const version = path.basename(path.dirname(job.outputPath!));
     expect(manifest.scenes.map((s) => s.thumbUrl)).toEqual([
-      `/outputs/${jobId}/thumbs/scene-000.png`,
-      `/outputs/${jobId}/thumbs/scene-001.png`,
-      `/outputs/${jobId}/thumbs/scene-002.png`,
+      `/outputs/${jobId}/${version}/thumbs/scene-000.png`,
+      `/outputs/${jobId}/${version}/thumbs/scene-001.png`,
+      `/outputs/${jobId}/${version}/thumbs/scene-002.png`,
     ]);
 
     for (let i = 0; i < manifest.scenes.length; i++) {
@@ -432,7 +431,7 @@ describe('v11 analogy illustrations (fake image generator)', () => {
       // Analogy scenes never also get a gen- slide.
       expect(fs.existsSync(genSlidePath(jobId, i))).toBe(false);
     }
-    expect(artifactTypes(jobId)).toContain('analogy_images');
+    expect(artifactTypes(jobId)).toContain('slide/1');
 
     const manifest = JSON.parse(
       fs.readFileSync(outputsPath(jobId, 'scenes.json'), 'utf-8')
@@ -497,21 +496,25 @@ describe('v11 analogy illustrations (fake image generator)', () => {
     expect(job.warnings!.some((w) => w.includes('image quota'))).toBe(false);
   }, 180_000);
 
-  it('skips image generation when analogy PNGs already exist', async () => {
-    const images = fakeImages(() => {
-      throw new Error('generateImage must not be called on resume');
-    });
-    const orch = new ProcessingOrchestrator({
-      generator: analogyGenerator(), imageGenerator: images, tts: fakeTts,
-    });
+  it('reuses selected analogy images on a resumed run', async () => {
+    const images = fakeImages();
+    const orch = new ProcessingOrchestrator({ generator: analogyGenerator(), imageGenerator: images, tts: fakeTts });
     const jobId = await orch.prepareJob({ slides: deck(), lectureContext: {} });
-    for (const i of ANALOGY_INDICES) {
-      fs.copyFileSync(fixturePng(), analogySlidePath(jobId, i));
-    }
-    await orch.processJob(jobId);
-
-    expect(getJob(jobId)!.status).toBe('COMPLETED');
-    expect(images.calls()).toBe(0);
+    const dispatch = markInputsReady(jobId, { slidesPath: getJob(jobId)!.slidesPath });
+    const claim = claimRun(jobId, dispatch.generation, 'analogy-test', Date.now());
+    if (claim.status !== 'claimed') throw new Error('Claim failed');
+    const stage = orch as unknown as {
+      runParsing(run: Run): Promise<void>;
+      runScriptGeneration(run: Run): Promise<void>;
+      runAnalogyImages(run: Run): Promise<void>;
+    };
+    await stage.runParsing(claim.run);
+    await stage.runScriptGeneration(claim.run);
+    await stage.runAnalogyImages(claim.run);
+    const selected = ANALOGY_INDICES.map(i => readArtifactSelection(jobId, `slide/${i}`));
+    await stage.runAnalogyImages(claim.run);
+    expect(ANALOGY_INDICES.map(i => readArtifactSelection(jobId, `slide/${i}`))).toEqual(selected);
+    expect(images.calls()).toBe(2);
     expect(getJob(jobId)!.warnings?.some((w) => w.includes('Analogy illustration'))).not.toBe(true);
   }, 180_000);
 });

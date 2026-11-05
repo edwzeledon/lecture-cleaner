@@ -18,7 +18,7 @@ export function artifactFingerprint(parts: readonly (string | Buffer)[]): string
   return hash.digest('hex');
 }
 
-async function hashFile(filePath: string): Promise<string> {
+export async function hashFile(filePath: string): Promise<string> {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(filePath)) hash.update(chunk);
   return hash.digest('hex');

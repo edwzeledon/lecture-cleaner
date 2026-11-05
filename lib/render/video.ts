@@ -16,6 +16,11 @@ function runFFmpeg(args: string[]): Promise<void> {
   });
 }
 
+// Changing encoder behavior requires changing these settings or the revision.
+export const SCENE_RENDER_SETTINGS = { revision: 1, width: 1280, height: 720, fps: 30,
+  videoCodec: 'libx264', preset: 'fast', audioCodec: 'aac', audioBitrate: '160k', sampleRate: 44100, channels: 2 };
+export const THUMBNAIL_WIDTH = 320;
+
 export const SECTION_LEAD_IN_MS = 1500;
 export const SLIDE_LEAD_IN_MS = 500;
 
@@ -40,10 +45,11 @@ export async function renderScene(
   const args = [
     '-loop', '1', '-i', imagePath,
     '-i', audioPath,
-    '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'fast',
-    '-c:a', 'aac', '-b:a', '160k', '-ar', '44100', '-ac', '2',
-    '-pix_fmt', 'yuv420p', '-r', '30',
-    '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:white',
+    '-c:v', SCENE_RENDER_SETTINGS.videoCodec, '-tune', 'stillimage', '-preset', SCENE_RENDER_SETTINGS.preset,
+    '-c:a', SCENE_RENDER_SETTINGS.audioCodec, '-b:a', SCENE_RENDER_SETTINGS.audioBitrate,
+    '-ar', String(SCENE_RENDER_SETTINGS.sampleRate), '-ac', String(SCENE_RENDER_SETTINGS.channels),
+    '-pix_fmt', 'yuv420p', '-r', String(SCENE_RENDER_SETTINGS.fps),
+    '-vf', `scale=${SCENE_RENDER_SETTINGS.width}:${SCENE_RENDER_SETTINGS.height}:force_original_aspect_ratio=decrease,pad=${SCENE_RENDER_SETTINGS.width}:${SCENE_RENDER_SETTINGS.height}:(ow-iw)/2:(oh-ih)/2:white`,
   ];
   if (leadInMs !== 0) {
     args.push('-af', `adelay=${leadInMs}:all=1`);
@@ -101,7 +107,7 @@ export async function validateRender(outputPath: string, expectedDuration: numbe
 }
 
 /** Downscale a slide image to a thumbnail for browser preview. */
-export async function makeThumbnail(imagePath: string, outputPath: string, width = 320): Promise<void> {
+export async function makeThumbnail(imagePath: string, outputPath: string, width = THUMBNAIL_WIDTH): Promise<void> {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   await runFFmpeg([
     '-i', imagePath,

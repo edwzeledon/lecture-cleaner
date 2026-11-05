@@ -1,3 +1,4 @@
+import { selectArtifact, type SelectedArtifact } from './artifacts';
 import { randomUUID } from 'crypto';
 import { Job, JobStage } from '@/lib/types';
 import { getDatabase, safeGet, safeRun } from './client';
@@ -136,5 +137,31 @@ export function replaceRunTranscript(run: Run, segments: import('@/lib/types').T
     const insert = db.prepare('INSERT INTO segments (id, job_id, start_time, end_time, speaker, text, sequence_number) VALUES (?, ?, ?, ?, ?, ?, ?)');
     segments.forEach((s, i) => insert.run(s.id || randomUUID(), run.jobId, s.start, s.end, s.speaker ?? null, s.text, i));
     db.prepare('UPDATE jobs SET original_duration=? WHERE id=?').run(segments[segments.length - 1].end, run.jobId);
+  });
+}
+
+export interface OutputPackage {
+  artifacts: Extract<SelectedArtifact, { outcome: 'available' }>[];
+  duration: number;
+}
+
+/** Select every package member and terminal state in one live-owner transaction. */
+export function completeRun(run: Run, output: OutputPackage): boolean {
+  return withRunOwnership(run, () => {
+    const video = output.artifacts.find(a => a.logicalKey === 'final_video');
+    const scenes = output.artifacts.find(a => a.logicalKey === 'scenes_manifest');
+    if (!video || !scenes || !Number.isFinite(output.duration) || output.duration <= 0) {
+      throw new Error('Incomplete output package');
+    }
+    for (const artifact of output.artifacts) {
+      if (!selectArtifact(run, artifact)) throw new Error('Run lost ownership');
+    }
+    safeRun(`UPDATE jobs SET status='COMPLETED', progress=100, current_step='Done',
+      output_path=@out, qa_digest_path=@qa, output_duration=@duration,
+      run_token=NULL, lease_until_ms=NULL, error_message=NULL, error_stage=NULL,
+      completed_at=CURRENT_TIMESTAMP WHERE id=@jobId`, {
+      jobId: run.jobId, out: video.filePath,
+      qa: output.artifacts.find(a => a.logicalKey === 'qa_digest')?.filePath ?? null, duration: output.duration,
+    });
   });
 }

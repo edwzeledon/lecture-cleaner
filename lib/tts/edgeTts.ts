@@ -11,6 +11,8 @@ export class EdgeTtsEngine implements TtsEngine {
 
   constructor(private voice: string = EDGE_TTS_VOICE) {}
 
+  get cacheKey(): string { return JSON.stringify(['edge-tts-v1', this.voice]); }
+
   buildArgs(textFile: string, outputPath: string): string[] {
     return ['-m', 'edge_tts', '--voice', this.voice, '--file', textFile, '--write-media', outputPath];
   }

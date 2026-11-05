@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { getAllJobs, toPublicJob } from '@/lib/db';
 import { getOrchestrator } from '@/lib/processing';
-import { outputsDir } from '@/lib/paths';
+import { outputUrl, outputPackageDir } from '@/lib/processing/output-paths';
 import { AudienceLevel, JobStage, ReviewMode } from '@/lib/types';
 
 const LIST_LIMIT = 12;
@@ -17,8 +17,8 @@ export async function GET(request: NextRequest) {
     const jobs = allJobs.slice(0, LIST_LIMIT).map(job => {
       const publicJob = toPublicJob(job);
       const done = job.status === 'COMPLETED';
-      const thumbUrl = done && fs.existsSync(path.join(outputsDir(), job.id, 'thumbs', 'scene-000.png'))
-        ? `/outputs/${job.id}/thumbs/scene-000.png`
+      const thumbUrl = done && fs.existsSync(path.join(outputPackageDir(job), 'thumbs', 'scene-000.png'))
+        ? outputUrl(path.join(outputPackageDir(job), 'thumbs', 'scene-000.png'))
         : null;
       return { ...publicJob, thumbUrl };
     });
