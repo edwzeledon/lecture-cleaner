@@ -85,11 +85,13 @@ export async function createLectureWorker({ queue, processor, clock = Date.now, 
       const failure = error instanceof InputError || error instanceof ConfigurationError
         ? new UnrecoverableError(message(error)) : error instanceof Error ? error : new Error(message(error));
       const stage = getJob(jobId)?.status ?? 'QUEUED';
-      releaseRun(run);
+      // Check this exact owner and clear its claim in the same status UPDATE.
+      // A stale processor must leave synchronization to broker-verified events
+      // or reconciliation, even if its replacement has already released.
       if (failure instanceof UnrecoverableError || job.attemptsMade + 1 >= (job.opts.attempts ?? LECTURE_JOB_OPTIONS.attempts!)) {
-        markTerminalFailure(jobId, generation, failure.message, stage);
+        markTerminalFailure(jobId, generation, failure.message, stage, token);
       } else {
-        markQueueRetry(jobId, generation, failure.message);
+        markQueueRetry(jobId, generation, failure.message, token);
       }
       throw failure;
     } finally {

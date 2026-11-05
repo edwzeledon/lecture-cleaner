@@ -132,6 +132,25 @@ describe('worker runtime', () => {
     finish(); await rejected;
     expect(db.getJob(dispatch.jobId)).toMatchObject({ status: 'QUEUED', runToken: 'replacement' });
   });
+  it.each([
+    { error: new InputError('stale invalid input'), attemptsMade: 0 },
+    { error: new Error('stale exhausted attempt'), attemptsMade: 2 },
+    { error: new Error('stale retry attempt'), attemptsMade: 0 },
+  ])('does not sync $error.message after a replacement owner releases its claim', async ({ error, attemptsMade }) => {
+    const dispatch = queued(); let reject!: (error: Error) => void;
+    await start(async () => { await new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; }); });
+    const result = execute(job(dispatch, attemptsMade));
+    const rejected = expect(result).rejects.toThrow(error.message);
+    db.safeRun('UPDATE jobs SET lease_until_ms=@now WHERE id=@id', { now: Date.now(), id: dispatch.jobId });
+    const replacement = { ...dispatch, token: 'replacement' };
+    expect(db.claimRun(dispatch.jobId, 1, replacement.token, Date.now()).status).toBe('claimed');
+    expect(db.updateRunProgress(replacement, 'VIDEO_RENDER', 80, 'Replacement rendering')).toBe(true);
+    expect(db.releaseRun(replacement)).toBe(true);
+    expect(db.markQueueRetry(dispatch.jobId, 1, 'Replacement queued a retry')).toBe(true);
+    const before = db.getJob(dispatch.jobId);
+    reject(error); await rejected;
+    expect(db.getJob(dispatch.jobId)).toEqual(before);
+  });
   it('releases the claim and keeps retry attempts nonterminal, failing only the third attempt', async () => {
     const dispatch = queued(); let calls = 0;
     await start(async run => { calls++; db.updateRunProgress(run, 'AUDIO_SYNTHESIS', 50, 'Narrating'); throw new Error('temporary'); });

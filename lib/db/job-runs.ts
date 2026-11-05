@@ -84,15 +84,16 @@ export function releaseRun(run: Run): boolean {
     { ...run, now: Date.now() }).changes > 0;
 }
 
-/** Queue callbacks run after release or lease expiry; never overwrite a live owner. */
-export function markQueueRetry(jobId: string, generation: number, message: string): boolean {
+/** Owner transitions clear the claim atomically; tokenless broker sync requires no live owner. */
+export function markQueueRetry(jobId: string, generation: number, message: string, token?: string): boolean {
+  const condition = token !== undefined ? owner
+    : `id=@jobId AND queue_generation=@generation AND ${active} AND ${unclaimed}`;
   return safeRun(`UPDATE jobs SET status='QUEUED', current_step='Queued for retry',
-    error_message=@message, run_token=NULL, lease_until_ms=NULL
-    WHERE id=@jobId AND queue_generation=@generation AND ${active} AND ${unclaimed}`,
-  { jobId, generation, message, now: Date.now() }).changes > 0;
+    error_message=@message, run_token=NULL, lease_until_ms=NULL WHERE ${condition}`,
+  { jobId, generation, message, token: token ?? null, now: Date.now() }).changes > 0;
 }
 
-/** Tokenless queue synchronization is allowed only when no live claim exists. */
+/** Owner transitions clear the claim atomically; tokenless broker sync requires no live owner. */
 export function markTerminalFailure(
   jobId: string, generation: number, message: string, stage: JobStage, token?: string
 ): boolean {
