@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Job, JobStage } from '@/lib/types';
 import { getDatabase, safeGet, safeRun } from './client';
 
@@ -99,4 +100,41 @@ export function markTerminalFailure(
   return safeRun(`UPDATE jobs SET status='FAILED', error_message=@message, error_stage=@stage,
     current_step='Failed', retry_count=retry_count+1, run_token=NULL, lease_until_ms=NULL
     WHERE ${condition}`, { jobId, generation, message, stage, token: token ?? null, now: Date.now() }).changes > 0;
+}
+
+/** Execute a synchronous write transaction only while the run owns a live lease. */
+export function withRunOwnership(run: Run, write: () => void): boolean {
+  const db = getDatabase();
+  return db.transaction(() => {
+    if (!db.prepare(`SELECT 1 FROM jobs WHERE ${owner}`).get({ ...run, now: Date.now() })) return false;
+    write();
+    return true;
+  }).immediate();
+}
+
+export function updateRunMetadata(run: Run, values: {
+  scriptPath?: string; originalDuration?: number; targetWords?: number; targetRationale?: string; warnings?: string[];
+}): boolean {
+  return withRunOwnership(run, () => {
+    const db = getDatabase();
+    if (values.scriptPath !== undefined) db.prepare('UPDATE jobs SET script_path=? WHERE id=?').run(values.scriptPath, run.jobId);
+    if (values.originalDuration !== undefined) db.prepare('UPDATE jobs SET original_duration=? WHERE id=?').run(values.originalDuration, run.jobId);
+    if (values.targetWords !== undefined) db.prepare('UPDATE jobs SET target_words=?, target_rationale=? WHERE id=?').run(values.targetWords, values.targetRationale ?? null, run.jobId);
+    if (values.warnings?.length) {
+      const row = db.prepare('SELECT warnings FROM jobs WHERE id=?').get(run.jobId) as { warnings: string | null };
+      let existing: string[] = [];
+      try { const parsed = JSON.parse(row.warnings ?? '[]'); if (Array.isArray(parsed)) existing = parsed.filter((w): w is string => typeof w === 'string'); } catch { /* malformed old warnings */ }
+      db.prepare('UPDATE jobs SET warnings=? WHERE id=?').run(JSON.stringify([...new Set([...existing, ...values.warnings])]), run.jobId);
+    }
+  });
+}
+
+export function replaceRunTranscript(run: Run, segments: import('@/lib/types').TranscriptSegment[]): boolean {
+  return withRunOwnership(run, () => {
+    const db = getDatabase();
+    db.prepare('DELETE FROM segments WHERE job_id=?').run(run.jobId);
+    const insert = db.prepare('INSERT INTO segments (id, job_id, start_time, end_time, speaker, text, sequence_number) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    segments.forEach((s, i) => insert.run(s.id || randomUUID(), run.jobId, s.start, s.end, s.speaker ?? null, s.text, i));
+    db.prepare('UPDATE jobs SET original_duration=? WHERE id=?').run(segments[segments.length - 1].end, run.jobId);
+  });
 }

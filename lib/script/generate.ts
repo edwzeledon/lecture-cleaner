@@ -224,10 +224,10 @@ export function trimToTarget(
  * finished scene order. Length handling and the quiz are advisory: they warn,
  * they never fail the job.
  */
-export async function generateReviewScript(
+export async function generateFinalReviewScript(
   generator: JsonGenerator,
   inputs: ReviewScriptInputs
-): Promise<ReviewScriptResult> {
+): Promise<Omit<ReviewScriptResult, 'quiz'>> {
   const warnings: string[] = [];
   const range = BUDGET_RANGE[inputs.mode];
   const transcriptText =
@@ -380,22 +380,27 @@ export async function generateReviewScript(
     );
   }
 
-  // 7. Quiz LAST, so sceneIndex values refer to the final scene order (after
-  // analogy splicing). Pure enhancement: every failure path degrades to a
-  // warning and leaves the script exactly as it is — a bad quiz never costs
-  // the viewer the review.
-  let quiz: QuizQuestion[] | null = null;
-  try {
-    const quizRaw = await generator.generateJsonWithDocument(buildQuizPrompt(script), inputs.deckPdf);
-    const questions = validateQuiz(quizRaw, script);
-    if (questions.length === 0) {
-      warnings.push('Quiz generation produced no usable questions — the review ships without checkpoints.');
-    } else {
-      quiz = questions;
-    }
-  } catch {
-    warnings.push('Quiz generation failed — the review ships without checkpoint questions.');
-  }
+  return { script, warnings, targetWords: target, targetRationale: outline.rationale };
+}
 
-  return { script, warnings, targetWords: target, targetRationale: outline.rationale, quiz };
+/** Quiz depends on the final scene order and may be independently retried. */
+export async function generateReviewQuiz(
+  generator: JsonGenerator, script: LectureScript, deckPdf: Buffer
+): Promise<{ quiz: QuizQuestion[] | null; warning?: string }> {
+  try {
+    const quizRaw = await generator.generateJsonWithDocument(buildQuizPrompt(script), deckPdf);
+    const questions = validateQuiz(quizRaw, script);
+    return questions.length > 0 ? { quiz: questions } : {
+      quiz: null, warning: 'Quiz generation produced no usable questions — the review ships without checkpoints.',
+    };
+  } catch {
+    return { quiz: null, warning: 'Quiz generation failed — the review ships without checkpoint questions.' };
+  }
+}
+
+/** Compatibility API preserving the original prompt sequence. */
+export async function generateReviewScript(generator: JsonGenerator, inputs: ReviewScriptInputs): Promise<ReviewScriptResult> {
+  const result = await generateFinalReviewScript(generator, inputs);
+  const quiz = await generateReviewQuiz(generator, result.script, inputs.deckPdf);
+  return { ...result, warnings: quiz.warning ? [...result.warnings, quiz.warning] : result.warnings, quiz: quiz.quiz };
 }

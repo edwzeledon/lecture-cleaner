@@ -1,14 +1,18 @@
 import fs from 'fs';
 import path from 'path';
+import { randomUUID } from 'crypto';
+import { inflateSync } from 'zlib';
 import {
-  createJob, getJob, updateJobProgress, updateJobPaths, updateJobDuration,
-  failJob, completeJob, saveArtifact, setJobWarnings, setJobTarget,
-  createSegmentsFromTranscript, getSegments, getSegmentCount,
+  createJob, getJob, updateJobPaths,
+  failJob, completeJob, saveArtifact,
+  getSegments, getSegmentCount, markInputsReady, claimRun, markTerminalFailure, releaseRun,
+  updateRunProgress, updateRunMetadata, replaceRunTranscript, withRunOwnership, readArtifactSelection, type Run,
 } from '@/lib/db';
 import { parseZoomTranscript } from '@/lib/transcript';
 import { renderPdfToPngs, extractPdfText, convertPptxToPdf } from '@/lib/slides/pdf';
 import { renderGeneratedSlide } from '@/lib/slides/generate';
-import { generateReviewScript } from '@/lib/script/generate';
+import { generateFinalReviewScript, generateReviewQuiz } from '@/lib/script/generate';
+import { artifactFingerprint, getSelectedArtifact, publishArtifact, selectUnavailableQuiz } from '@/lib/processing/artifact-store';
 import { validateReviewScript } from '@/lib/script/schema';
 import {
   createGeminiClient, HardQuotaExhaustedError, ImageGenerator, JsonGenerator,
@@ -54,6 +58,30 @@ function formatTimestamp(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = Math.floor(seconds % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function validatePng(file: string): void {
+  const data = fs.readFileSync(file);
+  if (!data.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new Error('Invalid PNG');
+  let pos = 8; let end = false; let header = false; const chunks: Buffer[] = [];
+  while (pos + 12 <= data.length) {
+    const length = data.readUInt32BE(pos); const type = data.toString('ascii', pos + 4, pos + 8);
+    if (pos + length + 12 > data.length) throw new Error('Truncated PNG');
+    let crc = 0xffffffff;
+    for (const byte of data.subarray(pos + 4, pos + 8 + length)) {
+      crc ^= byte;
+      for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+    if (((crc ^ 0xffffffff) >>> 0) !== data.readUInt32BE(pos + 8 + length)) throw new Error('Invalid PNG checksum');
+    if (type === 'IHDR') {
+      if (pos !== 8 || length !== 13 || !data.readUInt32BE(pos + 8) || !data.readUInt32BE(pos + 12)) throw new Error('Invalid PNG header');
+      header = true;
+    }
+    if (type === 'IDAT') chunks.push(data.subarray(pos + 8, pos + 8 + length));
+    pos += length + 12;
+    if (type === 'IEND') { end = true; break; }
+  }
+  if (!header || !end || pos !== data.length || !chunks.length || !inflateSync(Buffer.concat(chunks)).length) throw new Error('Invalid PNG');
 }
 
 export class ProcessingOrchestrator {
@@ -120,19 +148,41 @@ export class ProcessingOrchestrator {
     void this.processJob(jobId);
   }
 
-  /** Run all remaining stages. Each stage skips itself if its outputs already exist. */
+  /** Compatibility entry point for existing callers. */
   async processJob(jobId: string): Promise<void> {
-    try {
-      await this.runParsing(jobId);
-      await this.runScriptGeneration(jobId);
-      await this.runAnalogyImages(jobId);
-      await this.runAudioSynthesis(jobId);
-      await this.runVideoRender(jobId);
-    } catch (err) {
-      const stage = (getJob(jobId)?.status ?? 'UPLOADED') as JobStage;
-      failJob(jobId, err instanceof Error ? err.message : String(err), stage);
-      console.error(`[orchestrator] job ${jobId} failed at ${stage}:`, err);
+    const job = this.mustGet(jobId);
+    if (job.status === 'UPLOADED') {
+      if (!job.slidesPath && !job.transcriptPath) return;
+      try { markInputsReady(jobId, { slidesPath: job.slidesPath, transcriptPath: job.transcriptPath, notesPath: job.notesPath }); }
+      catch { return; }
     }
+    const current = this.mustGet(jobId);
+    const claim = claimRun(jobId, current.queueGeneration, randomUUID(), Date.now());
+    if (claim.status !== 'claimed') return;
+    try { await this.processRun(claim.run); }
+    catch (err) {
+      const stage = (getJob(jobId)?.status ?? 'UPLOADED') as JobStage;
+      markTerminalFailure(jobId, claim.run.generation, err instanceof Error ? err.message : String(err), stage, claim.run.token);
+      console.error(`[orchestrator] job ${jobId} failed at ${stage}:`, err);
+    } finally { releaseRun(claim.run); }
+  }
+
+  /** Claimed-entry API; errors propagate so the queue can retry. */
+  async processRun(run: Run): Promise<void> {
+    this.owned(run, () => {});
+    await this.runParsing(run);
+    await this.runScriptGeneration(run);
+    await this.runAnalogyImages(run);
+    await this.runAudioSynthesis(run);
+    await this.runVideoRender(run);
+  }
+
+  private progress(run: Run, stage: JobStage, progress: number, step: string): void {
+    if (!updateRunProgress(run, stage, progress, step)) throw new Error('Run lost ownership');
+  }
+
+  private owned(run: Run, fn: () => void): void {
+    if (!withRunOwnership(run, fn)) throw new Error('Run lost ownership');
   }
 
   private mustGet(jobId: string): Job {
@@ -182,7 +232,8 @@ export class ProcessingOrchestrator {
     if (scene.originalSlide) {
       return slidePngs[Math.min(scene.originalSlide - 1, slidePngs.length - 1)];
     }
-    return this.genSlidePath(jobId, sceneIndex);
+    const selected = readArtifactSelection(jobId, `generated_slide_${sceneIndex}`);
+    return selected?.outcome === 'available' ? selected.filePath : this.genSlidePath(jobId, sceneIndex);
   }
 
   private async withRetries<T>(attempts: number, fn: () => Promise<T>): Promise<T> {
@@ -200,13 +251,14 @@ export class ProcessingOrchestrator {
 
   // ---- Stage 1: PARSING_INPUTS ------------------------------------------
 
-  private async runParsing(jobId: string): Promise<void> {
+  private async runParsing(run: Run): Promise<void> {
+    const jobId = run.jobId;
     const job = this.mustGet(jobId);
     let didWork = false;
 
     // ---- Transcript block (optional input): skip if absent or already parsed ----
     if (job.transcriptPath && getSegmentCount(jobId) === 0) {
-      updateJobProgress(jobId, 'PARSING_INPUTS', 5, 'Parsing transcript');
+      this.progress(run, 'PARSING_INPUTS', 5, 'Parsing transcript');
       const raw = fs.readFileSync(job.transcriptPath, 'utf-8');
       const segments = parseZoomTranscript(raw);
       if (segments.length === 0) {
@@ -214,9 +266,8 @@ export class ProcessingOrchestrator {
           'Could not parse transcript: no timestamped segments found. Supported formats: VTT, SRT, Whisper JSON, or timestamped TXT — plain prose without timestamps is not supported.'
         );
       }
-      createSegmentsFromTranscript(jobId, segments);
-      updateJobDuration(jobId, segments[segments.length - 1].end);
-      saveArtifact(jobId, 'transcript', job.transcriptPath, 'PARSING_INPUTS');
+      if (!replaceRunTranscript(run, segments)) throw new Error('Run lost ownership');
+      this.owned(run, () => saveArtifact(jobId, 'transcript', job.transcriptPath!, 'PARSING_INPUTS'));
       didWork = true;
     }
 
@@ -225,90 +276,109 @@ export class ProcessingOrchestrator {
     const slideOutputsMissing =
       !fs.existsSync(this.slideTextsPath(jobId)) || this.sortedSlidePngs(jobId).length === 0;
     if (slideOutputsMissing) {
-      updateJobProgress(jobId, 'PARSING_INPUTS', 12, 'Rendering slide deck');
-      // Clear stale deck pages from a crashed attempt so re-renders never mix.
-      for (const png of this.sortedSlidePngs(jobId)) fs.rmSync(png, { force: true });
-      const pngs = await renderPdfToPngs(job.slidesPath, this.dirs(jobId).slides);
-      if (pngs.length === 0) throw new Error('Slide PDF rendered zero pages');
-      if (pngs.length > MAX_DECK_PAGES) {
-        throw new Error(`Slide deck has ${pngs.length} pages; the limit is ${MAX_DECK_PAGES}. Split the deck and re-upload.`);
-      }
-      const texts = await extractPdfText(job.slidesPath);
-      fs.writeFileSync(this.slideTextsPath(jobId), JSON.stringify(texts));
-      saveArtifact(jobId, 'slides', this.slideTextsPath(jobId), 'PARSING_INPUTS');
-      didWork = true;
+      this.progress(run, 'PARSING_INPUTS', 12, 'Rendering slide deck');
+      const tempDir = fs.mkdtempSync(path.join(this.dirs(jobId).work, '.parse-'));
+      try {
+        const pngs = await renderPdfToPngs(job.slidesPath, tempDir);
+        if (pngs.length === 0) throw new Error('Slide PDF rendered zero pages');
+        if (pngs.length > MAX_DECK_PAGES) {
+          throw new Error(`Slide deck has ${pngs.length} pages; the limit is ${MAX_DECK_PAGES}. Split the deck and re-upload.`);
+        }
+        const texts = await extractPdfText(job.slidesPath);
+        this.owned(run, () => {
+          for (const png of this.sortedSlidePngs(jobId)) fs.rmSync(png, { force: true });
+          for (const png of pngs) fs.renameSync(png, path.join(this.dirs(jobId).slides, path.basename(png)));
+          fs.writeFileSync(this.slideTextsPath(jobId), JSON.stringify(texts));
+          saveArtifact(jobId, 'slides', this.slideTextsPath(jobId), 'PARSING_INPUTS');
+        });
+        didWork = true;
+      } finally { fs.rmSync(tempDir, { recursive: true, force: true }); }
     }
 
-    if (didWork) updateJobProgress(jobId, 'PARSING_INPUTS', 20, 'Inputs parsed');
+    if (didWork) this.progress(run, 'PARSING_INPUTS', 20, 'Inputs parsed');
   }
 
   // ---- Stage 2: SCRIPT_GENERATION ---------------------------------------
 
-  private async runScriptGeneration(jobId: string): Promise<void> {
+  private async runScriptGeneration(run: Run): Promise<void> {
+    const jobId = run.jobId;
     const job = this.mustGet(jobId);
-    const scriptPath = path.join(this.dirs(jobId).work, 'script.json');
-    if (job.scriptPath && fs.existsSync(job.scriptPath)) return; // resume
-
-    updateJobProgress(jobId, 'SCRIPT_GENERATION', 25, 'Writing the review script');
-    const generator = this.deps.generator ?? createGeminiClient(REVIEW_SYSTEM_PROMPT);
-    if (!generator) {
-      throw new Error('GOOGLE_API_KEY is not configured — script generation requires the Gemini API.');
-    }
     const deckPdf = fs.readFileSync(job.slidesPath!);
     const pageCount = this.sortedSlidePngs(jobId).length;
     const segments = getSegments(jobId);
-    const notesText =
-      job.notesPath && fs.existsSync(job.notesPath) ? fs.readFileSync(job.notesPath, 'utf-8') : null;
+    const notesText = job.notesPath && fs.existsSync(job.notesPath) ? fs.readFileSync(job.notesPath, 'utf-8') : null;
+    const scriptFingerprint = artifactFingerprint(['review-script-v1', deckPdf, JSON.stringify(job.lectureContext), job.mode,
+      JSON.stringify(segments.map(({ start, end, speaker, text }) => ({ start, end, speaker, text }))), notesText ?? '']);
+    let selected = await getSelectedArtifact(jobId, 'script', scriptFingerprint);
+    let script: LectureScript;
+    let warnings: string[] = [];
+    const generator = this.deps.generator ?? createGeminiClient(REVIEW_SYSTEM_PROMPT);
+    if (!selected || selected.outcome !== 'available') {
+      this.progress(run, 'SCRIPT_GENERATION', 25, 'Writing the review script');
+      if (!generator) throw new Error('GOOGLE_API_KEY is not configured — script generation requires the Gemini API.');
+      const result = await generateFinalReviewScript(generator, { context: job.lectureContext, deckPdf, pageCount,
+        segments: segments.length ? segments : null, notesText, mode: job.mode });
+      script = validateReviewScript(result.script, pageCount);
+      warnings = result.warnings;
+      if (!updateRunMetadata(run, { targetWords: result.targetWords, targetRationale: result.targetRationale, warnings })) throw new Error('Run lost ownership');
+    } else {
+      try { script = validateReviewScript(JSON.parse(fs.readFileSync(selected.filePath, 'utf-8')), pageCount); }
+      catch { throw new Error('Selected script is invalid'); }
+    }
 
-    const { script, warnings, targetWords, targetRationale, quiz } = await generateReviewScript(generator, {
-      context: job.lectureContext,
-      deckPdf,
-      pageCount,
-      segments: segments.length > 0 ? segments : null,
-      notesText,
-      mode: job.mode,
-    });
-    setJobTarget(jobId, targetWords, targetRationale);
-    for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
-    if (warnings.length > 0) setJobWarnings(jobId, warnings);
-
-    updateJobProgress(jobId, 'SCRIPT_GENERATION', 38, 'Rendering review slides');
+    // The selected image for each generated scene is tied to the final scene order and bytes.
+    const scriptBytes = Buffer.from(JSON.stringify(script, null, 2));
+    const scriptHash = artifactFingerprint([scriptBytes]);
+    this.progress(run, 'SCRIPT_GENERATION', 38, 'Rendering review slides');
     for (let i = 0; i < script.scenes.length; i++) {
-      const s = script.scenes[i];
-      if (s.originalSlide) continue; // deck page displayed verbatim
-      if (s.kind === 'analogy') continue; // runAnalogyImages owns analogy-NNN.png
-      await renderGeneratedSlide(
-        s.slideTitle ?? `Part ${i + 1}`,
-        s.slideBullets ?? [],
-        this.genSlidePath(jobId, i),
-        i + 1
-      );
+      const scene = script.scenes[i];
+      if (scene.originalSlide || scene.kind === 'analogy') continue;
+      const key = `generated_slide_${i}`;
+      const fingerprint = artifactFingerprint(['generated-slide-v1', scriptHash, String(i)]);
+      if (await getSelectedArtifact(jobId, key, fingerprint)) continue;
+      const temp = path.join(this.dirs(jobId).slides, `.generated-${randomUUID()}.png`);
+      await renderGeneratedSlide(scene.slideTitle ?? `Part ${i + 1}`, scene.slideBullets ?? [], temp, i + 1);
+      const result = await publishArtifact(run, key, temp, fingerprint, async file => validatePng(file));
+      if (result === 'lost-ownership') throw new Error('Run lost ownership');
     }
-
-    fs.writeFileSync(scriptPath, JSON.stringify(script, null, 2));
-    updateJobPaths(jobId, { scriptPath });
-    saveArtifact(jobId, 'script', scriptPath, 'SCRIPT_GENERATION');
-
-    if (quiz && quiz.length > 0) {
-      const quizManifest: QuizManifest = { version: 1, jobId, questions: quiz };
-      const quizPath = path.join(this.dirs(jobId).work, 'quiz.json');
-      fs.writeFileSync(quizPath, JSON.stringify(quizManifest, null, 2));
-      saveArtifact(jobId, 'quiz', quizPath, 'SCRIPT_GENERATION');
+    if (!selected || selected.outcome !== 'available') {
+      const temp = path.join(this.dirs(jobId).work, `.script-${randomUUID()}.json`);
+      fs.writeFileSync(temp, scriptBytes);
+      const published = await publishArtifact(run, 'script', temp, scriptFingerprint, async file => {
+        validateReviewScript(JSON.parse(fs.readFileSync(file, 'utf-8')), pageCount);
+      });
+      if (published === 'lost-ownership') throw new Error('Run lost ownership');
+      selected = published;
     }
+    if (!selected || selected.outcome !== 'available') throw new Error('Script unavailable');
+    if (!updateRunMetadata(run, { scriptPath: selected.filePath })) throw new Error('Run lost ownership');
 
-    updateJobProgress(
-      jobId, 'SCRIPT_GENERATION', 45,
-      warnings.length > 0 ? `Script ready — ${warnings[0]}` : 'Script ready'
-    );
+    const quizFingerprint = artifactFingerprint(['quiz-prompt-v1', selected.sha256, artifactFingerprint([deckPdf])]);
+    const quiz = await getSelectedArtifact(jobId, 'quiz', quizFingerprint);
+    if (!quiz) {
+      if (!generator) throw new Error('GOOGLE_API_KEY is not configured — quiz generation requires the Gemini API.');
+      const result = await generateReviewQuiz(generator, script, deckPdf);
+      if (!result.quiz) {
+        if (!selectUnavailableQuiz(run, quizFingerprint, result.warning!)) throw new Error('Run lost ownership');
+      } else {
+        const temp = path.join(this.dirs(jobId).work, `.quiz-${randomUUID()}.json`);
+        const manifest: QuizManifest = { version: 1, jobId, questions: result.quiz };
+        fs.writeFileSync(temp, JSON.stringify(manifest, null, 2));
+        const published = await publishArtifact(run, 'quiz', temp, quizFingerprint, async file => { JSON.parse(fs.readFileSync(file, 'utf-8')); });
+        if (published === 'lost-ownership') throw new Error('Run lost ownership');
+      }
+    }
+    this.progress(run, 'SCRIPT_GENERATION', 45, warnings.length ? `Script ready — ${warnings[0]}` : 'Script ready');
   }
 
   // ---- Stage 2b: analogy illustrations (still SCRIPT_GENERATION) ---------
 
   /** Append to the job's existing warnings — script-stage warnings must survive. */
-  private appendWarnings(jobId: string, warnings: string[]): void {
+  private appendWarnings(run: Run, warnings: string[]): void {
+    const jobId = run.jobId;
     if (warnings.length === 0) return;
     for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
-    setJobWarnings(jobId, [...(this.mustGet(jobId).warnings ?? []), ...warnings]);
+    if (!updateRunMetadata(run, { warnings })) throw new Error('Run lost ownership');
   }
 
   private static fileReady(filePath: string): boolean {
@@ -321,7 +391,8 @@ export class ProcessingOrchestrator {
    * and no failure here can fail the job. Stays in SCRIPT_GENERATION — there is
    * no separate JobStage for it.
    */
-  private async runAnalogyImages(jobId: string): Promise<void> {
+  private async runAnalogyImages(run: Run): Promise<void> {
+    const jobId = run.jobId;
     const job = this.mustGet(jobId);
     const script = this.loadScript(job);
     const targets = script.scenes
@@ -335,7 +406,7 @@ export class ProcessingOrchestrator {
       return;
     }
 
-    updateJobProgress(jobId, 'SCRIPT_GENERATION', 45, 'Illustrating analogies…');
+    this.progress(run, 'SCRIPT_GENERATION', 45, 'Illustrating analogies…');
     const generator = this.deps.imageGenerator ?? createGeminiClient();
     const warnings: string[] = [];
     // Latches on hard quota / missing key: no further generateImage calls this job.
@@ -373,8 +444,8 @@ export class ProcessingOrchestrator {
       await renderGeneratedSlide(scene.slideTitle ?? `Part ${index + 1}`, scene.slideBullets ?? [], out, index + 1);
     }
 
-    this.appendWarnings(jobId, warnings);
-    saveArtifact(jobId, 'analogy_images', this.analogySlidePath(jobId, targets[0].index), 'SCRIPT_GENERATION');
+    this.appendWarnings(run, warnings);
+    this.owned(run, () => saveArtifact(jobId, 'analogy_images', this.analogySlidePath(jobId, targets[0].index)!, 'SCRIPT_GENERATION'));
   }
 
   // ---- Stage 3: AUDIO_SYNTHESIS -----------------------------------------
@@ -387,7 +458,8 @@ export class ProcessingOrchestrator {
     }));
   }
 
-  private async runAudioSynthesis(jobId: string): Promise<void> {
+  private async runAudioSynthesis(run: Run): Promise<void> {
+    const jobId = run.jobId;
     const job = this.mustGet(jobId);
     const script = this.loadScript(job);
     const tts = this.deps.tts ?? new EdgeTtsEngine();
@@ -405,20 +477,21 @@ export class ProcessingOrchestrator {
     for (let i = 0; i < items.length; i++) {
       const out = path.join(audioDir, `${items[i].key}.mp3`);
       if (fs.existsSync(out) && fs.statSync(out).size > 0) continue; // resume
-      updateJobProgress(
-        jobId, 'AUDIO_SYNTHESIS',
+      this.progress(
+        run, 'AUDIO_SYNTHESIS',
         45 + Math.round((30 * i) / items.length),
         `Synthesizing narration ${i + 1}/${items.length}`
       );
       await this.withRetries(3, () => tts.synthesize(items[i].text, out));
     }
-    saveArtifact(jobId, 'scene_audio', path.join(audioDir, `${items[0].key}.mp3`), 'AUDIO_SYNTHESIS');
-    updateJobProgress(jobId, 'AUDIO_SYNTHESIS', 75, 'Narration synthesized');
+    this.owned(run, () => saveArtifact(jobId, 'scene_audio', path.join(audioDir, `${items[0].key}.mp3`)!, 'AUDIO_SYNTHESIS'));
+    this.progress(run, 'AUDIO_SYNTHESIS', 75, 'Narration synthesized');
   }
 
   // ---- Stage 4: VIDEO_RENDER --------------------------------------------
 
-  private async runVideoRender(jobId: string): Promise<void> {
+  private async runVideoRender(run: Run): Promise<void> {
+    const jobId = run.jobId;
     const job = this.mustGet(jobId);
     if (job.status === 'COMPLETED' && job.outputPath && fs.existsSync(job.outputPath)) return;
     const script = this.loadScript(job);
@@ -426,7 +499,7 @@ export class ProcessingOrchestrator {
     const slidePngs = this.sortedSlidePngs(jobId);
     if (slidePngs.length === 0) throw new Error('No slide images found for rendering');
 
-    updateJobProgress(jobId, 'VIDEO_RENDER', 78, 'Rendering scenes');
+    this.progress(run, 'VIDEO_RENDER', 78, 'Rendering scenes');
     const thumbsDir = path.join(d.outputs, 'thumbs');
     fs.mkdirSync(thumbsDir, { recursive: true }); // also creates d.outputs
     const sceneFiles: string[] = [];
@@ -473,14 +546,14 @@ export class ProcessingOrchestrator {
       });
       t += dur;
       sceneFiles.push(out);
-      updateJobProgress(
-        jobId, 'VIDEO_RENDER',
+      this.progress(
+        run, 'VIDEO_RENDER',
         78 + Math.round((16 * (i + 1)) / script.scenes.length),
         `Rendered scene ${i + 1}/${script.scenes.length}`
       );
     }
 
-    updateJobProgress(jobId, 'VIDEO_RENDER', 94, 'Stitching final video');
+    this.progress(run, 'VIDEO_RENDER', 94, 'Stitching final video');
     const joined = path.join(d.video, 'joined.mp4');
     await concatScenes(sceneFiles, joined, d.video);
     const metaPath = path.join(d.video, 'chapters.txt');
@@ -489,28 +562,28 @@ export class ProcessingOrchestrator {
     await addChapters(joined, metaPath, finalPath);
     await validateRender(finalPath, t);
 
-    saveArtifact(jobId, 'final_video', finalPath, 'VIDEO_RENDER');
+    this.owned(run, () => saveArtifact(jobId, 'final_video', finalPath!, 'VIDEO_RENDER'));
 
     // Scene manifest powers the study player (timeline, narration, thumbnails).
     const manifest: SceneManifest = { version: 1, jobId, duration: t, scenes: manifestScenes };
     const scenesJsonPath = path.join(d.outputs, 'scenes.json');
     fs.writeFileSync(scenesJsonPath, JSON.stringify(manifest, null, 2));
-    saveArtifact(jobId, 'scenes_manifest', scenesJsonPath, 'VIDEO_RENDER');
+    this.owned(run, () => saveArtifact(jobId, 'scenes_manifest', scenesJsonPath!, 'VIDEO_RENDER'));
 
     // Quiz manifest is optional (degrades to a warning in SCRIPT_GENERATION) —
     // copy it to the outputs dir only when SCRIPT_GENERATION actually wrote one.
-    const quizWorkPath = path.join(d.work, 'quiz.json');
-    if (fs.existsSync(quizWorkPath)) {
-      fs.copyFileSync(quizWorkPath, path.join(d.outputs, 'quiz.json'));
+    const quizSelection = readArtifactSelection(jobId, 'quiz');
+    if (quizSelection?.outcome === 'available') {
+      fs.copyFileSync(quizSelection.filePath, path.join(d.outputs, 'quiz.json'));
     }
 
     let qaDigestPath: string | null = null;
     if (script.qa.length > 0) {
       qaDigestPath = path.join(d.outputs, 'qa_digest.md');
       fs.writeFileSync(qaDigestPath, this.buildQaDigest(job, script));
-      saveArtifact(jobId, 'qa_digest', qaDigestPath, 'VIDEO_RENDER');
+      this.owned(run, () => saveArtifact(jobId, 'qa_digest', qaDigestPath!, 'VIDEO_RENDER'));
     }
-    completeJob(jobId, finalPath, qaDigestPath, t);
+    this.owned(run, () => completeJob(jobId, finalPath, qaDigestPath, t));
   }
 
   private buildQaDigest(job: Job, script: LectureScript): string {

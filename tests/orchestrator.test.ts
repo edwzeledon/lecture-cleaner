@@ -4,7 +4,7 @@ import path from 'path';
 import { execSync } from 'child_process';
 import {
   initializeDatabase, closeDatabase, getJob, getSegmentCount, createSegmentsFromTranscript,
-  safeAll,
+  safeAll, readArtifactSelection,
 } from '@/lib/db';
 import { ProcessingOrchestrator } from '@/lib/processing';
 import { parseZoomTranscript } from '@/lib/transcript';
@@ -199,9 +199,9 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     expect(job.qaDigestPath).toBeUndefined();         // digest only for transcript jobs
     expect(fs.existsSync(job.outputPath!)).toBe(true);
     // scenes 0 and 2 get generated slides; scene 1 shows deck page 2 verbatim
-    expect(fs.existsSync(genSlidePath(jobId, 0))).toBe(true);
-    expect(fs.existsSync(genSlidePath(jobId, 1))).toBe(false);
-    expect(fs.existsSync(genSlidePath(jobId, 2))).toBe(true);
+    expect(readArtifactSelection(jobId, 'generated_slide_0')?.outcome).toBe('available');
+    expect(readArtifactSelection(jobId, 'generated_slide_1')).toBeNull();
+    expect(readArtifactSelection(jobId, 'generated_slide_2')?.outcome).toBe('available');
     // no qa audio was synthesized
     expect(fs.existsSync(path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'audio', 'qa.mp3'))).toBe(false);
     // v5: chapters are section-aware and read as a table of contents
