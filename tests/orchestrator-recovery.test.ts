@@ -5,6 +5,7 @@ import * as video from '@/lib/render/video';
 import { EdgeTtsEngine } from '@/lib/tts/edgeTts';
 import type { TtsEngine } from '@/lib/tts/types';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { InputError, ConfigurationError } from '@/lib/processing/errors';
 import { ProcessingOrchestrator } from '@/lib/processing/orchestrator';
 import { claimRun, closeDatabase, getDatabase, getJob, getSegmentCount, initializeDatabase, markInputsReady, readArtifactSelection, releaseRun, updateRunProgress, type Run } from '@/lib/db';
 import type { JsonGenerator } from '@/lib/gemini';
@@ -158,7 +159,7 @@ describe('script and quiz recovery', () => {
         expect(updateRunProgress(claimed, 'SCRIPT_GENERATION', 30, 'Still running')).toBe(true);
         throw new Error('simulated failure');
       });
-      const processing = orch.processJob(jobId);
+      const processing = expect(orch.processJob(jobId)).rejects.toThrow('simulated failure');
       await vi.advanceTimersByTimeAsync(105_000);
       await processing;
       expect(getJob(jobId)?.status).toBe('FAILED');
@@ -371,4 +372,27 @@ describe('selected scene media and final packages', () => {
     expect(readArtifactSelection(jobId, 'final_video')).toBeNull();
     expect(readArtifactSelection(jobId, 'scenes_manifest')).toBeNull();
   }, 120_000);
+});
+
+
+describe('worker-facing orchestrator errors', () => {
+  it('types malformed transcripts as deterministic input failures', async () => {
+    const { orch, run, jobId } = await setup(generator().gen, true);
+    fs.writeFileSync(getJob(jobId)!.transcriptPath!, 'plain prose without timestamps');
+    await expect(orch.processRun(run)).rejects.toBeInstanceOf(InputError);
+  });
+  it('types missing Gemini configuration as deterministic configuration failure', async () => {
+    const { run } = await setup(generator().gen);
+    const oldKey = process.env.GOOGLE_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    try { await expect(new ProcessingOrchestrator().processRun(run)).rejects.toBeInstanceOf(ConfigurationError); }
+    finally { if (oldKey !== undefined) process.env.GOOGLE_API_KEY = oldKey; }
+  });
+  it('stops before processing when the worker abort signal is set', async () => {
+    const { orch, run, jobId } = await setup(generator().gen);
+    vi.spyOn(stages(orch), 'runParsing').mockRejectedValue(new Error('processing started after abort'));
+    const controller = new AbortController(); controller.abort(new Error('lease renewal failed'));
+    await expect(orch.processRun({ ...run, signal: controller.signal })).rejects.toThrow('lease renewal failed');
+    expect(getJob(jobId)?.status).toBe('QUEUED');
+  });
 });

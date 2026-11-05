@@ -6,8 +6,9 @@ import {
   createJob, getJob, updateJobPaths,
   failJob, completeRun, saveArtifact,
   getSegments, getSegmentCount, markInputsReady, claimRun, renewRun, markTerminalFailure, releaseRun,
-  updateRunProgress, updateRunMetadata, replaceRunTranscript, withRunOwnership, readArtifactSelection, type Run,
+  updateRunProgress, updateRunMetadata, replaceRunTranscript, withRunOwnership, readArtifactSelection, type Run as DatabaseRun,
 } from '@/lib/db';
+import { InputError, ConfigurationError } from '@/lib/processing/errors';
 import { parseZoomTranscript } from '@/lib/transcript';
 import { renderPdfToPngs, extractPdfText, convertPptxToPdf } from '@/lib/slides/pdf';
 import { renderGeneratedSlide } from '@/lib/slides/generate';
@@ -30,6 +31,8 @@ import {
   Job, JobStage, LectureContext, LectureScript, QuizManifest, ReviewMode, Scene,
   SceneManifest, SceneManifestEntry,
 } from '@/lib/types';
+
+type Run = DatabaseRun & { signal?: AbortSignal };
 
 export interface JobInputs {
   slides: { name: string; content: Buffer };
@@ -102,7 +105,7 @@ export class ProcessingOrchestrator {
   /** Persist input files and create the job row. Does NOT start processing. */
   async prepareJob(inputs: JobInputs): Promise<string> {
     if (inputs.slides.content.length > MAX_DECK_BYTES) {
-      throw new Error('Slide deck exceeds the 32MB limit. Export a smaller PDF and re-upload.');
+      throw new InputError('Slide deck exceeds the 32MB limit. Export a smaller PDF and re-upload.');
     }
     const job = createJob(inputs.slides.name || 'slides.pdf', inputs.lectureContext, inputs.mode ?? 'standard');
     const d = this.dirs(job.id);
@@ -139,13 +142,13 @@ export class ProcessingOrchestrator {
   /** prepareJob + fire-and-forget processing (API entry point). */
   async startJob(inputs: JobInputs): Promise<string> {
     const jobId = await this.prepareJob(inputs);
-    void this.processJob(jobId);
+    void this.processJob(jobId).catch(() => {});
     return jobId;
   }
 
   async resumeJob(jobId: string): Promise<void> {
     if (!getJob(jobId)) throw new Error(`Job ${jobId} not found`);
-    void this.processJob(jobId);
+    void this.processJob(jobId).catch(() => {});
   }
 
   /** Compatibility entry point for existing callers. */
@@ -174,6 +177,7 @@ export class ProcessingOrchestrator {
       const stage = (getJob(jobId)?.status ?? 'UPLOADED') as JobStage;
       markTerminalFailure(jobId, claim.run.generation, err instanceof Error ? err.message : String(err), stage, claim.run.token);
       console.error(`[orchestrator] job ${jobId} failed at ${stage}:`, err);
+      throw err;
     } finally { clearInterval(heartbeat); releaseRun(claim.run); }
   }
 
@@ -188,10 +192,12 @@ export class ProcessingOrchestrator {
   }
 
   private progress(run: Run, stage: JobStage, progress: number, step: string): void {
+    run.signal?.throwIfAborted();
     if (!updateRunProgress(run, stage, progress, step)) throw new Error('Run lost ownership');
   }
 
   private owned(run: Run, fn: () => void): void {
+    run.signal?.throwIfAborted();
     if (!withRunOwnership(run, fn)) throw new Error('Run lost ownership');
   }
 
@@ -227,7 +233,12 @@ export class ProcessingOrchestrator {
 
   private async publish(run: Run, key: string, temp: string, fingerprint: string,
     validate: Parameters<typeof publishArtifact>[4]): Promise<Extract<SelectedArtifact, { outcome: 'available' }>> {
-    const result = await publishArtifact(run, key, temp, fingerprint, validate);
+    this.owned(run, () => {});
+    const result = await publishArtifact(run, key, temp, fingerprint, async file => {
+      const metadata = await validate(file);
+      run.signal?.throwIfAborted();
+      return metadata;
+    });
     if (result === 'lost-ownership') throw new Error('Run lost ownership');
     if (result.outcome !== 'available') throw new Error(`Artifact ${key} unavailable`);
     return result;
@@ -284,7 +295,7 @@ export class ProcessingOrchestrator {
       const raw = fs.readFileSync(job.transcriptPath, 'utf-8');
       const segments = parseZoomTranscript(raw);
       if (segments.length === 0) {
-        throw new Error(
+        throw new InputError(
           'Could not parse transcript: no timestamped segments found. Supported formats: VTT, SRT, Whisper JSON, or timestamped TXT — plain prose without timestamps is not supported.'
         );
       }
@@ -294,7 +305,7 @@ export class ProcessingOrchestrator {
     }
 
     // ---- Slides block (required input): run when outputs are missing ----
-    if (!job.slidesPath) throw new Error('Job has no slide deck — slides are required.');
+    if (!job.slidesPath) throw new InputError('Job has no slide deck — slides are required.');
     const slideOutputsMissing =
       !fs.existsSync(this.slideTextsPath(jobId)) || this.sortedSlidePngs(jobId).length === 0;
     if (slideOutputsMissing) {
@@ -302,9 +313,9 @@ export class ProcessingOrchestrator {
       const tempDir = fs.mkdtempSync(path.join(this.dirs(jobId).work, '.parse-'));
       try {
         const pngs = await renderPdfToPngs(job.slidesPath, tempDir);
-        if (pngs.length === 0) throw new Error('Slide PDF rendered zero pages');
+        if (pngs.length === 0) throw new InputError('Slide PDF rendered zero pages');
         if (pngs.length > MAX_DECK_PAGES) {
-          throw new Error(`Slide deck has ${pngs.length} pages; the limit is ${MAX_DECK_PAGES}. Split the deck and re-upload.`);
+          throw new InputError(`Slide deck has ${pngs.length} pages; the limit is ${MAX_DECK_PAGES}. Split the deck and re-upload.`);
         }
         const texts = await extractPdfText(job.slidesPath);
         this.owned(run, () => {
@@ -337,7 +348,7 @@ export class ProcessingOrchestrator {
     const generator = this.deps.generator ?? createGeminiClient(REVIEW_SYSTEM_PROMPT);
     if (!selected || selected.outcome !== 'available') {
       this.progress(run, 'SCRIPT_GENERATION', 25, 'Writing the review script');
-      if (!generator) throw new Error('GOOGLE_API_KEY is not configured — script generation requires the Gemini API.');
+      if (!generator) throw new ConfigurationError('GOOGLE_API_KEY is not configured — script generation requires the Gemini API.');
       const result = await generateFinalReviewScript(generator, { context: job.lectureContext, deckPdf, pageCount,
         segments: segments.length ? segments : null, notesText, mode: job.mode });
       script = validateReviewScript(result.script, pageCount);
@@ -353,6 +364,7 @@ export class ProcessingOrchestrator {
     const scriptHash = artifactFingerprint([scriptBytes]);
     this.progress(run, 'SCRIPT_GENERATION', 38, 'Rendering review slides');
     for (let i = 0; i < script.scenes.length; i++) {
+      this.owned(run, () => {});
       const scene = script.scenes[i];
       if (scene.originalSlide || scene.kind === 'analogy') continue;
       const key = `generated_slide_${i}`;
@@ -360,16 +372,14 @@ export class ProcessingOrchestrator {
       if (await getSelectedArtifact(jobId, key, fingerprint)) continue;
       const temp = path.join(this.dirs(jobId).slides, `.generated-${randomUUID()}.png`);
       await renderGeneratedSlide(scene.slideTitle ?? `Part ${i + 1}`, scene.slideBullets ?? [], temp, i + 1);
-      const result = await publishArtifact(run, key, temp, fingerprint, async file => validatePng(file));
-      if (result === 'lost-ownership') throw new Error('Run lost ownership');
+      await this.publish(run, key, temp, fingerprint, async file => validatePng(file));
     }
     if (!selected || selected.outcome !== 'available') {
       const temp = path.join(this.dirs(jobId).work, `.script-${randomUUID()}.json`);
       fs.writeFileSync(temp, scriptBytes);
-      const published = await publishArtifact(run, 'script', temp, scriptFingerprint, async file => {
+      const published = await this.publish(run, 'script', temp, scriptFingerprint, async file => {
         validateReviewScript(JSON.parse(fs.readFileSync(file, 'utf-8')), pageCount);
       });
-      if (published === 'lost-ownership') throw new Error('Run lost ownership');
       selected = published;
     }
     if (!selected || selected.outcome !== 'available') throw new Error('Script unavailable');
@@ -378,16 +388,16 @@ export class ProcessingOrchestrator {
     const quizFingerprint = artifactFingerprint(['quiz-prompt-v1', selected.sha256, artifactFingerprint([deckPdf])]);
     const quiz = await getSelectedArtifact(jobId, 'quiz', quizFingerprint);
     if (!quiz) {
-      if (!generator) throw new Error('GOOGLE_API_KEY is not configured — quiz generation requires the Gemini API.');
+      if (!generator) throw new ConfigurationError('GOOGLE_API_KEY is not configured — quiz generation requires the Gemini API.');
       const result = await generateReviewQuiz(generator, script, deckPdf);
+      this.owned(run, () => {});
       if (!result.quiz) {
         if (!selectUnavailableQuiz(run, quizFingerprint, result.warning!)) throw new Error('Run lost ownership');
       } else {
         const temp = path.join(this.dirs(jobId).work, `.quiz-${randomUUID()}.json`);
         const manifest: QuizManifest = { version: 1, jobId, questions: result.quiz };
         fs.writeFileSync(temp, JSON.stringify(manifest, null, 2));
-        const published = await publishArtifact(run, 'quiz', temp, quizFingerprint, async file => { JSON.parse(fs.readFileSync(file, 'utf-8')); });
-        if (published === 'lost-ownership') throw new Error('Run lost ownership');
+        await this.publish(run, 'quiz', temp, quizFingerprint, async file => { JSON.parse(fs.readFileSync(file, 'utf-8')); });
       }
     }
     this.progress(run, 'SCRIPT_GENERATION', 45, warnings.length ? `Script ready — ${warnings[0]}` : 'Script ready');
@@ -426,6 +436,7 @@ export class ProcessingOrchestrator {
     }
 
     for (const { scene, index } of targets) {
+      this.owned(run, () => {});
       const fingerprint = this.analogyFingerprint(scene);
       if (await getSelectedArtifact(jobId, `slide/${index}`, fingerprint)) continue;
       const out = path.join(this.dirs(jobId).slides, `.analogy-${randomUUID()}.png`);
@@ -468,6 +479,7 @@ export class ProcessingOrchestrator {
     const script = this.loadScript(this.mustGet(run.jobId));
     const tts = this.deps.tts ?? new EdgeTtsEngine();
     for (let i = 0; i < script.scenes.length; i++) {
+      this.owned(run, () => {});
       const scene = script.scenes[i];
       const fingerprint = this.audioFingerprint(scene, tts);
       if (await getSelectedArtifact(run.jobId, `audio/${i}`, fingerprint)) continue;
@@ -509,6 +521,7 @@ export class ProcessingOrchestrator {
       if (scene.sectionTitle && !sectionIndex.has(scene.sectionTitle)) sectionIndex.set(scene.sectionTitle, sectionIndex.size + 1);
     }
     for (let i = 0; i < script.scenes.length; i++) {
+      this.owned(run, () => {});
       const scene = script.scenes[i];
       const slide = await this.sceneImage(run, scene, i, slidePngs);
       const audio = await getSelectedArtifact(jobId, `audio/${i}`, this.audioFingerprint(scene, tts));
@@ -581,6 +594,7 @@ export class ProcessingOrchestrator {
         size: fs.statSync(filePath).size, fingerprint: artifactFingerprint(['output-package-v1', packageId, sha256]),
         producerToken: run.token, generation: run.generation, ...(member.key === 'final_video' ? { duration: t } : {}) });
     }
+    this.owned(run, () => {});
     if (!completeRun(run, { artifacts, duration: t })) throw new Error('Run lost ownership');
     // Selected clips/thumbnails live in immutable subdirectories of scratch; retain them for retries.
   }

@@ -9,6 +9,7 @@
     "lint": "eslint",
     "test": "vitest run",
     "db:reset": "rm -f data/lecture-cleaner.db && npm run dev",
+    "worker": "tsx scripts/worker.ts",
     "wpm:report": "tsx scripts/wpm-report.ts"
   },
   "dependencies": {

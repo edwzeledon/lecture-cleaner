@@ -263,7 +263,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
       transcript: { name: 'garbage.txt', content: Buffer.from('this is not a transcript') },
       lectureContext: {},
     });
-    await orch.processJob(jobId);
+    await expect(orch.processJob(jobId)).rejects.toThrow(/could not parse transcript/i);
     const job = getJob(jobId)!;
     expect(job.status).toBe('FAILED');
     expect(job.errorMessage).toMatch(/could not parse transcript/i);
