@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { parseDbDate, formatElapsed, minutesSince, formatStaleness, humanizeError } from '@/lib/job-display';
 
 describe('parseDbDate', () => {
@@ -193,5 +193,58 @@ describe('active card after manual retry', () => {
       onRequestDelete() {}, onConfirmDelete() {}, onCancelDelete() {} }));
     expect(markup).not.toContain('tabindex="-1"');
     expect(markup).not.toContain('Delete lecture.pdf');
+  });
+});
+
+
+describe('accepted retry with a failed status refresh', () => {
+  it.each(['http', 'network'] as const)('resumes polling after a successful PATCH and an immediate %s failure', async failure => {
+    const { applyRetryAndRefresh, pollActiveJob } = await import('@/lib/job-polling');
+    type Payload = { job: { status: import('@/lib/types').JobStage }; outputUrl: string | null };
+    const queued: Payload = { job: { status: 'QUEUED' }, outputUrl: null };
+    const completed: Payload = { job: { status: 'COMPLETED' }, outputUrl: '/outputs/job/video.mp4' };
+    let data: Payload = { job: { status: 'FAILED' }, outputUrl: null };
+    let statusRef = data.job.status;
+    let loadError: string | null = null;
+    const fetchStatus = vi.fn<() => Promise<Response>>();
+    if (failure === 'http') fetchStatus.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+    else fetchStatus.mockRejectedValueOnce(new Error('offline'));
+    fetchStatus.mockResolvedValueOnce(new Response(JSON.stringify(completed)));
+    const accept = (body: Payload) => { data = body; statusRef = body.job.status; };
+    const load = async () => {
+      try {
+        const response = await fetchStatus();
+        if (!response.ok) throw new Error('unavailable');
+        accept(await response.json());
+        loadError = null;
+      } catch { loadError = 'Temporary refresh failure'; }
+    };
+    let stopPolling = () => {};
+    vi.useFakeTimers();
+    try {
+      stopPolling = pollActiveJob(() => statusRef, load);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(fetchStatus).not.toHaveBeenCalled();
+      await applyRetryAndRefresh<Payload>(new Response(JSON.stringify(queued)), accept, async () => {
+        // These must already reflect PATCH acceptance before the fallible GET.
+        expect(statusRef).toBe('QUEUED');
+        expect(data).toEqual(queued);
+        // Mirrors the page effect restarting when accepted data changes status.
+        stopPolling();
+        stopPolling = pollActiveJob(() => statusRef, load);
+        await load();
+      });
+      expect(data).toEqual(queued);
+      expect(loadError).toBe('Temporary refresh failure');
+      expect(fetchStatus).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(fetchStatus).toHaveBeenCalledTimes(2);
+      expect(data).toEqual(completed);
+      expect(statusRef).toBe('COMPLETED');
+      expect(loadError).toBeNull();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fetchStatus).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { stopPolling(); vi.useRealTimers(); }
   });
 });

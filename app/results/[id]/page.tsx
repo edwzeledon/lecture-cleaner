@@ -7,6 +7,7 @@ import { JobStage } from '@/lib/types';
 import type { PublicJob } from '@/lib/db';
 import { estimateMinutes } from '@/lib/duration';
 import { formatElapsed, humanizeError, isJobActive, jobActivityMessage, parseDbDate } from '@/lib/job-display';
+import { applyRetryAndRefresh, pollActiveJob } from '@/lib/job-polling';
 import { IndexTab } from '@/app/components/index-tab';
 import { Skeleton } from '@/app/components/skeleton';
 import StudyPlayer from './components/StudyPlayer';
@@ -142,15 +143,7 @@ export default function ResultsPage() {
     if (done) return;
 
     load();
-    const interval = setInterval(() => {
-      const status = statusRef.current;
-      if (stopped.current || !isJobActive(status)) {
-        clearInterval(interval);
-        return;
-      }
-      load();
-    }, 2000);
-    return () => clearInterval(interval);
+    return pollActiveJob(() => statusRef.current, load, () => stopped.current);
   }, [load, data?.job.status]);
 
   async function retry() {
@@ -165,8 +158,11 @@ export default function ResultsPage() {
         setLoadError(`Retry failed (${res.status})`);
         return;
       }
-      setLoadError(null);
-      await load();
+      await applyRetryAndRefresh<JobPayload>(res, body => {
+        statusRef.current = body.job.status;
+        setData(body);
+        setLoadError(null);
+      }, load);
     } catch {
       setLoadError('Failed to reach the server while retrying.');
     } finally {
