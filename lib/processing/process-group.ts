@@ -6,11 +6,12 @@ import { writeDiagnostic } from './diagnostics';
 import { readLimits } from './operation-limits';
 import type { GuardIdentity, WorkloadCleanupEvidence } from './command-types';
 
+const inspectionBudgetMs = 2000;
 const inspector = path.resolve('scripts/inspect-process-group.py');
 function inspect(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(process.env.PYTHON || 'python3', ['-I', '-S', inspector, ...args], {
-      timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 1024, encoding: 'utf8',
+      timeout: inspectionBudgetMs, killSignal: 'SIGKILL', maxBuffer: 1024, encoding: 'utf8',
     }, (error, stdout) => {
       if (!error) {
         try {
@@ -23,8 +24,8 @@ function inspect(args: string[]): Promise<string> {
   });
 }
 
-export async function guardBirth(pid: number): Promise<string> {
-  const birth = await inspect(['birth', String(pid)]);
+export async function guardBirth(pid: number, guardId: string): Promise<string> {
+  const birth = await inspect(['birth', String(pid), guardId]);
   if (!/^\d+(\.\d+\.\d+)?$/.test(birth)) throw new Error('Invalid process identity.');
   return birth;
 }
@@ -56,13 +57,18 @@ export async function recoverGuard(identity: GuardIdentity, options: RecoveryOpt
     if (identity.pid !== identity.pgid || !Number.isSafeInteger(identity.pid) || identity.pid <= 1 ||
         !Number.isFinite(options.termGraceMs) || options.termGraceMs < 0) throw new Error('Invalid guard identity.');
     let sentTerm = false;
+    let confirmBy = Infinity;
     for (;;) {
       const signal = options.force?.aborted || performance.now() >= deadline ? constants.signals.SIGKILL :
         sentTerm ? 0 : constants.signals.SIGTERM;
+      if (signal === constants.signals.SIGKILL && confirmBy === Infinity) {
+        confirmBy = performance.now() + inspectionBudgetMs;
+      }
       const observation = await inspect(['scan', String(identity.pgid), identity.processStartToken, identity.guardId, String(signal)]);
       if (observation === 'absent') return { guardId: identity.guardId, guard: 'absent', workload: 'terminated' };
-      if (observation !== 'live') throw new Error('Unknown observation.');
-      sentTerm = true;
+      if (observation !== 'live' && observation !== 'changed') throw new Error('Unknown observation.');
+      if (performance.now() >= confirmBy) throw new Error('Termination confirmation timed out.');
+      if (observation === 'live') sentTerm = true;
       await delay(50);
     }
   } catch {

@@ -1,4 +1,5 @@
-import { afterEach, expect, test, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { beforeEach, afterEach, expect, test, vi } from 'vitest';
 import { spawn, execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,11 +37,16 @@ function status(pid: number) {
   catch (error) { if ((error as { status?: number }).status === 1) return ''; throw error; }
 }
 const live = (pid: number) => !['', 'Z', 'X'].includes(status(pid));
-function kill(pid: number) { try { process.kill(pid, 'SIGKILL'); } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err; } }
+const realPython = process.env.PYTHON || 'python3';
+beforeEach(() => { vi.stubEnv('LC_FOUNDATION_FIXTURE', randomUUID()); });
+function kill(pid: number, signal = 'SIGKILL') {
+  return execFileSync(realPython, ['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(pid),signal], { timeout:2500, encoding:'utf8' }).trim();
+}
 afterEach(() => {
   vi.restoreAllMocks();
   for (const pid of owned) if (live(pid)) kill(pid);
   owned.clear();
+  vi.unstubAllEnvs();
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -170,7 +176,7 @@ test.each(['unacked','started'])('standalone worker loss in %s phase leaves no e
   const identity: GuardIdentity = JSON.parse(await waitFile(dir, 'registered')); owned.add(identity.pid);
   const workload = mode === 'started' ? [await pidFile(dir,'leader'), await pidFile(dir,'descendant')] : [];
   if (mode === 'unacked') expect(existsSync(path.join(dir,'leader'))).toBe(false);
-  worker.kill('SIGKILL'); await exit;
+  kill(worker.pid!); await exit;
   await until(() => !live(identity.pid) && workload.every(id => !live(id)));
   if (mode === 'unacked') expect(existsSync(path.join(dir,'leader'))).toBe(false);
 });
@@ -260,10 +266,10 @@ test('launcher disconnect before acknowledgement closes unstarted guard', async 
 
 test('registered worker lost before it can process acknowledgement starts no payload', async () => {
   const dir = root(); const {worker,registered,exited} = controlled(dir);
-  const id = await registered; worker.kill('SIGSTOP');
+  const id = await registered; kill(worker.pid!,'SIGSTOP');
   await until(() => ['T','t'].includes(status(worker.pid!)));
   worker.send({type:'guard-registered',protocol:1,guardId:id.guardId});
-  worker.kill('SIGKILL'); await exited; await until(()=>!live(id.pid));
+  kill(worker.pid!); await exited; await until(()=>!live(id.pid));
   expect(existsSync(path.join(dir,'leader'))).toBe(false);
 });
 
@@ -273,7 +279,7 @@ test('surviving launcher verifies a real worker crash with missing cleanup notif
   expect(existsSync(path.join(dir,'leader'))).toBe(false);
   for (let i=0; i<2; i++) worker.send({type:'guard-registered',protocol:1,guardId:id.guardId});
   const leader = await pidFile(dir,'leader'); const descendant = await pidFile(dir,'descendant');
-  worker.kill('SIGKILL'); await exited;
+  kill(worker.pid!); await exited;
   expect(cleaned).toEqual([]); expect(registry.size).toBe(1);
   const start = performance.now();
   await registry.recoverAll({termGraceMs:0,onCleanupUncertain() { throw Error('unknown'); }});
@@ -285,7 +291,7 @@ test('worker dies before registration and bootstrapping guard starts no workload
   const dir = root();
   const worker = spawn(process.execPath, ['--import','tsx','tests/fixtures/foundation-worker.ts',dir,'before-register'], {stdio:'ignore'});
   owned.add(worker.pid!); const exited = once(worker,'exit');
-  const guard = await pidFile(dir,'before-register'); worker.kill('SIGKILL'); await exited;
+  const guard = await pidFile(dir,'before-register'); kill(worker.pid!); await exited;
   await until(() => !live(guard));
   expect(existsSync(path.join(dir,'registered')) || existsSync(path.join(dir,'leader'))).toBe(false);
 });
@@ -296,8 +302,8 @@ test('compound standalone supervisor loss leaves recovery unverified', async () 
   owned.add(worker.pid!); const exited = once(worker,'exit');
   const id: GuardIdentity = JSON.parse(await waitFile(dir,'registered')); owned.add(id.pid);
   const leader = await pidFile(dir,'leader'); const descendant = await pidFile(dir,'descendant');
-  process.kill(id.pid,'SIGSTOP'); await until(() => ['T','t'].includes(status(id.pid)));
-  worker.kill('SIGKILL'); await exited; kill(id.pid); await until(() => !live(id.pid));
+  kill(id.pid,'SIGSTOP'); await until(() => ['T','t'].includes(status(id.pid)));
+  kill(worker.pid!); await exited; kill(id.pid); await until(() => !live(id.pid));
   expect([live(leader),live(descendant),existsSync(path.join(dir,'cleaned'))]).toEqual([true,true,false]);
   // Only the external test harness has these PIDs now; product recovery has no proof.
 });
@@ -351,7 +357,10 @@ test('launcher control loss after payload admission seals worker and cleans grou
   const dir = root(); const {worker,registered,exited} = controlled(dir);
   const id = await registered; worker.send({protocol:1,type:'guard-registered',guardId:id.guardId});
   const leader = await pidFile(dir,'leader'); const descendant = await pidFile(dir,'descendant');
+  const disconnectedAt = performance.now();
   worker.disconnect(); await exited;
+  expect(performance.now()-disconnectedAt).toBeGreaterThanOrEqual(4900);
+  expect(existsSync(path.join(dir,'descendant-term'))).toBe(true);
   expect([live(id.pid),live(leader),live(descendant),existsSync(path.join(dir,'settled'))]).toEqual([false,false,false,true]);
 });
 
@@ -368,4 +377,29 @@ test('a throwing launcher takeover callback cannot disable its fatal watchdog', 
   const [code] = await once(child,'exit');
   expect(code).toBe(1); expect(errors).toContain('cleanup-uncertain');
   expect(errors).not.toContain('private callback'); expect(existsSync(path.join(dir,'settled'))).toBe(false);
+});
+
+test('teardown refuses a live PID lacking this fixture identity', async () => {
+  const unrelated = spawn(process.execPath,['-e','setTimeout(()=>{},350)'], {
+    env:{...process.env,LC_FOUNDATION_FIXTURE:randomUUID()}, stdio:'ignore',
+  });
+  const exited = once(unrelated,'exit');
+  expect(kill(unrelated.pid!)).toBe('skipped');
+  expect(live(unrelated.pid!)).toBe(true);
+  expect(await exited).toEqual([0,null]);
+});
+
+test('OS verifier rejects fork/exit churn and same-tick PID replacement', () => {
+  execFileSync(realPython, ['-I','-S','tests/fixtures/process-group-inspection.py'], {stdio:'pipe'});
+});
+
+test('a repeatedly observed survivor after KILL triggers fatal shutdown and retains its barrier', async () => {
+  const dir = root(); const inspector = path.join(dir,'stuck');
+  writeFileSync(inspector, '#!/bin/sh\necho \'"live"\'\n', {mode:0o700});
+  let unknown = 0, settled = false;
+  vi.stubEnv('PYTHON', inspector);
+  void groups.recoverGuard({guardId:'synthetic',pid:333,pgid:333,processStartToken:'fixture'},
+    {termGraceMs:0,onCleanupUncertain() { unknown++; }}).then(()=>{ settled=true; });
+  await until(()=>unknown === 1,3500);
+  expect(settled).toBe(false);
 });

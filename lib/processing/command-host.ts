@@ -14,13 +14,17 @@ function latch() {
 }
 
 export function createCommandHost(options: CommandHostOptions = {}): CommandHost {
-  const active = new Map<Promise<void>, () => void>();
+  return managedHost(options).host;
+}
+
+function managedHost(options: CommandHostOptions) {
+  const active = new Map<Promise<void>, (immediate: boolean) => void>();
   let sealed = false, watchdog = false;
   function fatal(ms: number) {
     if (watchdog) return;
     watchdog = true; sealed = true;
     armCleanupWatchdog(ms);
-    for (const force of active.values()) force();
+    for (const cancel of active.values()) cancel(true);
   }
   async function run(command: string, args: readonly string[], ctx: OperationContext, opts: CommandOptions = {}) {
     throwIfInterrupted(ctx);
@@ -29,13 +33,14 @@ export function createCommandHost(options: CommandHostOptions = {}): CommandHost
     const barrier = latch(), finish = latch(), closed = latch();
     ctx.scope.track(barrier.promise);
     const force = new AbortController();
-    active.set(barrier.promise, () => force.abort());
+    const shutdown = new AbortController();
+    active.set(barrier.promise, immediate => immediate ? force.abort() : shutdown.abort());
     try {
       const guardId = randomUUID();
       const child = fork(path.resolve('scripts/process-guard.ts'), [guardId], {
         execArgv: [], detached:true, stdio:['ignore','pipe','pipe','ipc'],
         // A user preload or inherited inspector must never run before the guard handshake.
-        env: { ...process.env, NODE_OPTIONS: '' },
+        env: { ...process.env, NODE_OPTIONS: '', LECTURE_GUARD_LAUNCH: guardId },
       });
       let identity: GuardIdentity | undefined;
       let admitted = false, ready = false, succeeded = false, finishing = false, unknown = false;
@@ -70,6 +75,7 @@ export function createCommandHost(options: CommandHostOptions = {}): CommandHost
       const abort = () => {
         try { throwIfInterrupted(ctx); } catch (error) { stop(error as Error); }
       };
+      const stopNow = () => stop(new ShutdownError('Launcher disconnected.'));
       const forceNow = () => { if (!unknown) stop(new ShutdownError('Forced shutdown.'), true); };
       function safeCapture(fn: () => void) {
         try { fn(); } catch (error) { stop(error as Error); }
@@ -85,7 +91,7 @@ export function createCommandHost(options: CommandHostOptions = {}): CommandHost
       child.once('disconnect', lost);
       child.once('close', () => { lost(); closed.release(); });
       async function register() {
-        const processStartToken = await guardBirth(child.pid!);
+        const processStartToken = await guardBirth(child.pid!, guardId);
         if (finishing) return;
         identity = { guardId, pid: child.pid!, pgid: child.pid!, processStartToken };
         // The registration callback may never settle. Its late effects are fenced
@@ -111,6 +117,7 @@ export function createCommandHost(options: CommandHostOptions = {}): CommandHost
         }
       });
       ctx.signal.addEventListener('abort', abort, {once:true});
+      shutdown.signal.addEventListener('abort', stopNow, {once:true});
       force.signal.addEventListener('abort', forceNow, {once:true});
       try {
         await finish.promise;
@@ -147,6 +154,7 @@ export function createCommandHost(options: CommandHostOptions = {}): CommandHost
         return capture.result();
       } finally {
         ctx.signal.removeEventListener('abort', abort);
+        shutdown.signal.removeEventListener('abort', stopNow);
         force.signal.removeEventListener('abort', forceNow);
         clearTimeout(timeout);
       }
@@ -155,7 +163,13 @@ export function createCommandHost(options: CommandHostOptions = {}): CommandHost
     }
   }
   async function drain() { sealed = true; await Promise.all(active.keys()); }
-  return { run, drain, async forceStop() { sealed = true; for (const force of active.values()) force(); await drain(); } };
+  async function stopAll(immediate: boolean) {
+    sealed = true;
+    for (const cancel of active.values()) cancel(immediate);
+    await drain();
+  }
+  const host: CommandHost = { run, drain, forceStop: () => stopAll(true) };
+  return { host, disconnect: () => stopAll(false) };
 }
 
 /** One registry per authenticated worker IPC channel. Retire only this exact registration. */
@@ -204,7 +218,7 @@ export function createGuardRegistry() {
 /** Used only by launcher-controlled workers; standalone workers need no parent IPC. */
 export function createLauncherCommandHost(options: Pick<CommandHostOptions,'onCleanupUncertain'> = {}): CommandHost {
   const pending = new Map<string, { resolve: () => void; reject: () => void }>();
-  const host = createCommandHost({
+  const { host, disconnect } = managedHost({
     ...options,
     registerGuard(identity) {
       return new Promise<void>((resolve, reject) => {
@@ -234,7 +248,7 @@ export function createLauncherCommandHost(options: Pick<CommandHostOptions,'onCl
   }
   function disconnected() {
     for (const entry of pending.values()) entry.reject();
-    pending.clear(); void host.forceStop().then(detach);
+    pending.clear(); void disconnect().then(detach);
   }
   process.on('message', acknowledge);
   process.once('disconnect', disconnected);

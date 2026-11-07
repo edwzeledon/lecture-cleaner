@@ -57,3 +57,10 @@ test('two BullMQ workers serialize separate jobs and local pause returns a dispa
     if (started) docker('stop','-t','0',name);
   }
 }, 30000);
+
+test.skipIf(process.env.FOUNDATION_ADAPTER_AUDIT !== '1')('installed foreground adapters retain a readable witness through live guard takeover', async () => {
+  const { auditAdapterTakeover } = await import('./fixtures/adapter-takeover');
+  const observations = await auditAdapterTakeover();
+  expect(observations).toHaveLength(7);
+  console.info(observations.join(' | '));
+}, 120000);

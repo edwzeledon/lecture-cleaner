@@ -1,8 +1,10 @@
 """Bounded, single-process OS observer. Output contains no command or environment data."""
+from contextlib import contextmanager, ExitStack
 import ctypes
 import errno
 import json
 import os
+import select
 import signal
 import struct
 import sys
@@ -13,8 +15,69 @@ MAX_ENV = 2 * 1024 * 1024
 GONE = (FileNotFoundError, ProcessLookupError)
 
 
+def require_procfs(fd):
+    # f_type is the first native long in Linux struct statfs.
+    data = ctypes.create_string_buffer(256)
+    if libc.fstatfs(fd, data) or ctypes.c_long.from_buffer(data).value != 0x9fa0:
+        raise ValueError("kernel procfs required")
+
+
+@contextmanager
+def proc_directory():
+    fd = os.open("/proc", os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require_procfs(fd)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def validate_proc_mounts(data):
+    found = False
+    for line in data.splitlines():
+        left, right = line.split(b" - ", 1)
+        fields, fs = left.split(), right.split()
+        mount = fields[4]
+        if mount == b"/proc":
+            hide = [opt for opt in fs[2].split(b",") if opt.startswith(b"hidepid=")]
+            if found or fs[0] != b"proc" or fields[3] != b"/" or any(opt not in (b"hidepid=0", b"hidepid=off") for opt in hide):
+                raise ValueError("incomplete procfs view")
+            found = True
+        elif mount.startswith(b"/proc/"):
+            first = mount.split(b"/", 3)[2]
+            if first.isdigit() or first in (b"stat", b"self", b"thread-self"):
+                raise ValueError("shadowed procfs evidence")
+    if not found:
+        raise ValueError("missing procfs root")
+
+
+def fork_count():
+    if os.readlink("/proc/self") != str(os.getpid()):
+        raise ValueError("different PID namespace")
+    with open("/proc/self/mountinfo", "rb") as stream:
+        require_procfs(stream.fileno())
+        mounts = stream.read(MAX_ENV + 1)
+    if len(mounts) > MAX_ENV:
+        raise ValueError("mount table bound")
+    validate_proc_mounts(mounts)
+    with open("/proc/stat", "rb") as stream:
+        require_procfs(stream.fileno())
+        data = stream.read(MAX_ENV + 1)
+    if len(data) > MAX_ENV:
+        raise ValueError("kernel counter bound")
+    for line in data.splitlines():
+        if line.startswith(b"processes "):
+            return int(line.split()[1])
+    raise ValueError("missing kernel fork counter")
+
+
+class TableChanged(Exception):
+    """Transient enumeration cannot prove absence or authorize signal delivery."""
+
+
 def linux_info(pid):
     with open(f"/proc/{pid}/stat", "rb") as stream:
+        require_procfs(stream.fileno())
         fields = stream.read(65536).rsplit(b") ", 1)[1].split()
     return (int(fields[2]), int(fields[3]), fields[0] in (b"Z", b"X"),
             fields[19].decode(), None)
@@ -23,19 +86,24 @@ def linux_info(pid):
 def linux_members(group):
     # Parsing only stat (no arguments) also handles commands containing spaces or ')'.
     members = []
-    for name in os.listdir("/proc"):
-        if name.isdecimal():
-            pid = int(name)
+    with proc_directory() as directory, os.scandir(directory) as entries:
+        for count, entry in enumerate(entries):
+            if count >= MAX_MEMBERS:
+                raise ValueError("process table bound")
+            if not entry.name.isdecimal():
+                continue
+            pid = int(entry.name)
             try:
                 if linux_info(pid)[0] == group:
                     members.append(pid)
-            except GONE:
-                pass
+            except GONE as error:
+                raise TableChanged from error
     return members
 
 
 def linux_witness(pid, expected):
     with open(f"/proc/{pid}/environ", "rb") as stream:
+        require_procfs(stream.fileno())
         env = stream.read(MAX_ENV + 1)
     if len(env) > MAX_ENV:
         raise ValueError("environment bound")
@@ -45,7 +113,7 @@ def linux_witness(pid, expected):
 def darwin_info(pid):
     # XNU PROC_PIDT_BSDINFOWITHUNIQID (18) snapshots BSD info and PID version together.
     data = ctypes.create_string_buffer(192)
-    n = libc.proc_pidinfo(pid, 18, 0, data, len(data))
+    n = libc.proc_pidinfo(pid, 18, 1, data, len(data))
     if n != len(data):
         if n == 0 and ctypes.get_errno() in (errno.ESRCH, errno.ENOENT):
             raise ProcessLookupError
@@ -58,7 +126,7 @@ def darwin_info(pid):
     version = struct.unpack_from("=i", raw, 168)[0]
     if actual != pid:
         raise ValueError("changed process")
-    return group, os.getsid(pid), status == 5, f"{birth_sec}.{birth_usec}.{unique}", version
+    return group, None if status == 5 else os.getsid(pid), status == 5, f"{birth_sec}.{birth_usec}.{unique}", version
 
 
 def darwin_members(group):
@@ -88,7 +156,27 @@ def darwin_witness(pid, expected):
     return expected in raw[pos:].split(b"\0")
 
 
-def signal_member(pid, snapshot, sig):
+@contextmanager
+def pinned(pid):
+    if sys.platform == "darwin":
+        yield None  # darwin_info snapshots the audit-token version with BSD info
+        return
+    fd = os.pidfd_open(pid)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def handle_exited(fd):
+    if fd is None:
+        return False
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    return bool(poll.poll(0))
+
+
+def signal_member(pid, snapshot, sig, fd=None):
     if sys.platform == "darwin":
         # proc_signal_with_audittoken checks pidversion in the kernel at delivery.
         token = (ctypes.c_uint32 * 8)(0, 0, 0, 0, 0, pid, 0, snapshot[4])
@@ -96,16 +184,9 @@ def signal_member(pid, snapshot, sig):
         if error and error != errno.ESRCH:
             raise OSError(error, os.strerror(error))
     else:
-        fd = os.pidfd_open(pid)
-        try:
-            current = info(pid)
-            if current[3] != snapshot[3] or current[:2] != snapshot[:2]:
-                raise ValueError("identity changed")
-            if current[2]:
-                return
-            signal.pidfd_send_signal(fd, sig)
-        finally:
-            os.close(fd)
+        if fd is None:
+            raise ValueError("unpinned target")
+        signal.pidfd_send_signal(fd, sig)
 
 
 def group_exists(group):
@@ -119,89 +200,112 @@ def group_exists(group):
 def inspect(group, birth, guard_id, sig):
     try:
         leader = info(group)
-        if leader[3] != birth or leader[0:2] != (group, group):
+        if leader[3] != birth or leader[0] != group or (not leader[2] and leader[1] != group):
             raise ValueError("reused leader")
     except GONE:
         pass
-    if not group_exists(group):
+    if sys.platform == "linux" and not group_exists(group):
         return "absent"
+    try:
+        return inspect_members(group, birth, guard_id, sig)
+    except (TableChanged, FileNotFoundError, ProcessLookupError):
+        return "changed"
+
+
+def inspect_members(group, birth, guard_id, sig):
+    linux = sys.platform == "linux"
+    before = fork_count() if linux else None
     members = group_members(group)
-    if not members or len(members) >= MAX_MEMBERS:
-        # The group can disappear between the kernel existence probe and enumeration.
+    if not members:
         if group_exists(group):
-            raise ValueError("incomplete enumeration")
+            raise TableChanged
         return "absent"
     executing = []
-    witness = f"LECTURE_GUARD_WITNESS={guard_id}/{birth}".encode()
-    for pid in members:
-        try:
+    zombies = {}
+    with ExitStack() as handles:
+        for pid in members:
+            # Pin before reading any identity or environment used to select a target.
+            fd = handles.enter_context(pinned(pid))
             state = info(pid)
-            if state[:2] != (group, group):
-                raise ValueError("changed group")
+            if state[0] != group or (not state[2] and state[1] != group):
+                raise TableChanged
             if pid == group and state[3] != birth:
                 raise ValueError("changed guard")
-            if state[2]:
+            if state[2] and (not linux or handle_exited(fd)):
+                zombies[pid] = state[3]
                 continue
-            if pid != group:
-                try:
-                    witnessed = has_witness(pid, witness)
-                except OSError:
-                    if info(pid)[2]:
-                        continue
-                    raise
-                if not witnessed:
-                    if info(pid)[2]:
-                        continue
-                    raise ValueError("unknown ownership")
-            executing.append((pid, state))
-        except GONE:
-            continue
-    if not executing:
-        # A final enumeration closes the fork/exit race: an unchanged zombie set
-        # cannot fork. Vanished entries or newly born members require a new scan.
-        after = group_members(group)
-        if sorted(after) != sorted(members):
-            return "live"
-        for pid in after:
+            expected = (f"LECTURE_GUARD_LAUNCH={guard_id}" if pid == group else
+                        f"LECTURE_GUARD_WITNESS={guard_id}/{birth}").encode()
             try:
-                if not info(pid)[2]:
-                    return "live"
-            except GONE:
-                return "live"
-        return "absent"
-    # Validate the entire observation before signaling any member. Rescan after
-    # signaling; successful delivery never serves as evidence of termination.
-    for pid, state in executing:
-        try:
+                witnessed = has_witness(pid, expected)
+            except OSError:
+                if handle_exited(fd) or info(pid)[2]:
+                    raise TableChanged
+                raise
+            if handle_exited(fd):
+                raise TableChanged
+            if not witnessed:
+                if info(pid)[2]:
+                    raise TableChanged
+                raise ValueError("unknown ownership")
+            executing.append((pid, state, fd))
+        if not executing:
+            if linux:
+                # No new task became runnable across the complete procfs scan.
+                # A readable zombie pidfd also excludes live sibling threads.
+                return "absent" if before == fork_count() else "changed"
+            # XNU visits allproc and zombproc under proc_list_lock. Its internal
+            # buffer has at least 20 entries; avoid possible silent truncation
+            # at a stale nprocs+20 estimate for larger groups.
+            after = group_members(group)
+            if len(after) >= 20 or sorted(after) != sorted(zombies):
+                return "changed"
+            for pid in after:
+                state = info(pid)
+                if not state[2] or state[3] != zombies[pid]:
+                    return "changed"
+            return "absent"
+        for pid, state, fd in executing:
             how = signal.SIGKILL if len(executing) == 1 and pid == group else sig
             if how:
-                signal_member(pid, state, how)
-        except GONE:
-            pass
+                signal_member(pid, state, how, fd)
     return "live"
 
 
-try:
-    if sys.platform == "darwin":
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-        info, group_members, has_witness = darwin_info, darwin_members, darwin_witness
-    elif sys.platform == "linux":
-        info, group_members, has_witness = linux_info, linux_members, linux_witness
-    else:
-        raise ValueError("unsupported OS")
+if sys.platform == "darwin":
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    info, group_members, has_witness = darwin_info, darwin_members, darwin_witness
+elif sys.platform == "linux":
+    libc = ctypes.CDLL(None, use_errno=True)
+    info, group_members, has_witness = linux_info, linux_members, linux_witness
+else:
+    raise ValueError("unsupported OS")
+
+
+def main():
     action, raw_pid, *args = sys.argv[1:]
     pid = int(raw_pid)
     if pid <= 1 or sys.version_info < (3, 9):
         raise ValueError("unsupported inspector")
     if action == "birth":
-        state = info(pid)
-        if state[:2] != (pid, pid) or state[2]:
-            raise ValueError("not a live session leader")
-        signal_member(pid, state, signal.SIGCONT if sys.platform == "darwin" else 0)  # confirm birth-stable signaling before admission
-        result = state[3]
+        with pinned(pid) as fd:
+            state = info(pid)
+            if state[:2] != (pid, pid) or state[2] or not has_witness(pid, ("LECTURE_GUARD_LAUNCH="+args[0]).encode()):
+                raise ValueError("not original live session leader")
+            if sys.platform == "linux":
+                fork_count()  # reject synthetic procfs or an unavailable counter before admission
+            if handle_exited(fd):
+                raise ValueError("guard exited during authentication")
+            signal_member(pid, state, signal.SIGCONT if sys.platform == "darwin" else 0, fd)
+            result = state[3]
     else:
         birth, guard_id, raw_sig = args
         result = inspect(pid, birth, guard_id, int(raw_sig))
     print(json.dumps(result))
-except Exception:
-    sys.exit(1)  # Never serialize exceptions containing OS arguments or environment.
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        sys.exit(1)  # Never serialize OS arguments or environment.
