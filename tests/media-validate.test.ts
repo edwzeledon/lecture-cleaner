@@ -1,0 +1,164 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { validateAudio, validateVideo } from '@/lib/processing/media-validate';
+import { av, cutPackets, edgeFormat, encode, omitInteriorRecord } from './helpers/media-fixtures';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'validate-media-'));
+afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+describe('declared totals and decoded evidence', () => {
+  it.each([[3, 2], [2, 3], [3, 3]])('validates video %is and audio %is independently', async (v, a) => {
+    const unequalTail = av(dir, `tails-${v}-${a}.mp4`, v, a);
+    const expectedSeconds = 2.5;
+    await expect(validateVideo(unequalTail, expectedSeconds)).resolves.toMatchObject({ duration: 3 });
+  });
+
+  const mp3 = new Map<number, string>();
+  beforeAll(() => {
+    for (const seconds of [30, 900]) mp3.set(seconds, edgeFormat(dir, `header-${seconds}.mp3`, seconds, true));
+  });
+  it.each([[900, 5], [900, 8.9], [900, 9.1], [30, 0.28], [30, 0.32], [30, 0.024]])(
+    'rejects a complete-packet cut in a %is MP3 missing %ss', async (seconds, missing) => {
+      const truncatedMp3 = cutPackets(mp3.get(seconds)!, missing);
+      await expect(validateAudio(truncatedMp3)).rejects.toThrow();
+    });
+  it('accepts intact encoder delay and padding and headerless Edge-format MP3', async () => {
+    await expect(validateAudio(mp3.get(30)!)).resolves.toMatchObject({ duration: expect.any(Number) });
+    await expect(validateAudio(edgeFormat(dir, 'headerless.mp3', 2, false))).resolves.toMatchObject({ duration: expect.any(Number) });
+  });
+  it('normalizes a positive start with AAC edits and reports the container duration', async () => {
+    const delayed = av(dir, 'offset.mp4', 2, 2, '-output_ts_offset', '1');
+    expect((await validateVideo(delayed)).duration).toBeCloseTo(2.024, 3);
+  });
+  it('accepts a consistent shorter remux without an external length claim', async () => {
+    const source = av(dir, 'source.mp4', 4, 4);
+    const shorter = encode(dir, 'shorter.mp4', '-i', source, '-t', '2', '-c', 'copy');
+    await expect(validateVideo(shorter)).resolves.toMatchObject({ duration: expect.any(Number) });
+    await expect(validateVideo(shorter, 10)).rejects.toThrow(/duration/i);
+    await expect(validateVideo(shorter, NaN)).rejects.toThrow(/duration/i);
+  });
+  it('rejects a truncated faststart MP4 and invalid duration inputs', async () => {
+    const truncatedVideo = av(dir, 'truncated.mp4', 3, 3);
+    fs.truncateSync(truncatedVideo, Math.floor(fs.statSync(truncatedVideo).size * 0.9));
+    await expect(validateVideo(truncatedVideo)).rejects.toThrow();
+    const empty = path.join(dir, 'empty.mp4');
+    fs.writeFileSync(empty, '');
+    await expect(validateVideo(empty)).rejects.toThrow();
+  });
+  it('requires audio and moving video and rejects cover-only video', async () => {
+    const picture = encode(dir, 'cover.png', '-f', 'lavfi', '-i', 'color=s=64x64', '-frames:v', '1');
+    const audio = edgeFormat(dir, 'audio.mp3', 1, true);
+    const cover = encode(dir, 'art.mp3', '-i', audio, '-i', picture, '-map', '0:a', '-map', '1:v', '-c', 'copy', '-disposition:v', 'attached_pic');
+    await expect(validateVideo(cover)).rejects.toThrow(/video/i);
+    await expect(validateVideo(audio)).rejects.toThrow(/video/i);
+    await expect(validateVideo(encode(dir, 'only.mp4', '-f', 'lavfi', '-i', 'color=d=1:s=64x64'))).rejects.toThrow(/audio/i);
+  });
+  it('reports independent progress and still rejects corrupt packets', async () => {
+    const file = av(dir, 'progress.mp4', 2, 3);
+    const seen = new Map<string, number>();
+    await validateVideo(file, 3, { onProgress: p => seen.set(p.stream, p.expectedSeconds) });
+    expect(seen.get('video')).toBe(2);
+    expect(seen.get('audio')).toBeCloseTo(3.023, 2);
+    const bytes = fs.readFileSync(file);
+    const payload = bytes.indexOf('mdat') + 4;
+    bytes.fill(0xff, payload, payload + 100);
+    fs.writeFileSync(file, bytes);
+    await expect(validateVideo(file, 3, { onProgress() {} })).rejects.toThrow();
+  });
+});
+describe('completeness policy', () => {
+  const base = {kind: 'video', timeBase: {num: 1, den: 1000}, durationSeconds: 10,
+    framePeriodSeconds: 0.04, durationBasis: 'independently-declared', primingSamples: 0, paddingSamples: 0} as const;
+  it('rejects a missing declared video frame even at the expected timestamp', async () => {
+    const { checkCompleteness } = await import('@/lib/processing/media-completeness');
+    expect(() => checkCompleteness({...base, declaredFrames: 250}, {frames: 249, startSeconds: 1, endSeconds: 11})).toThrow();
+  });
+  it('bounds an independently advertised duration by codec periods and 100ms', async () => {
+    const { checkCompleteness } = await import('@/lib/processing/media-completeness');
+    const evidence = { frames: 248, startSeconds: 1, endSeconds: 10.925 };
+    expect(() => checkCompleteness(base, evidence)).not.toThrow();
+    expect(() => checkCompleteness(base, {...evidence, endSeconds: 10.91})).toThrow();
+    expect(() => checkCompleteness({...base, framePeriodSeconds: 0.2}, {...evidence, endSeconds: 10.89})).toThrow();
+    expect(() => checkCompleteness({...base, timeBase: {num: 0, den: 1}}, evidence)).toThrow();
+    expect(() => checkCompleteness({...base, durationSeconds: NaN}, evidence)).toThrow();
+    expect(() => checkCompleteness({...base, durationBasis: 'estimated-from-content'}, {...evidence, endSeconds: 5})).not.toThrow();
+  });
+});
+describe('per-stream evidence from one guarded decode', () => {
+  it('decodes both streams once and compares their own clocks', async () => {
+    const { createCommandHost } = await import('@/lib/processing/command-host');
+    const { createOperationContext } = await import('@/lib/processing/operation');
+    const host = createCommandHost();
+    let decodes = 0;
+    const context = createOperationContext({ emit() {}, commandHost: { ...host, run(command, args, ctx, options) {
+      if (command === 'ffmpeg') decodes++;
+      return host.run(command, args, ctx, options);
+    } } });
+    const media = av(dir, 'paired-decode.mp4', 4, 3);
+    const seen = new Map<string, number>();
+    try { await validateVideo(media, 4, { context, onProgress: p => seen.set(p.stream, p.expectedSeconds) }); }
+    finally { await context.scope.close(); }
+    expect(seen.get('video')).toBe(4);
+    expect(seen.get('audio')).toBeCloseTo(3.023, 2);
+    expect(decodes).toBe(1);
+  });
+
+  it('checks audible samples after explicit priming/padding even when timestamps agree', async () => {
+    const { checkCompleteness } = await import('@/lib/processing/media-completeness');
+    const audio = { kind: 'audio', durationSeconds: 1, durationBasis: 'independently-declared',
+      timeBase: {num: 1, den: 24000}, sampleRate: 24000, declaredSamples: 25000, primingSamples: 576, paddingSamples: 424 } as const;
+    expect(() => checkCompleteness(audio, { samples: 24000, startSeconds: 1, endSeconds: 2 })).not.toThrow();
+    expect(() => checkCompleteness(audio, { samples: 23999, startSeconds: 1, endSeconds: 2 })).toThrow();
+  });
+});
+it('validates a seek/remux whose edit list hides complete H.264 and AAC preroll frames', async () => {
+  const source = av(dir, 'preroll-source.mp4', 4, 4);
+  const edited = encode(dir, 'preroll.mp4', '-ss', '1', '-i', source, '-c', 'copy');
+  const presentation = await validateVideo(edited, 3);
+  expect(presentation.duration).toBeCloseTo(3, 2);
+});
+it.each([0, 1])('rejects one missing interior record from stream %i despite both intact end times', async stream => {
+  const { context, packetCount } = omitInteriorRecord(stream);
+  try {
+    await expect(validateVideo(av(dir, 'missing-' + stream + '.mp4', 2, 3), 3, { context })).rejects.toThrow(/incomplete/i);
+    expect(packetCount()).toBeGreaterThan(10);
+  } finally { await context.scope.close(); }
+});
+
+it('checks VBR Xing and VBRI declared frame counts against actual packets', async () => {
+  const xing = encode(dir, 'vbr.mp3', '-f', 'lavfi', '-i', 'sine=sample_rate=44100:duration=2', '-q:a', '3');
+  expect(fs.readFileSync(xing).includes(Buffer.from('Xing'))).toBe(true);
+  await expect(validateAudio(xing)).resolves.toMatchObject({ duration: expect.any(Number) });
+
+  // Replace only the synthetic metadata frame with a VBRI v1 header. The
+  // unchanged MPEG-2 audio frames have no LAME delay/padding in this variant.
+  const vbri = edgeFormat(dir, 'vbri.mp3', 2, true);
+  const bytes = fs.readFileSync(vbri);
+  const info = bytes.indexOf('Info');
+  const frame = info - 13; // 4-byte header + 9-byte MPEG-2 mono side information
+  const frames = bytes.readUInt32BE(info + 8);
+  bytes.fill(0, frame + 4, bytes.length - 144 * frames);
+  const pos = frame + 36;
+  bytes.write('VBRI', pos);
+  bytes.writeUInt16BE(1, pos + 4);
+  bytes.writeUInt32BE(bytes.length - frame, pos + 10);
+  bytes.writeUInt32BE(frames, pos + 14);
+  fs.writeFileSync(vbri, bytes);
+  await expect(validateAudio(vbri)).resolves.toMatchObject({ duration: expect.any(Number) });
+  await expect(validateAudio(cutPackets(vbri, 0.024))).rejects.toThrow();
+});
+
+it('detects an incomplete final MPEG frame even without a declared total', async () => {
+  const file = edgeFormat(dir, 'partial-headerless.mp3', 2, false);
+  fs.truncateSync(file, fs.statSync(file).size - 1);
+  await expect(validateAudio(file)).rejects.toThrow();
+});
+it('compares headerless MPEG frame boundaries with decoded PCM without inventing an original length', async () => {
+  const { context } = omitInteriorRecord(0);
+  try {
+    const file = edgeFormat(dir, 'headerless-evidence.mp3', 2, false);
+    await expect(validateAudio(file, { context })).rejects.toThrow(/incomplete/i);
+  } finally { await context.scope.close(); }
+});

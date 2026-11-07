@@ -1,54 +1,194 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
-import path from 'path';
+import path from 'node:path';
+import { checkCompleteness, inspectMp3, type DecodedEvidence, type StreamExpectation } from './media-completeness';
+import { createOperationContext, runOperation, type OperationContext } from './operation';
+import { runCommand } from './subprocess';
 
-const execute = promisify(execFile);
 export interface MediaMetadata { duration: number }
-interface Probe {
-  streams?: { codec_type?: string; disposition?: { attached_pic?: number } }[];
-  format?: { duration?: string };
+export interface ValidationProgress { stream: 'audio' | 'video'; decodedSeconds: number; expectedSeconds: number }
+export interface ValidationOptions { context?: OperationContext; onProgress?: (p: ValidationProgress) => void }
+interface Stream {
+  index: number; codec_type: string; codec_name: string; disposition?: { attached_pic?: number };
+  time_base: string; duration_ts?: number; avg_frame_rate?: string; nb_frames?: string; sample_rate?: string; extradata?: string;
+}
+interface Packet { stream_index: number; side_data_list?: { skip_samples?: number; discard_padding?: number }[] }
+interface Probe { streams: Stream[]; format: { duration?: string; format_name: string }; packets?: Packet[] }
+
+function rational(value?: string) {
+  const [num, den] = (value ?? '').split('/').map(Number);
+  if (!Number.isSafeInteger(num) || !Number.isSafeInteger(den) || num <= 0 || den <= 0) throw Error('Invalid media time base.');
+  return { num, den };
 }
 
-async function validate(filePath: string, video: boolean): Promise<MediaMetadata> {
+async function probe(input: string, ctx: OperationContext, entries: string, selection: string[] = []): Promise<Probe> {
+  const result = await runCommand('ffprobe', ['-v', 'error', ...selection, '-read_intervals', '%+#32',
+    '-show_entries', entries, '-show_data', '-of', 'json', input], ctx, {
+    stdout: { mode: 'complete', limitBytes: 1024 * 1024 }, stderrTailBytes: 4096 });
+  return JSON.parse(result.stdout);
+}
+
+// The pipeline's AAC-LC AudioSpecificConfig uses an indexed sample rate and
+// GASpecificConfig.frameLengthFlag. One MP4 sample-table entry is one access unit.
+function aacFrameSamples(stream: Stream) {
+  const prefix = stream.extradata?.match(/00000000: ([0-9a-f]{4})/i)?.[1];
+  if (!prefix) return undefined;
+  const bits = parseInt(prefix, 16);
+  if ((bits >> 11) !== 2 || ((bits >> 7) & 15) === 15) return undefined;
+  return bits & 4 ? 960 : 1024;
+}
+
+async function expectations(input: string, video: boolean, ctx: OperationContext) {
+  const fields = 'format=format_name,duration:stream=codec_type,codec_name,index,sample_rate,' +
+    'nb_frames,time_base,duration_ts,avg_frame_rate,extradata:stream_disposition=attached_pic';
+  const presentation = await probe(input, ctx, fields + ':packet=stream_index:packet_side_data=skip_samples,discard_padding');
+  const duration = Number(presentation.format.duration);
+  if (!Number.isFinite(duration) || duration <= 0) throw Error('Media duration must be positive.');
+  const mp4 = presentation.format.format_name.split(',').includes('mov');
+  // stsz/nb_frames describes the physical track. An edit can hide complete
+  // preroll packets as well as fractional AAC priming. Read and decode the
+  // *same* unedited table, including those packets, even on a seek/remux.
+  const demuxOptions = mp4 ? ['-ignore_editlist', '1'] : [];
+  const physical = mp4 ? await probe(input, ctx, fields, demuxOptions) : presentation;
+  const audio = physical.streams.find(s => s.codec_type === 'audio');
+  if (!audio) throw Error('Media is missing an audio stream.');
+  const moving = physical.streams.find(s => s.codec_type === 'video' && !s.disposition?.attached_pic);
+  if (video && !moving) throw Error('Media is missing a video stream.');
+  function expectation(stream: Stream, kind: 'audio' | 'video'): StreamExpectation {
+    const timeBase = rational(stream.time_base);
+    const seconds = stream.duration_ts === undefined ? duration : stream.duration_ts * timeBase.num / timeBase.den;
+    if (!Number.isFinite(seconds) || seconds <= 0) throw Error('Invalid media stream duration.');
+    return { kind, timeBase, durationSeconds: seconds,
+      durationBasis: mp4 && stream.duration_ts !== undefined ? 'independently-declared' : 'estimated-from-content',
+      primingSamples: 0, paddingSamples: 0 };
+  }
+  const sound = expectation(audio, 'audio');
+  sound.sampleRate = Number(audio.sample_rate);
+  if (!Number.isSafeInteger(sound.sampleRate) || sound.sampleRate <= 0) throw Error('Invalid audio sample rate.');
+  let physicalMp3Samples: number | undefined;
+  if (presentation.format.format_name === 'mp3') {
+    const { physicalSamples, ...mpeg } = await inspectMp3(input, ctx);
+    physicalMp3Samples = physicalSamples;
+    if (mpeg.sampleRate !== sound.sampleRate) throw Error('Inconsistent MPEG sample rate.');
+    Object.assign(sound, mpeg);
+    if (mpeg.declaredSamples !== undefined) {
+      sound.durationSeconds = (mpeg.declaredSamples - mpeg.primingSamples - mpeg.paddingSamples) / mpeg.sampleRate;
+      sound.durationBasis = 'independently-declared';
+    }
+  } else if (mp4 && audio.nb_frames !== undefined) {
+    const units = Number(audio.nb_frames);
+    if (!Number.isSafeInteger(units) || units <= 0) throw Error('Invalid audio sample table.');
+    const samples = audio.codec_name === 'aac' ? aacFrameSamples(audio) : undefined;
+    if (samples) {
+      sound.framePeriodSeconds = samples / sound.sampleRate;
+      sound.declaredSamples = units * samples;
+    } else if (audio.codec_name.startsWith('pcm_')) {
+      sound.declaredSamples = audio.duration_ts! * sound.timeBase.num * sound.sampleRate / sound.timeBase.den;
+    } else {
+      sound.declaredFrames = units;
+    }
+  }
+  const streams = [];
+  if (video && moving) {
+    const picture = expectation(moving, 'video');
+    if (moving.nb_frames !== undefined) picture.declaredFrames = Number(moving.nb_frames);
+    if (moving.avg_frame_rate && moving.avg_frame_rate !== '0/0') {
+      const rate = rational(moving.avg_frame_rate);
+      picture.framePeriodSeconds = rate.den / rate.num;
+    }
+    streams.push(picture);
+  }
+  streams.push(sound);
+  const edit = presentation.packets?.find(p => p.stream_index === audio.index)?.side_data_list?.find(s => s.skip_samples !== undefined);
+  return { duration, streams, demuxOptions, physicalMp3Samples, presentationPriming: edit?.skip_samples ?? 0, presentationPadding: edit?.discard_padding ?? 0 };
+}
+
+function accumulator(expected: StreamExpectation, report?: ValidationOptions['onProgress']) {
+  let tick = 0, frames = 0, samples = 0, start = Infinity, end = -Infinity, lastReport = -Infinity;
+  const audio = expected.kind === 'audio';
+  return {
+    setTimeBase(value: string) {
+      const base = rational(value);
+      tick = base.num / base.den;
+      if (audio && base.den !== expected.sampleRate! * base.num) throw Error('Invalid PCM evidence time base.');
+    },
+    packet(pts: number, length: number) {
+      if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(length) || length <= 0 || !tick) throw Error('Invalid decoded evidence.');
+      frames++;
+      if (audio) samples += length;
+      start = Math.min(start, pts * tick);
+      end = Math.max(end, (pts + length) * tick);
+      if (report && performance.now() - lastReport >= 1000) {
+        lastReport = performance.now();
+        report({ stream: expected.kind, decodedSeconds: end - start, expectedSeconds: expected.durationSeconds });
+      }
+    },
+    check(physicalSamples?: number) {
+      if (physicalSamples !== undefined && audio && samples !== physicalSamples) throw Error('Incomplete MPEG audio decode.');
+      const evidence: DecodedEvidence = { frames, ...(audio && { samples }), startSeconds: start, endSeconds: end };
+      checkCompleteness(expected, evidence);
+    },
+  };
+}
+
+async function decode(input: string, plan: Awaited<ReturnType<typeof expectations>>, ctx: OperationContext, report?: ValidationOptions['onProgress']) {
+  const counters = plan.streams.map(s => accumulator(s, report));
+  function onLine(line: string) {
+    if (line.startsWith('#tb ')) {
+      const match = /^#tb (\d+): (\d+\/\d+)$/.exec(line);
+      if (!match || !counters[Number(match[1])]) throw Error('Invalid framecrc time base.');
+      counters[Number(match[1])].setTimeBase(match[2]);
+    } else if (line && !line.startsWith('#')) {
+      const cols = line.split(',');
+      const counter = counters[Number(cols[0])];
+      if (cols.length < 6 || !counter) throw Error('Invalid framecrc stream.');
+      counter.packet(Number(cols[2]), Number(cols[3]));
+    }
+  }
+  const maps = plan.streams.flatMap(s => ['-map', s.kind === 'audio' ? '0:a:0' : '0:V:0']);
+  const video = plan.streams.some(s => s.kind === 'video');
+  // Each mapped stream retains its own clock and records. Wrapped video frames
+  // avoid a raw pixel copy; no mux-level timestamp is used as decode evidence.
+  try {
+    await runCommand('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-copyts',
+      ...plan.demuxOptions, '-i', input, ...maps, '-c:a', 'pcm_s16le',
+      ...(video ? ['-fps_mode:v', 'passthrough', '-enc_time_base:v', 'demux', '-c:v', 'wrapped_avframe'] : []),
+      '-f', 'framecrc', 'pipe:1'], ctx, { stdout: { mode: 'lines', maxLineBytes: 1024, onLine }, stderrTailBytes: 4096 });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Command execution failed.' && !('code' in error)) {
+      throw Error('FFmpeg strict decode failed.');
+    }
+    throw error;
+  }
+  try {
+    for (const counter of counters) counter.check(plan.physicalMp3Samples);
+  } catch (error) {
+    // Presentation edits are reported separately. Physical MP4 validation
+    // deducts zero samples, including at boundaries with explicit edit trims.
+    if (error instanceof Error) Object.assign(error, { presentationPriming: plan.presentationPriming, presentationPadding: plan.presentationPadding });
+    throw error;
+  }
+}
+
+async function validate(filePath: string, video: boolean, options: ValidationOptions = {}): Promise<MediaMetadata> {
   const input = path.resolve(filePath);
-  // execFile rejects both spawn failures and nonzero exit statuses. No shell interpolation.
-  const { stdout } = await execute('ffprobe', ['-v', 'error', '-show_entries',
-    'format=duration:stream=codec_type:stream_disposition=attached_pic', '-of', 'json', input],
-  { maxBuffer: 1024 * 1024 });
-  const probe = JSON.parse(stdout) as Probe;
-  if (!probe.streams?.some((stream) => stream.codec_type === 'audio')) throw new Error('Media is missing an audio stream');
-  if (video && !probe.streams.some((stream) => stream.codec_type === 'video' && !stream.disposition?.attached_pic)) {
-    throw new Error('Media is missing a video stream');
+  const ctx = options.context ?? createOperationContext();
+  try {
+    const plan = await runOperation(ctx, 'probe', child => expectations(input, video, child));
+    await runOperation(ctx, 'decode', child => decode(input, plan, child, options.onProgress), { mediaSeconds: plan.duration });
+    return { duration: plan.duration };
+  } finally {
+    if (!options.context) await ctx.scope.close();
   }
-  const duration = Number(probe.format?.duration);
-  if (!Number.isFinite(duration) || duration <= 0) throw new Error('Media duration must be positive');
-  const maps = video ? ['-map', '0:V:0', '-map', '0:a:0'] : ['-map', '0:a:0'];
-  const decoded = await execute('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode',
-    '-i', input, ...maps, '-progress', 'pipe:1', '-stats_period', '60', '-nostats', '-f', 'null', '-'],
-  { maxBuffer: 4 * 1024 * 1024 });
-  const times = [...decoded.stdout.matchAll(/^out_time_us=(\d+)$/gm)];
-  const decodedDuration = Number(times.at(-1)?.[1]) / 1_000_000;
-  // A truncated MP3 can decode successfully while its Xing header advertises the full duration.
-  // Permit encoder padding/timestamp rounding, but require the decoded timeline to reach the end.
-  if (!Number.isFinite(decodedDuration) || decodedDuration <= 0
-    || decodedDuration < duration - Math.max(0.1, duration * 0.01)) {
-    throw new Error('Media decode duration is incomplete');
-  }
-  return { duration };
 }
 
-export async function validateAudio(filePath: string): Promise<MediaMetadata> {
-  return validate(filePath, false);
+export function validateAudio(filePath: string, options?: ValidationOptions): Promise<MediaMetadata> {
+  return validate(filePath, false, options);
 }
 
-export async function validateVideo(filePath: string, expectedDuration?: number): Promise<MediaMetadata> {
+export async function validateVideo(filePath: string, expectedDuration?: number, options?: ValidationOptions): Promise<MediaMetadata> {
   if (expectedDuration !== undefined && (!Number.isFinite(expectedDuration) || expectedDuration <= 0)) {
-    throw new Error('Expected video duration must be positive');
+    throw Error('Expected video duration must be positive.');
   }
-  const metadata = await validate(filePath, true);
-  // Match the existing renderer's two-second allowance for muxing and frame boundaries.
-  if (expectedDuration !== undefined && Math.abs(metadata.duration - expectedDuration) > 2) {
-    throw new Error(`Video duration mismatch: expected ${expectedDuration}s, got ${metadata.duration}s`);
-  }
+  const metadata = await validate(filePath, true, options);
+  if (expectedDuration !== undefined && Math.abs(metadata.duration - expectedDuration) > 2) throw Error('Video duration mismatch.');
   return metadata;
 }
