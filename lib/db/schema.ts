@@ -32,58 +32,57 @@ export function getDatabasePath(): string {
 
 export function initializeDatabase(): Database.Database {
   const dbPath = getDatabasePath();
-  const existed = fs.existsSync(dbPath);
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new Database(dbPath);
-  db.pragma('foreign_keys = ON');
+  const db = new Database(dbPath, { timeout: 5000 });
+  try {
+    db.pragma('foreign_keys = ON');
+    db.transaction(() => {
+      // Decide what to create/migrate only after taking the writer lock. Another
+      // process may have initialized or upgraded this file while we waited.
+      let version = db.pragma('user_version', { simple: true }) as number;
+      const fresh = version === 0 && !db.prepare(`
+        SELECT 1 FROM sqlite_schema
+        WHERE name NOT GLOB 'sqlite_*'
+          AND type IN ('table', 'view', 'index', 'trigger')
+        LIMIT 1
+      `).get();
+      if (!fresh && ![3, 4, 5, 6, SCHEMA_VERSION].includes(version)) {
+        throw new Error(
+          `Database schema is v${version}, expected v${SCHEMA_VERSION}. ` +
+            `Run: npm run db:reset`
+        );
+      }
 
-  let version = db.pragma('user_version', { simple: true }) as number;
-  if (existed && version === 3) {
-    db.transaction(() => {
-      // schema v4 hop (shipped in product v5): mode + warnings. No data rewrite.
-      db.exec(`ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard';`);
-      db.exec(`ALTER TABLE jobs ADD COLUMN warnings TEXT;`);
-      db.pragma('user_version = 4');
-    })();
-    version = 4;
-  }
-  if (existed && version === 4) {
-    db.transaction(() => {
-      // schema v5 hop (shipped in product v6): agent-chosen length target. No data rewrite.
-      db.exec(`ALTER TABLE jobs ADD COLUMN target_words INTEGER;`);
-      db.exec(`ALTER TABLE jobs ADD COLUMN target_rationale TEXT;`);
-      db.pragma('user_version = 5');
-    })();
-    version = 5;
-  }
-  if (existed && version === 5) {
-    db.transaction(() => {
-      db.exec(`ALTER TABLE jobs ADD COLUMN queue_generation INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE jobs ADD COLUMN run_token TEXT;
-        ALTER TABLE jobs ADD COLUMN lease_until_ms INTEGER;
-        UPDATE jobs SET error_stage=status, status='FAILED', current_step='Failed',
-          error_message='Upgrade interrupted processing; retry manually to resume'
-        WHERE status IN ('QUEUED','PARSING_INPUTS','SCRIPT_GENERATION','AUDIO_SYNTHESIS','VIDEO_RENDER');`);
-      db.pragma('user_version = 6');
-    })();
-    version = 6;
-  }
-  if (existed && version === 6) {
-    db.transaction(() => {
-      db.exec(SELECTED_ARTIFACT_SCHEMA);
-      db.pragma('user_version = 7');
-    })();
-    version = 7;
-  }
-  if (existed && version !== SCHEMA_VERSION) {
-    db.close();
-    throw new Error(
-      `Database schema is v${version}, expected v${SCHEMA_VERSION}. ` +
-        `Run: npm run db:reset`
-    );
-  }
+      if (version === 3) {
+        // schema v4 hop (shipped in product v5): mode + warnings. No data rewrite.
+        db.exec(`ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard';`);
+        db.exec(`ALTER TABLE jobs ADD COLUMN warnings TEXT;`);
+        db.pragma('user_version = 4');
+        version = 4;
+      }
+      if (version === 4) {
+        // schema v5 hop (shipped in product v6): agent-chosen length target. No data rewrite.
+        db.exec(`ALTER TABLE jobs ADD COLUMN target_words INTEGER;`);
+        db.exec(`ALTER TABLE jobs ADD COLUMN target_rationale TEXT;`);
+        db.pragma('user_version = 5');
+        version = 5;
+      }
+      if (version === 5) {
+        db.exec(`ALTER TABLE jobs ADD COLUMN queue_generation INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE jobs ADD COLUMN run_token TEXT;
+          ALTER TABLE jobs ADD COLUMN lease_until_ms INTEGER;
+          UPDATE jobs SET error_stage=status, status='FAILED', current_step='Failed',
+            error_message='Upgrade interrupted processing; retry manually to resume'
+          WHERE status IN ('QUEUED','PARSING_INPUTS','SCRIPT_GENERATION','AUDIO_SYNTHESIS','VIDEO_RENDER');`);
+        db.pragma('user_version = 6');
+        version = 6;
+      }
+      if (version === 6) {
+        db.exec(SELECTED_ARTIFACT_SCHEMA);
+        db.pragma('user_version = 7');
+      }
 
-  db.exec(`
+      db.exec(`
     CREATE TABLE IF NOT EXISTS jobs (
       id TEXT PRIMARY KEY,
       status TEXT NOT NULL DEFAULT 'UPLOADED',
@@ -147,8 +146,13 @@ export function initializeDatabase(): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_artifacts_job_id ON artifacts(job_id);
     ${SELECTED_ARTIFACT_SCHEMA}
-  `);
+      `);
 
-  db.pragma(`user_version = ${SCHEMA_VERSION}`);
-  return db;
+      db.pragma(`user_version = ${SCHEMA_VERSION}`);
+    }).immediate();
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
