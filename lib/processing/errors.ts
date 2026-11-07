@@ -17,3 +17,6 @@ export class OwnershipLostError extends Error {}
 export function isInterruption(error: unknown): error is OperationTimeoutError | ShutdownError | OwnershipLostError {
   return error instanceof OperationTimeoutError || error instanceof ShutdownError || error instanceof OwnershipLostError;
 }
+
+export class OutputLimitError extends Error {}
+export class GuardFailureError extends Error {}
