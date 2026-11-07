@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { readTrackEdits, editCoverage, type TrackEdits } from './media-edits';
 import { checkCompleteness, inspectMp3, type DecodedEvidence, type StreamExpectation } from './media-completeness';
 import { createOperationContext, runOperation, type OperationContext } from './operation';
 import { runCommand } from './subprocess';
@@ -7,7 +8,7 @@ export interface MediaMetadata { duration: number }
 export interface ValidationProgress { stream: 'audio' | 'video'; decodedSeconds: number; expectedSeconds: number }
 export interface ValidationOptions { context?: OperationContext; onProgress?: (p: ValidationProgress) => void }
 interface Stream {
-  index: number; codec_type: string; codec_name: string; disposition?: { attached_pic?: number };
+  index: number; id?: string; start_pts?: number; tags?: { DURATION?: string }; codec_type: string; codec_name: string; disposition?: { attached_pic?: number };
   time_base: string; duration_ts?: number; avg_frame_rate?: string; nb_frames?: string; sample_rate?: string; extradata?: string;
 }
 interface Packet { stream_index: number; side_data_list?: { skip_samples?: number; discard_padding?: number }[] }
@@ -37,8 +38,8 @@ function aacFrameSamples(stream: Stream) {
 }
 
 async function expectations(input: string, video: boolean, ctx: OperationContext) {
-  const fields = 'format=format_name,duration:stream=codec_type,codec_name,index,sample_rate,' +
-    'nb_frames,time_base,duration_ts,avg_frame_rate,extradata:stream_disposition=attached_pic';
+  const fields = 'format=format_name,duration:stream=codec_type,codec_name,index,id,start_pts,sample_rate,' +
+    'nb_frames,time_base,duration_ts,avg_frame_rate,extradata:stream_tags=DURATION:stream_disposition=attached_pic';
   const presentation = await probe(input, ctx, fields + ':packet=stream_index:packet_side_data=skip_samples,discard_padding');
   const duration = Number(presentation.format.duration);
   if (!Number.isFinite(duration) || duration <= 0) throw Error('Media duration must be positive.');
@@ -54,15 +55,27 @@ async function expectations(input: string, video: boolean, ctx: OperationContext
   if (video && !moving) throw Error('Media is missing a video stream.');
   function expectation(stream: Stream, kind: 'audio' | 'video'): StreamExpectation {
     const timeBase = rational(stream.time_base);
-    const seconds = stream.duration_ts === undefined ? duration : stream.duration_ts * timeBase.num / timeBase.den;
+    const tag = stream.tags?.DURATION;
+    // FFmpeg's Matroska DURATION tag stores this track's endpoint on the
+    // container clock, including its start offset. It survives cluster loss.
+    let declaredEndpoint: number | undefined;
+    if (presentation.format.format_name.includes('matroska') && tag !== undefined) {
+      const fields = /^(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)$/.exec(tag);
+      if (!fields) throw Error('Invalid Matroska stream duration.');
+      declaredEndpoint = Number(fields[1]) * 3600 + Number(fields[2]) * 60 + Number(fields[3]);
+    }
+    const seconds = declaredEndpoint !== undefined ? declaredEndpoint - (stream.start_pts ?? 0) * timeBase.num / timeBase.den :
+      stream.duration_ts === undefined ? duration : stream.duration_ts * timeBase.num / timeBase.den;
     if (!Number.isFinite(seconds) || seconds <= 0) throw Error('Invalid media stream duration.');
     return { kind, timeBase, durationSeconds: seconds,
-      durationBasis: mp4 && stream.duration_ts !== undefined ? 'independently-declared' : 'estimated-from-content',
+      durationBasis: declaredEndpoint !== undefined || (mp4 && stream.duration_ts !== undefined) ? 'independently-declared' : 'estimated-from-content',
       primingSamples: 0, paddingSamples: 0 };
   }
   const sound = expectation(audio, 'audio');
   sound.sampleRate = Number(audio.sample_rate);
   if (!Number.isSafeInteger(sound.sampleRate) || sound.sampleRate <= 0) throw Error('Invalid audio sample rate.');
+  const aacSamples = audio.codec_name === 'aac' ? aacFrameSamples(audio) : undefined;
+  if (aacSamples) sound.framePeriodSeconds = aacSamples / sound.sampleRate;
   let physicalMp3Samples: number | undefined;
   if (presentation.format.format_name === 'mp3') {
     const { physicalSamples, ...mpeg } = await inspectMp3(input, ctx);
@@ -76,10 +89,8 @@ async function expectations(input: string, video: boolean, ctx: OperationContext
   } else if (mp4 && audio.nb_frames !== undefined) {
     const units = Number(audio.nb_frames);
     if (!Number.isSafeInteger(units) || units <= 0) throw Error('Invalid audio sample table.');
-    const samples = audio.codec_name === 'aac' ? aacFrameSamples(audio) : undefined;
-    if (samples) {
-      sound.framePeriodSeconds = samples / sound.sampleRate;
-      sound.declaredSamples = units * samples;
+    if (aacSamples) {
+      sound.declaredSamples = units * aacSamples;
     } else if (audio.codec_name.startsWith('pcm_')) {
       sound.declaredSamples = audio.duration_ts! * sound.timeBase.num * sound.sampleRate / sound.timeBase.den;
     } else {
@@ -97,13 +108,16 @@ async function expectations(input: string, video: boolean, ctx: OperationContext
     streams.push(picture);
   }
   streams.push(sound);
+  const ids = streams.map(s => Number(s.kind === 'audio' ? audio.id : moving?.id));
+  const trackEdits = mp4 ? await readTrackEdits(input, ctx, ids) : undefined;
   const edit = presentation.packets?.find(p => p.stream_index === audio.index)?.side_data_list?.find(s => s.skip_samples !== undefined);
-  return { duration, streams, demuxOptions, physicalMp3Samples, presentationPriming: edit?.skip_samples ?? 0, presentationPadding: edit?.discard_padding ?? 0 };
+  return { duration, streams, edits: ids.map(id => trackEdits?.get(id)), demuxOptions, physicalMp3Samples, presentationPriming: edit?.skip_samples ?? 0, presentationPadding: edit?.discard_padding ?? 0 };
 }
 
-function accumulator(expected: StreamExpectation, report?: ValidationOptions['onProgress']) {
+function accumulator(expected: StreamExpectation, edits: TrackEdits | undefined, report?: ValidationOptions['onProgress']) {
   let tick = 0, frames = 0, samples = 0, start = Infinity, end = -Infinity, lastReport = -Infinity;
   const audio = expected.kind === 'audio';
+  const coverage = edits && editCoverage(edits);
   return {
     setTimeBase(value: string) {
       const base = rational(value);
@@ -112,6 +126,7 @@ function accumulator(expected: StreamExpectation, report?: ValidationOptions['on
     },
     packet(pts: number, length: number) {
       if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(length) || length <= 0 || !tick) throw Error('Invalid decoded evidence.');
+      coverage?.frame(pts * tick, (pts + length) * tick);
       frames++;
       if (audio) samples += length;
       start = Math.min(start, pts * tick);
@@ -125,12 +140,13 @@ function accumulator(expected: StreamExpectation, report?: ValidationOptions['on
       if (physicalSamples !== undefined && audio && samples !== physicalSamples) throw Error('Incomplete MPEG audio decode.');
       const evidence: DecodedEvidence = { frames, ...(audio && { samples }), startSeconds: start, endSeconds: end };
       checkCompleteness(expected, evidence);
+      coverage?.check(start, end);
     },
   };
 }
 
 async function decode(input: string, plan: Awaited<ReturnType<typeof expectations>>, ctx: OperationContext, report?: ValidationOptions['onProgress']) {
-  const counters = plan.streams.map(s => accumulator(s, report));
+  const counters = plan.streams.map((s, i) => accumulator(s, plan.edits[i], report));
   function onLine(line: string) {
     if (line.startsWith('#tb ')) {
       const match = /^#tb (\d+): (\d+\/\d+)$/.exec(line);

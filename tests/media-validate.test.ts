@@ -162,3 +162,53 @@ it('compares headerless MPEG frame boundaries with decoded PCM without inventing
     await expect(validateAudio(file, { context })).rejects.toThrow(/incomplete/i);
   } finally { await context.scope.close(); }
 });
+describe('declared presentation ranges', () => {
+  it.each([5, 50])('rejects an AAC edit starting %is into an intact 3s track', async start => {
+    const file = av(dir, 'bad-edit-' + start + '.mp4', 3, 3);
+    const bytes = fs.readFileSync(file);
+    const audioEdit = bytes.indexOf('elst', bytes.indexOf('elst') + 4);
+    expect(bytes.readUInt32BE(audioEdit + 8)).toBe(1);
+    bytes.writeInt32BE(start * 44100, audioEdit + 16);
+    fs.writeFileSync(file, bytes);
+    await expect(validateVideo(file, 3)).rejects.toThrow();
+  });
+  it('rejects an edit whose end extends beyond a partially playable audio track', async () => {
+    const file = av(dir, 'partly-playable.mp4', 3, 3);
+    const bytes = fs.readFileSync(file);
+    const audioEdit = bytes.indexOf('elst', bytes.indexOf('elst') + 4);
+    bytes.writeInt32BE(44100, audioEdit + 16);
+    fs.writeFileSync(file, bytes);
+    await expect(validateVideo(file, 3)).rejects.toThrow();
+  });
+  it('rejects a complete-cluster cut when Matroska still advertises both original stream endpoints', async () => {
+    const file = encode(dir, 'cluster-cut.mkv', '-i', av(dir, 'mkv-input.mp4', 6, 5), '-c', 'copy',
+      '-cluster_time_limit', '500', '-cluster_size_limit', '4096');
+    await expect(validateVideo(file, 6)).resolves.toMatchObject({ duration: expect.any(Number) });
+    const bytes = fs.readFileSync(file);
+    const cluster = Buffer.from([0x1f, 0x43, 0xb6, 0x75]);
+    const cut = bytes.indexOf(cluster, Math.floor(bytes.length / 2));
+    expect(cut).toBeGreaterThan(0);
+    fs.truncateSync(file, cut);
+    await expect(validateVideo(file, 6)).rejects.toThrow();
+  });
+});
+
+it('accepts a fragmented MP4 with an open-ended edit beginning at real media', async () => {
+  const source = av(dir, 'fragment-source.mp4', 3, 3);
+  const file = encode(dir, 'fragment-edits.mp4', '-i', source, '-c', 'copy', '-movflags', 'delay_moov+frag_keyframe');
+  await expect(validateVideo(file, 3)).resolves.toMatchObject({ duration: expect.any(Number) });
+});
+
+it('normalizes a delayed Matroska audio tag on its own clock and checks its tail independently', async () => {
+  const file = encode(dir, 'delayed.mkv', '-f', 'lavfi', '-i', 'color=c=blue:s=64x64:r=30:d=4',
+    '-itsoffset', '1.25', '-f', 'lavfi', '-i', 'sine=sample_rate=44100:duration=2', '-c:v', 'libx264', '-c:a', 'aac');
+  await expect(validateVideo(file, 4)).resolves.toMatchObject({ duration: 4 });
+  // Extend only the stored audio endpoint. All video packets and the 4s
+  // video tag still reach the container end, masking this deficit in a mux clock.
+  const bytes = fs.readFileSync(file);
+  const endpoint = bytes.indexOf('00:00:03.');
+  expect(endpoint).toBeGreaterThan(0);
+  bytes.write('00:00:03.900000000', endpoint, 'ascii');
+  fs.writeFileSync(file, bytes);
+  await expect(validateVideo(file, 4)).rejects.toThrow(/incomplete/i);
+});

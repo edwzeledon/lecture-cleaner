@@ -82,6 +82,7 @@ async function main() {
     cache: 'Checksums warm input pages; OS cache retained across sequential runs; fresh process and scratch outputs per sample.',
     startedAt: new Date().toISOString(), baseline: git(roots.baseline, 'rev-parse', 'HEAD'), candidate: git(roots.candidate, 'rev-parse', 'HEAD'),
     candidateValidatorSha256: await digest(path.join(roots.candidate, 'lib/processing/media-validate.ts')),
+    candidateEditReaderSha256: await digest(path.join(roots.candidate, 'lib/processing/media-edits.ts')),
     candidatePolicySha256: await digest(path.join(roots.candidate, 'lib/processing/media-completeness.ts')), pairs };
   await fs.writeFile(path.join(out, 'environment.json'), JSON.stringify(metadata, null, 2) + '\n');
   const summary = [];
