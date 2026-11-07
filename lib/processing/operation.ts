@@ -28,10 +28,12 @@ export interface OperationContext {
 type Interruption = { reason: OperationTimeoutError | ShutdownError | OwnershipLostError; at: number };
 interface ActiveSpan {
   deadlineOwner: OperationName;
+  reserve(cause: Interruption): Interruption;
   interrupt(cause: Interruption): void;
 }
 const active = new WeakMap<AbortSignal, ActiveSpan>();
 const interrupted = new WeakMap<AbortSignal, Interruption>();
+const scopeClosing = new WeakMap<OperationScope, AbortSignal>();
 
 function signalInterruption(signal: AbortSignal): Interruption {
   const existing = interrupted.get(signal);
@@ -41,36 +43,45 @@ function signalInterruption(signal: AbortSignal): Interruption {
   return cause;
 }
 
+function currentInterruption(signal: AbortSignal): Interruption | undefined {
+  return signal.aborted ? signalInterruption(signal) : interrupted.get(signal);
+}
+
 export function remainingTermGraceMs(ctx: OperationContext): number {
-  if (!ctx.signal.aborted) return 5000;
-  return Math.max(0, Math.ceil(signalInterruption(ctx.signal).at + 5000 - performance.now()));
+  const cause = currentInterruption(ctx.signal);
+  return cause ? Math.max(0, Math.ceil(cause.at + 5000 - performance.now())) : 5000;
 }
 
 function createScope(signal: AbortSignal): OperationScope {
-  let sealed = false;
+  const closing = new AbortController();
   let pending = 0;
   let drain!: () => void;
   const drained = new Promise<void>(resolve => { drain = resolve; });
-  return {
+  const scope: OperationScope = {
     drained,
     track(barrier) {
-      if (signal.aborted) throw signalInterruption(signal).reason;
-      if (sealed) throw new Error('Operation scope is closed.');
+      const cause = currentInterruption(signal);
+      if (cause) throw cause.reason;
+      closing.signal.throwIfAborted();
       pending++;
       void barrier.then(() => {
         pending--;
-        if (sealed && pending === 0) drain();
+        if (closing.signal.aborted && pending === 0) drain();
       }, () => {
         // Rejection is not evidence of termination. The host owns fatal shutdown.
         writeDiagnostic('pipeline', { code: 'cleanup-uncertain', message: '' });
       });
     },
     close() {
-      sealed = true;
+      if (!closing.signal.aborted) {
+        closing.abort(currentInterruption(signal)?.reason ?? new Error('Operation scope is closed.'));
+      }
       if (pending === 0) drain();
       return drained;
     },
   };
+  scopeClosing.set(scope, closing.signal);
+  return scope;
 }
 
 export function createOperationContext(options: {
@@ -96,12 +107,13 @@ export function createOperationContext(options: {
 }
 
 function checkDeadline(ctx: OperationContext, owner: OperationName): void {
-  if (ctx.signal.aborted) throw signalInterruption(ctx.signal).reason;
+  const cause = currentInterruption(ctx.signal);
+  if (cause) throw cause.reason;
   const now = performance.now();
   if (ctx.deadlineMs !== null && now >= ctx.deadlineMs) {
     const reason = new OperationTimeoutError(owner);
     active.get(ctx.signal)?.interrupt({ reason, at: now });
-    throw reason;
+    throw currentInterruption(ctx.signal)?.reason ?? reason;
   }
 }
 
@@ -112,14 +124,20 @@ export function throwIfInterrupted(ctx: OperationContext): void {
 export async function abortableDelay(ms: number, ctx: OperationContext): Promise<void> {
   throwIfInterrupted(ctx);
   if (!Number.isFinite(ms) || ms < 0 || ms > 2147483647) throw new RangeError('Invalid delay.');
+  const closing = scopeClosing.get(ctx.scope);
+  const stop = closing ? AbortSignal.any([ctx.signal, closing]) : ctx.signal;
+  stop.throwIfAborted();
   const delay = ctx.deadlineMs === null ? ms : Math.min(ms, ctx.deadlineMs - performance.now());
   await new Promise<void>((resolve, reject) => {
-    const abort = () => { clearTimeout(timer); reject(signalInterruption(ctx.signal).reason); };
+    const abort = () => {
+      clearTimeout(timer);
+      reject(currentInterruption(ctx.signal)?.reason ?? stop.reason);
+    };
     const timer = setTimeout(() => {
-      ctx.signal.removeEventListener('abort', abort);
+      stop.removeEventListener('abort', abort);
       resolve();
     }, Math.max(1, Math.ceil(delay)));
-    ctx.signal.addEventListener('abort', abort, { once: true });
+    stop.addEventListener('abort', abort, { once: true });
   });
   throwIfInterrupted(ctx);
 }
@@ -149,14 +167,24 @@ export async function runOperation<T>(
     ...eventFields(ctx.identity, details, ctx.operationId), operation: name, operationId: child.operationId,
   };
 
+  // Reserve the cause throughout the ancestry before any synchronous abort
+  // listener can initiate a competing shutdown or ownership interruption.
+  function reserve(cause: Interruption): Interruption {
+    const first = interrupted.get(signal);
+    if (first) return first;
+    const canonical = parent?.reserve(cause) ?? cause;
+    interrupted.set(signal, canonical);
+    return canonical;
+  }
+
   function interrupt(cause: Interruption) {
     if (signal.aborted) return;
-    interrupted.set(signal, cause);
-    controller.abort(cause.reason);
+    const first = reserve(cause);
+    controller.abort(first.reason);
     void scope.close();
-    parent?.interrupt(cause);
+    parent?.interrupt(first);
   }
-  active.set(signal, { deadlineOwner, interrupt });
+  active.set(signal, { deadlineOwner, reserve, interrupt });
   const fromParent = () => interrupt(signalInterruption(ctx.signal));
   ctx.signal.addEventListener('abort', fromParent, { once: true });
   const expire = () => interrupt({ reason: new OperationTimeoutError(deadlineOwner), at: performance.now() });

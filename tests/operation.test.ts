@@ -214,3 +214,56 @@ it('rejects a pre-aborted root with the canonical ownership error', async () => 
   expect(isInterruption(new Error())).toBe(false);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it('retains one nested timeout reason and timestamp when an abort listener triggers shutdown', async () => {
+  const source = new AbortController();
+  const events: OperationEvent[] = [];
+  const root = createOperationContext({ signal: source.signal, emit: e => events.push(e), limits: { probe: 8 } });
+  let outer!: OperationContext;
+  let inner!: OperationContext;
+  const result = runOperation(root, 'startup', owner => {
+    outer = owner;
+    return runOperation(owner, 'probe', async probe => {
+      inner = probe;
+      probe.signal.addEventListener('abort', () => {
+        vi.advanceTimersByTime(2);
+        source.abort(new ShutdownError());
+      }, { once: true });
+      return gate<void>().promise;
+    });
+  }).catch(error => error);
+  await vi.advanceTimersByTimeAsync(8);
+  expect(inner.signal.reason).toBeInstanceOf(OperationTimeoutError);
+  expect(await result).toBe(inner.signal.reason);
+  expect(outer.signal.reason).toBe(inner.signal.reason);
+  expect(events.filter(event => event.phase === 'end').map(event => event.cancelledAtMs)).toEqual([8, 8]);
+});
+
+it('clears a losing delay and settles its waiter as soon as the successful scope closes', async () => {
+  const root = createOperationContext();
+  let child!: OperationContext;
+  let waiter!: Promise<unknown>;
+  const result = runOperation(root, 'model', async c => {
+    child = c;
+    const delay = abortableDelay(150, c);
+    waiter = delay.catch(error => error);
+    return Promise.race([Promise.resolve('winner'), delay]);
+  });
+  expect(await result).toBe('winner');
+  expect(getEventListeners(child.signal, 'abort')).toHaveLength(0);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(await waiter).toBeInstanceOf(Error);
+  await expect(abortableDelay(150, child)).rejects.toThrow();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('still cancels a delay from its context signal when the enclosing scope stays open', async () => {
+  const root = createOperationContext();
+  const owner = new AbortController();
+  const reason = new OwnershipLostError();
+  const delay = abortableDelay(150, { ...root, signal: owner.signal }).catch(error => error);
+  owner.abort(reason);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(await delay).toBe(reason);
+  await root.scope.close();
+});
