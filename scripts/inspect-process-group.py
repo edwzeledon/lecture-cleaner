@@ -51,15 +51,29 @@ def validate_proc_mounts(data):
         raise ValueError("missing procfs root")
 
 
-def fork_count():
-    if os.readlink("/proc/self") != str(os.getpid()):
-        raise ValueError("different PID namespace")
+def validate_procfs_view():
     with open("/proc/self/mountinfo", "rb") as stream:
         require_procfs(stream.fileno())
         mounts = stream.read(MAX_ENV + 1)
     if len(mounts) > MAX_ENV:
         raise ValueError("mount table bound")
     validate_proc_mounts(mounts)
+    with open("/proc/self/status", "rb") as stream:
+        require_procfs(stream.fileno())
+        status = stream.read(65537)
+    if len(status) > 65536:
+        raise ValueError("process status bound")
+    # Kernel emits one value per PID namespace from the procfs mount down to
+    # this task's active namespace. Equal numbers in distinct levels are common.
+    pid = str(os.getpid()).encode()
+    for label in (b"NStgid:", b"NSpid:"):
+        rows = [line.split()[1:] for line in status.splitlines() if line.startswith(label)]
+        if rows != [[pid]]:
+            raise ValueError("ambiguous procfs PID namespace")
+
+
+def fork_count():
+    validate_procfs_view()
     with open("/proc/stat", "rb") as stream:
         require_procfs(stream.fileno())
         data = stream.read(MAX_ENV + 1)
@@ -102,12 +116,17 @@ def linux_members(group):
 
 
 def linux_witness(pid, expected):
-    with open(f"/proc/{pid}/environ", "rb") as stream:
-        require_procfs(stream.fileno())
-        env = stream.read(MAX_ENV + 1)
-    if len(env) > MAX_ENV:
-        raise ValueError("environment bound")
-    return expected in env.split(b"\0")
+    # The new executable can be visible while its initial environment is still
+    # empty. Reopen once under the caller's pidfd; only a positive match counts.
+    for _ in range(2):
+        with open(f"/proc/{pid}/environ", "rb") as stream:
+            require_procfs(stream.fileno())
+            env = stream.read(MAX_ENV + 1)
+        if len(env) > MAX_ENV:
+            raise ValueError("environment bound")
+        if env:
+            return expected in env.split(b"\0")
+    return False
 
 
 def darwin_info(pid):
@@ -198,6 +217,8 @@ def group_exists(group):
 
 
 def inspect(group, birth, guard_id, sig):
+    if sys.platform == "linux":
+        validate_procfs_view()
     try:
         leader = info(group)
         if leader[3] != birth or leader[0] != group or (not leader[2] and leader[1] != group):
@@ -288,6 +309,8 @@ def main():
     if pid <= 1 or sys.version_info < (3, 9):
         raise ValueError("unsupported inspector")
     if action == "birth":
+        if sys.platform == "linux":
+            validate_procfs_view()
         with pinned(pid) as fd:
             state = info(pid)
             if state[:2] != (pid, pid) or state[2] or not has_witness(pid, ("LECTURE_GUARD_LAUNCH="+args[0]).encode()):

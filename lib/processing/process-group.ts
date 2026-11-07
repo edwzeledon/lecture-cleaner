@@ -52,30 +52,59 @@ export function armCleanupWatchdog(ms?: number) {
 }
 
 export async function recoverGuard(identity: GuardIdentity, options: RecoveryOptions): Promise<WorkloadCleanupEvidence> {
-  const deadline = performance.now() + options.termGraceMs;
+  const termDeadline = performance.now() + options.termGraceMs;
+  let confirmBy = termDeadline + inspectionBudgetMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let uncertain = false;
+
+  function disarm() {
+    clearTimeout(timer);
+    options.force?.removeEventListener('abort', force);
+  }
+  function reportUncertain() {
+    if (uncertain) return;
+    uncertain = true;
+    disarm();
+    try { void Promise.resolve(options.onCleanupUncertain()).catch(() => armCleanupWatchdog()); }
+    catch { armCleanupWatchdog(); }
+  }
+  function arm() {
+    clearTimeout(timer);
+    const left = confirmBy - performance.now();
+    if (left <= 0) reportUncertain();
+    else timer = setTimeout(arm, Math.min(2147483647, Math.ceil(left)));
+  }
+  function force() {
+    confirmBy = Math.min(confirmBy, performance.now() + inspectionBudgetMs);
+    arm();
+  }
+
   try {
     if (identity.pid !== identity.pgid || !Number.isSafeInteger(identity.pid) || identity.pid <= 1 ||
         !Number.isFinite(options.termGraceMs) || options.termGraceMs < 0) throw new Error('Invalid guard identity.');
+    // This timer is independent of execFile's kill/close callback. A blocked
+    // inspector cannot prevent the owner from arming its fatal shutdown policy.
+    options.force?.addEventListener('abort', force, {once:true});
+    if (options.force?.aborted) force();
+    else arm();
     let sentTerm = false;
-    let confirmBy = Infinity;
-    for (;;) {
-      const signal = options.force?.aborted || performance.now() >= deadline ? constants.signals.SIGKILL :
+    while (!uncertain && performance.now() < confirmBy) {
+      const signal = options.force?.aborted || performance.now() >= termDeadline ? constants.signals.SIGKILL :
         sentTerm ? 0 : constants.signals.SIGTERM;
-      if (signal === constants.signals.SIGKILL && confirmBy === Infinity) {
-        confirmBy = performance.now() + inspectionBudgetMs;
-      }
       const observation = await inspect(['scan', String(identity.pgid), identity.processStartToken, identity.guardId, String(signal)]);
+      // Timers can be delayed by the event loop; check the clock before accepting
+      // the observation even if the timer callback hasn't run yet.
+      if (uncertain || performance.now() >= confirmBy) break;
       if (observation === 'absent') return { guardId: identity.guardId, guard: 'absent', workload: 'terminated' };
       if (observation !== 'live' && observation !== 'changed') throw new Error('Unknown observation.');
-      if (performance.now() >= confirmBy) throw new Error('Termination confirmation timed out.');
       if (observation === 'live') sentTerm = true;
       await delay(50);
     }
   } catch {
-    // Unknown is terminal for this observer. A later empty table cannot turn an
-    // ambiguous observation into proof. The owning process has its own watchdog.
-    try { void Promise.resolve(options.onCleanupUncertain()).catch(() => armCleanupWatchdog()); }
-    catch { armCleanupWatchdog(); }
-    return new Promise<never>(() => {});
+    // A failed inspection is terminal for this observer.
+  } finally {
+    disarm();
   }
+  reportUncertain();
+  return new Promise<never>(() => {});
 }

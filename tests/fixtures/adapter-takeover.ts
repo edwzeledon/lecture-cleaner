@@ -59,12 +59,21 @@ export async function auditAdapterTakeover() {
         catch (err) { if ((err as NodeJS.ErrnoException).code === 'ENXIO') return false; throw err; }
       }
       const until = performance.now()+15000;
-      const inspect = (entry:GuardIdentity):Row[] => JSON.parse(execFileSync(python,['-I','-S','tests/fixtures/observe-adapter.py',
+      const inspect = (entry:GuardIdentity):Row[] | null => JSON.parse(execFileSync(python,['-I','-S','tests/fixtures/observe-adapter.py',
         String(entry.pgid),entry.processStartToken,entry.guardId],{encoding:'utf8',timeout:2500}));
+      async function completeSnapshot(entry: GuardIdentity): Promise<Row[]> {
+        const deadline = performance.now() + 2000;
+        for (;;) {
+          const rows = inspect(entry);
+          if (rows !== null) return rows;
+          if (performance.now() >= deadline) throw Error(name+' adapter observation remained incomplete');
+          await delay(20);
+        }
+      }
       try {
         while (!ended && !uncertain && performance.now()<until) {
           if (id) {
-            observed=inspect(id);
+            observed=await completeSnapshot(id);
             if (observed.some(row=>expected.test(row[1])) && readyForInput()) break;
           }
           await delay(10);
@@ -77,7 +86,7 @@ export async function auditAdapterTakeover() {
         execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(id.pid),'SIGKILL'],{timeout:2500});
         while (!ended && !uncertain && performance.now()<until) await delay(20);
         const result = ended ? await commandResult : undefined;
-        const survivors = inspect(id);
+        const survivors = await completeSnapshot(id);
         if (uncertain || !ended || !(result instanceof GuardFailureError) || cleaned?.workload!=='terminated' ||
             cleaned.guard!=='reaped' || survivors.length) {
           throw Error(name+' takeover failed: '+JSON.stringify({uncertain,ended,error:result?.constructor?.name,cleaned,survivors}));
@@ -87,7 +96,7 @@ export async function auditAdapterTakeover() {
         if (writer !== undefined) closeSync(writer);
         // Only after the assertion, clean remaining test identities on failure.
         if (id) {
-          for (const [pid] of inspect(id)) {
+          for (const [pid] of await completeSnapshot(id)) {
             execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(pid),'SIGKILL'],{timeout:2500});
           }
           execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(id.pid),'SIGKILL'],{timeout:2500});

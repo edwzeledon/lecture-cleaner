@@ -403,3 +403,32 @@ test('a repeatedly observed survivor after KILL triggers fatal shutdown and reta
   await until(()=>unknown === 1,3500);
   expect(settled).toBe(false);
 });
+
+test('confirmation deadline fires while inspection is in flight and fences late absence', () => {
+  const probe = `
+    const assert = require('node:assert/strict');
+    let scans = 0, fatals = 0, forcedFatals = 0, overdueFatals = 0, settled = false, finish;
+    let clockOffset = 0;
+    const now = performance.now.bind(performance);
+    Object.defineProperty(performance,'now',{value:()=>now()+clockOffset});
+    require('node:child_process').execFile = (bin,args,opts,callback) => {
+      if (args.includes('forced')) return; // no inspection callback, even before KILL
+      if (args.includes('overdue')) { clockOffset+=2100; callback(null,'"absent"'); return; }
+      if (++scans === 1) callback(null, '"live"'); else finish = callback;
+    };
+    const {recoverGuard} = require('./lib/processing/process-group.ts');
+    const id = {pid:700, pgid:700, guardId:'fixture', processStartToken:'7'};
+    recoverGuard(id, {termGraceMs:0,onCleanupUncertain(){fatals++;}}).then(()=>{settled=true;});
+    const force = new AbortController();
+    recoverGuard({...id,guardId:'forced'}, {termGraceMs:5000,force:force.signal,onCleanupUncertain(){forcedFatals++;}}).then(()=>{settled=true;});
+    force.abort();
+    setTimeout(() => {
+      assert.deepEqual([scans,fatals,forcedFatals,settled], [2,1,1,false]);
+      finish(null, '"absent"');
+      // The response runs after the monotonic cutoff, before its queued timer.
+      recoverGuard({...id,guardId:'overdue'}, {termGraceMs:0,onCleanupUncertain(){overdueFatals++;}}).then(()=>{settled=true;});
+      setImmediate(() => assert.deepEqual([scans,fatals,forcedFatals,overdueFatals,settled], [2,1,1,1,false]));
+    }, 2300);
+  `;
+  execFileSync(process.execPath, ['--import','tsx','-e',probe], {stdio:'pipe',timeout:5000});
+});

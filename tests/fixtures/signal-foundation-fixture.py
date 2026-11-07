@@ -12,9 +12,10 @@ expected = ("LC_FOUNDATION_FIXTURE=" + os.environ["LC_FOUNDATION_FIXTURE"]).enco
 sent = False
 try:
     if sys.platform == "linux":
+        helpers["validate_procfs_view"]()
         fd = os.pidfd_open(pid)
         try:
-            if helpers["linux_witness"](pid, expected):
+            if helpers["linux_witness"](pid, expected) and not helpers["handle_exited"](fd):
                 signal.pidfd_send_signal(fd, sig)
                 sent = True
         finally:
