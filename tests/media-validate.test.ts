@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -211,4 +212,29 @@ it('normalizes a delayed Matroska audio tag on its own clock and checks its tail
   bytes.write('00:00:03.900000000', endpoint, 'ascii');
   fs.writeFileSync(file, bytes);
   await expect(validateVideo(file, 4)).rejects.toThrow(/incomplete/i);
+});
+
+describe('Opus in Matroska', () => {
+  it.each([2.5, 20, 120])('accepts a complete %ims packet stream before and after remux', async period => {
+    const file = encode(dir, 'opus-' + period + '.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=3',
+      '-c:a', 'libopus', '-frame_duration', String(period));
+    await expect(validateAudio(file)).resolves.toMatchObject({ duration: expect.any(Number) });
+    const remux = encode(dir, 'opus-copy-' + period + '.mka', '-v', 'fatal', '-i', file, '-c', 'copy');
+    await expect(validateAudio(remux)).resolves.toMatchObject({ duration: expect.any(Number) });
+  });
+  it('rejects a clean cluster cut with the original Opus endpoint tag and no decoder error', async () => {
+    const file = encode(dir, 'opus-cut.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=3',
+      '-c:a', 'libopus', '-cluster_time_limit', '150');
+    const bytes = fs.readFileSync(file);
+    const cluster = Buffer.from([0x1f, 0x43, 0xb6, 0x75]);
+    const cut = bytes.indexOf(cluster, Math.floor(bytes.length * 0.7));
+    expect(cut).toBeGreaterThan(0);
+    fs.truncateSync(file, cut);
+    const pcm = execFileSync('ffmpeg', ['-nostdin', '-v', 'fatal', '-xerror', '-err_detect', 'explode',
+      '-i', file, '-map', '0:a:0', '-f', 's16le', 'pipe:1'], { maxBuffer: 512 * 1024 });
+    expect(pcm.length).toBeGreaterThan(0);
+    expect(pcm.length).toBeLessThan(3 * 48000 * 2);
+    expect(fs.readFileSync(file).includes(Buffer.from('00:00:03.008000000'))).toBe(true);
+    await expect(validateAudio(file)).rejects.toThrow();
+  });
 });

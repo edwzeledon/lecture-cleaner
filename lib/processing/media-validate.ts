@@ -9,7 +9,7 @@ export interface ValidationProgress { stream: 'audio' | 'video'; decodedSeconds:
 export interface ValidationOptions { context?: OperationContext; onProgress?: (p: ValidationProgress) => void }
 interface Stream {
   index: number; id?: string; start_pts?: number; tags?: { DURATION?: string }; codec_type: string; codec_name: string; disposition?: { attached_pic?: number };
-  time_base: string; duration_ts?: number; avg_frame_rate?: string; nb_frames?: string; sample_rate?: string; extradata?: string;
+  time_base: string; duration_ts?: number; avg_frame_rate?: string; nb_frames?: string; sample_rate?: string; initial_padding?: number; extradata?: string;
 }
 interface Packet { stream_index: number; side_data_list?: { skip_samples?: number; discard_padding?: number }[] }
 interface Probe { streams: Stream[]; format: { duration?: string; format_name: string }; packets?: Packet[] }
@@ -37,8 +37,41 @@ function aacFrameSamples(stream: Stream) {
   return bits & 4 ? 960 : 1024;
 }
 
+// The Matroska tag uses block timestamps. FFmpeg subtracts CodecDelay when it
+// demuxes Opus packet PTS, and the final packet may explicitly discard PCM.
+// Compare on the coded clock first, then verify the audible end after decoding.
+async function opusAudibleEnd(input: string, ctx: OperationContext, stream: Stream, expected: StreamExpectation) {
+  const tick = expected.timeBase.num / expected.timeBase.den;
+  const rate = expected.sampleRate!;
+  const delay = stream.initial_padding ?? 0;
+  if (!Number.isSafeInteger(delay) || delay < 0) throw Error('Invalid Opus codec delay.');
+  const tagEnd = expected.durationSeconds + (stream.start_pts ?? 0) * tick;
+  const requiredCodedEnd = tagEnd - delay / rate;
+  let codedEnd = -Infinity, discard = 0;
+  await runCommand('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
+    '-read_intervals', Math.max(0, requiredCodedEnd - 1).toFixed(6) + '%',
+    '-show_entries', 'packet=pts,duration:packet_side_data=discard_padding', '-of', 'compact', input], ctx, {
+    stdout: { mode: 'lines', maxLineBytes: 1024, onLine(line) {
+      if (!line) return;
+      const packet = /^packet\|pts=(-?\d+)\|duration=(\d+)(?:\||$)/.exec(line);
+      if (!packet) throw Error('Invalid Opus packet timing.');
+      const pts = Number(packet[1]), length = Number(packet[2]);
+      discard = Number(/(?:\||:)discard_padding=(\d+)(?:\||$)/.exec(line)?.[1] ?? 0);
+      if (!Number.isSafeInteger(pts + length) || !length || !Number.isSafeInteger(discard) ||
+          discard > (length + 1) * tick * rate) throw Error('Invalid Opus terminal padding.');
+      codedEnd = (pts + length) * tick;
+    } }, stderrTailBytes: 4096,
+  });
+  // Both times are rounded to container ticks. No codec-period allowance is
+  // needed: even a very long final Opus packet needs explicit discard metadata.
+  if (codedEnd + Math.min(0.1, 2 * tick) + Number.EPSILON * tagEnd < requiredCodedEnd) {
+    throw Error('Incomplete Matroska Opus packet timeline.');
+  }
+  return codedEnd - discard / rate;
+}
+
 async function expectations(input: string, video: boolean, ctx: OperationContext) {
-  const fields = 'format=format_name,duration:stream=codec_type,codec_name,index,id,start_pts,sample_rate,' +
+  const fields = 'format=format_name,duration:stream=codec_type,codec_name,index,id,start_pts,sample_rate,initial_padding,' +
     'nb_frames,time_base,duration_ts,avg_frame_rate,extradata:stream_tags=DURATION:stream_disposition=attached_pic';
   const presentation = await probe(input, ctx, fields + ':packet=stream_index:packet_side_data=skip_samples,discard_padding');
   const duration = Number(presentation.format.duration);
@@ -97,6 +130,8 @@ async function expectations(input: string, video: boolean, ctx: OperationContext
       sound.declaredFrames = units;
     }
   }
+  const opusEnd = audio.codec_name === 'opus' && presentation.format.format_name.includes('matroska') && audio.tags?.DURATION !== undefined
+    ? await opusAudibleEnd(input, ctx, audio, sound) : undefined;
   const streams = [];
   if (video && moving) {
     const picture = expectation(moving, 'video');
@@ -111,7 +146,7 @@ async function expectations(input: string, video: boolean, ctx: OperationContext
   const ids = streams.map(s => Number(s.kind === 'audio' ? audio.id : moving?.id));
   const trackEdits = mp4 ? await readTrackEdits(input, ctx, ids) : undefined;
   const edit = presentation.packets?.find(p => p.stream_index === audio.index)?.side_data_list?.find(s => s.skip_samples !== undefined);
-  return { duration, streams, edits: ids.map(id => trackEdits?.get(id)), demuxOptions, physicalMp3Samples, presentationPriming: edit?.skip_samples ?? 0, presentationPadding: edit?.discard_padding ?? 0 };
+  return { duration, streams, opusEnd, edits: ids.map(id => trackEdits?.get(id)), demuxOptions, physicalMp3Samples, presentationPriming: edit?.skip_samples ?? 0, presentationPadding: edit?.discard_padding ?? 0 };
 }
 
 function accumulator(expected: StreamExpectation, edits: TrackEdits | undefined, report?: ValidationOptions['onProgress']) {
@@ -136,10 +171,14 @@ function accumulator(expected: StreamExpectation, edits: TrackEdits | undefined,
         report({ stream: expected.kind, decodedSeconds: end - start, expectedSeconds: expected.durationSeconds });
       }
     },
-    check(physicalSamples?: number) {
+    check(physicalSamples?: number, opusEnd?: number) {
       if (physicalSamples !== undefined && audio && samples !== physicalSamples) throw Error('Incomplete MPEG audio decode.');
       const evidence: DecodedEvidence = { frames, ...(audio && { samples }), startSeconds: start, endSeconds: end };
-      checkCompleteness(expected, evidence);
+      // Normalize the verified audible endpoint to the first decoded PCM PTS.
+      // Strict decoding must produce at least one sample, including tiny clips.
+      const required = audio && opusEnd !== undefined
+        ? { ...expected, durationSeconds: Math.max(1 / expected.sampleRate!, opusEnd - start) } : expected;
+      checkCompleteness(required, evidence);
       coverage?.check(start, end);
     },
   };
@@ -175,7 +214,7 @@ async function decode(input: string, plan: Awaited<ReturnType<typeof expectation
     throw error;
   }
   try {
-    for (const counter of counters) counter.check(plan.physicalMp3Samples);
+    for (const counter of counters) counter.check(plan.physicalMp3Samples, plan.opusEnd);
   } catch (error) {
     // Presentation edits are reported separately. Physical MP4 validation
     // deducts zero samples, including at boundaries with explicit edit trims.
