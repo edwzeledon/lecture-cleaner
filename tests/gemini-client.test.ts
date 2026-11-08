@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { extractJson, isGeminiConfigured, extractImageBytes, isHardQuotaExhausted, HardQuotaExhaustedError } from '@/lib/gemini';
 
 describe('extractJson', () => {
@@ -129,4 +129,36 @@ describe('HardQuotaExhaustedError', () => {
     expect(err.message).toBe('quota exhausted detail');
     expect(err.name).toBe('HardQuotaExhaustedError');
   });
+});
+
+it('retains the resumable upload protocol when adding request timeouts to the installed SDK', async () => {
+  const { GeminiClient } = await import('@/lib/gemini/client');
+  const { createOperationContext } = await import('@/lib/processing/operation');
+  const calls: string[] = [];
+  vi.stubGlobal('fetch', async (url: URL | string, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    const pathname = new URL(url).pathname;
+    calls.push(pathname);
+    if (pathname === '/upload/v1beta/files') {
+      expect(headers.get('X-Goog-Upload-Protocol')).toBe('resumable');
+      expect(headers.get('X-Goog-Upload-Command')).toBe('start');
+      expect(headers.get('X-Goog-Upload-Header-Content-Length')).toBe('3');
+      expect(headers.get('X-Goog-Upload-Header-Content-Type')).toBe('application/pdf');
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+      return new Response('{}', { headers: { 'x-goog-upload-url': 'https://example.invalid/session' } });
+    }
+    if (pathname === '/session' || pathname === '/session/') {
+      expect(headers.get('X-Goog-Upload-Command')).toBe('upload, finalize');
+      return Response.json({ file: { state: 'ACTIVE', uri: 'https://example.invalid/deck', mimeType: 'application/pdf' } },
+        { headers: { 'x-goog-upload-status': 'final' } });
+    }
+    expect(pathname).toMatch(/:generateContent$/);
+    return Response.json({ candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }] });
+  });
+  try {
+    const client = new GeminiClient({ apiKey: 'offline-test', maxRetries: 1 });
+    await expect(client.generateJsonWithDocument('test', Buffer.from('pdf'), createOperationContext({ emit() {} })))
+      .resolves.toEqual({ ok: true });
+    expect(calls).toHaveLength(3);
+  } finally { vi.unstubAllGlobals(); }
 });

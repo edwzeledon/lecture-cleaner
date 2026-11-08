@@ -1,3 +1,5 @@
+import type { OperationContext } from '@/lib/processing/operation';
+
 export interface TtsEngine {
   readonly name: string;
   /**
@@ -9,5 +11,5 @@ export interface TtsEngine {
    */
   readonly cacheKey?: string;
   /** Synthesize `text` to an audio file at `outputPath` (mp3). Throws on failure. */
-  synthesize(text: string, outputPath: string): Promise<void>;
+  synthesize(text: string, outputPath: string, context?: OperationContext): Promise<void>;
 }

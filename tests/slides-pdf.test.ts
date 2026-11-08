@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
-import { renderPdfToPngs, extractPdfText, splitPdfTextPages } from '@/lib/slides/pdf';
+import { renderPdfToPngs, extractPdfText, splitPdfTextPages, getPdfPageCount } from '@/lib/slides/pdf';
 import { fixturePdf } from './helpers/fixtures';
 
 describe('splitPdfTextPages', () => {
@@ -26,4 +26,27 @@ describe('pdf integration (requires poppler + Pillow)', () => {
     const texts = await extractPdfText(fixturePdf());
     expect(texts).toHaveLength(2); // raster fixture → empty strings, but page count must match
   });
+});
+
+it('Poppler page count includes blank pages', async () => {
+  // No content streams on either page. Build a real PDF cross-reference table.
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    ...Array(2).fill('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << >> >>'),
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((body, i) => {
+    const offset = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return offset;
+  });
+  const xref = pdf.length;
+  pdf += 'xref\n0 5\n0000000000 65535 f \n';
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  const input = path.resolve('.test-artifacts/blank-pages.pdf');
+  fs.writeFileSync(input, pdf);
+  expect(await getPdfPageCount(input)).toBe(2);
+  expect(await extractPdfText(input)).toEqual(['', '']);
 });

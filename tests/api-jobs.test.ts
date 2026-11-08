@@ -93,6 +93,29 @@ describe('POST /api/jobs (v4: slides required, transcript optional)', () => {
     expect(job.transcriptPath).toBeUndefined();
   });
 
+  it('PDF conversion timeout cannot mark inputs ready', async () => {
+    const bin = fs.mkdtempSync(path.resolve('.test-artifacts/soffice-'));
+    const name = 'conversion-timeout.pptx';
+    fs.writeFileSync(path.join(bin, 'soffice'), [
+      '#!/bin/sh', 'sleep 0.3',
+      'while [ "$1" != "--outdir" ]; do shift; done',
+      'touch "$2/slides.pdf"',
+    ].join('\n'), { mode: 0o700 });
+    vi.stubEnv('PATH', bin + path.delimiter + process.env.PATH);
+    vi.stubEnv('LECTURE_TIMEOUT_PDF_MS', '20');
+    try {
+      const form = new FormData();
+      form.set('slides', new File(['fake-pptx'], name));
+      const response = await POST(makeRequest(form));
+      expect(response.status).toBe(500);
+      const row = db.getAllJobs().find(job => job.originalFilename === name)!;
+      expect(row.queueGeneration).toBe(0);
+      expect(row.status).toBe('FAILED');
+      expect(row.errorMessage).toMatch(/deadline|time limit/i);
+      expect(row.slidesPath).toBeUndefined();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('GET /api/jobs/[id] returns the public job shape', async () => {
     const form = new FormData();
     form.set('slides', pdfFile());
