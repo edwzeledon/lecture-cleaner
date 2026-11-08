@@ -4,6 +4,7 @@ import path from 'node:path';
 import { finished } from 'node:stream/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Run } from '@/lib/db/job-runs';
+import { readArtifactSelection } from '@/lib/db/artifacts';
 import { jobsDataDir } from '@/lib/paths';
 import { extractPdfText, getPdfPageCount, renderPdfToPngs } from '@/lib/slides/pdf';
 import { artifactFingerprint, getSelectedArtifact, selectPublishedArtifact } from './artifact-store';
@@ -21,9 +22,51 @@ export interface DeckBundle { directory: string; manifest: DeckManifest; texts: 
 const EXTRACTION_REVISION = 'poppler-png-150dpi-text-v1';
 const MAX_DECK_BYTES = 32 * 1024 * 1024;
 const MAX_DECK_PAGES = 100;
+// One raw UTF-8 byte can require six JSON bytes (e.g. NUL -> \u0000).
+// Brackets, two quotes per page and separators add at most 3*N + 1.
+const MAX_TEXT_JSON_BYTES = 6 * MAX_DECK_BYTES + 3 * MAX_DECK_PAGES + 1;
 const MANIFEST = 'manifest.json';
 
 function invalid(): never { throw new InputError('Invalid or incomplete source deck bundle.'); }
+
+function numberedPagePath(page: number, pageCount: number): string {
+  return `pages/slide-${String(page).padStart(String(pageCount).length, '0')}.png`;
+}
+
+function checkDecodedTextBudget(texts: readonly string[]): void {
+  // Even trimmed decoded pages need at least one raw form feed between pages.
+  let bytes = Math.max(0, texts.length - 1);
+  for (const text of texts) {
+    bytes += Buffer.byteLength(text);
+    if (bytes > MAX_DECK_BYTES) throw new InputError('Extracted PDF text exceeds the 32MB limit.');
+  }
+}
+
+async function bundleParent(run: Run, ctx: OperationContext): Promise<string> {
+  if (!run.jobId || run.jobId === '.' || run.jobId === '..' ||
+      path.basename(run.jobId) !== run.jobId || run.jobId.includes('\\')) invalid();
+  throwIfInterrupted(ctx);
+  // The configured anchor may itself use a trusted system/root alias. Below
+  // its real location, job and work must be ordinary directory components.
+  await fs.mkdir(path.resolve(jobsDataDir()), { recursive: true });
+  let directory = await fs.realpath(path.resolve(jobsDataDir()));
+  for (const component of [run.jobId, 'work']) {
+    throwIfInterrupted(ctx);
+    directory = path.join(directory, component);
+    let stat;
+    try { stat = await fs.lstat(directory); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      throwIfInterrupted(ctx);
+      try { await fs.mkdir(directory); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+      stat = await fs.lstat(directory);
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) invalid();
+  }
+  throwIfInterrupted(ctx);
+  return directory;
+}
 
 // Reject aliases as well as escapes, so every manifest member has exactly one name.
 function memberPath(directory: string, member: string): string {
@@ -84,10 +127,15 @@ async function validateBundle(
       manifest.extractionRevision !== EXTRACTION_REVISION || !Number.isSafeInteger(manifest.pageCount) ||
       manifest.pageCount < 1 || manifest.pageCount > MAX_DECK_PAGES || !Array.isArray(manifest.pages) ||
       manifest.pages.length !== manifest.pageCount || !manifest.text) invalid();
+  if (manifest.text.path !== 'texts.json') invalid();
+  if (manifest.text.size > MAX_TEXT_JSON_BYTES) invalid();
   const names = new Set([MANIFEST]);
+  const manifestStat = await fs.stat(manifestFile, { bigint: true });
+  const files = new Set([`${manifestStat.dev}:${manifestStat.ino}`]);
   const ids = new Set<number>();
   for (const page of manifest.pages) {
-    if (!page || !Number.isSafeInteger(page.page) || page.page < 1 || page.page > manifest.pageCount || ids.has(page.page)) invalid();
+    if (!page || !Number.isSafeInteger(page.page) || page.page < 1 || page.page > manifest.pageCount ||
+        ids.has(page.page) || page.path !== numberedPagePath(page.page, manifest.pageCount)) invalid();
     ids.add(page.page);
   }
   for (const member of [manifest.text, ...manifest.pages]) {
@@ -98,11 +146,15 @@ async function validateBundle(
     names.add(member.path);
     const actual = await describeMember(directory, member.path, ctx);
     if (actual.size !== member.size || actual.sha256 !== member.sha256) invalid();
+    const stat = await fs.stat(memberPath(directory, member.path), { bigint: true });
+    const identity = `${stat.dev}:${stat.ino}`;
+    if (files.has(identity)) invalid();
+    files.add(identity);
   }
   const textFile = memberPath(directory, manifest.text.path);
-  if (manifest.text.size > MAX_DECK_BYTES) invalid();
   const texts: unknown = JSON.parse(await fs.readFile(textFile, 'utf8'));
   if (!Array.isArray(texts) || texts.length !== manifest.pageCount || texts.some(text => typeof text !== 'string')) invalid();
+  checkDecodedTextBudget(texts);
   for (const page of manifest.pages) {
     throwIfInterrupted(ctx);
     validatePng(memberPath(directory, page.path));
@@ -131,17 +183,22 @@ export function ensureDeckBundle(
     let staging: string | undefined;
     try {
       throwIfInterrupted(ctx);
+      const parent = await bundleParent(run, ctx);
       if ((await fs.stat(pdfPath)).size > MAX_DECK_BYTES) throw new InputError('Slide deck exceeds the 32MB limit.');
       const sourceSha256 = await digest(pdfPath, ctx);
       const fingerprint = artifactFingerprint([sourceSha256, EXTRACTION_REVISION]);
-      const parent = path.resolve(jobsDataDir(), run.jobId, 'work');
-      const selected = await getSelectedArtifact(run.jobId, 'deck_bundle', fingerprint);
-      throwIfInterrupted(ctx);
-      if (selected?.outcome === 'available') {
-        const directory = path.dirname(selected.filePath);
+      const candidate = readArtifactSelection(run.jobId, 'deck_bundle');
+      if (candidate?.outcome === 'available' && candidate.fingerprint === fingerprint) {
         try {
-          if (path.dirname(directory) !== parent || path.basename(selected.filePath) !== MANIFEST) invalid();
-          return await validateBundle(directory, sourceSha256, ctx);
+          const storedDirectory = path.dirname(candidate.filePath);
+          if (path.basename(candidate.filePath) !== MANIFEST || (await fs.lstat(storedDirectory)).isSymbolicLink()) invalid();
+          const directory = await fs.realpath(storedDirectory);
+          if (path.dirname(directory) !== parent) invalid();
+          // Check physical containment before the existing API opens/hashes
+          // the selected manifest. DB lookup alone does not read its files.
+          const selected = await getSelectedArtifact(run.jobId, 'deck_bundle', fingerprint);
+          throwIfInterrupted(ctx);
+          if (selected?.outcome === 'available') return await validateBundle(directory, sourceSha256, ctx);
         } catch (error) {
           throwIfInterrupted(ctx);
           if (isInterruption(error)) throw error;
@@ -152,12 +209,12 @@ export function ensureDeckBundle(
       if (!Number.isSafeInteger(pageCount) || pageCount < 1 || pageCount > MAX_DECK_PAGES) {
         throw new InputError('Slide deck exceeds the 100-page limit or has an invalid page count.');
       }
-      await fs.mkdir(parent, { recursive: true });
       throwIfInterrupted(ctx);
       staging = await fs.mkdtemp(path.join(parent, '.deck-bundle-'));
       throwIfInterrupted(ctx);
       const texts = await extractPdfText(pdfPath, ctx);
       if (texts.length !== pageCount || texts.some(text => typeof text !== 'string')) invalid();
+      checkDecodedTextBudget(texts);
       const pageDirectory = path.join(staging, 'pages');
       const rendered = await renderPdfToPngs(pdfPath, pageDirectory, ctx);
       if (rendered.length !== pageCount) invalid();
@@ -170,7 +227,7 @@ export function ensureDeckBundle(
         numbered.set(page, path.relative(staging, file));
       }
       const text = JSON.stringify(texts);
-      if (Buffer.byteLength(text) > MAX_DECK_BYTES) throw new InputError('Extracted PDF text exceeds the 32MB limit.');
+      if (Buffer.byteLength(text) > MAX_TEXT_JSON_BYTES) invalid();
       throwIfInterrupted(ctx);
       await fs.writeFile(path.join(staging, 'texts.json'), text);
       const manifest: DeckManifest = { version: 1, sourceSha256, extractionRevision: EXTRACTION_REVISION,

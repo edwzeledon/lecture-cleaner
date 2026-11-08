@@ -101,7 +101,7 @@ afterEach(async () => {
 describe('complete immutable deck bundles', () => {
   it('publishes manifest and members together with independent count, blank text and stable page IDs', async () => {
     const bundle = await ensure();
-    expect(bundle.directory.startsWith(path.join(dir, 'jobs', run.jobId) + path.sep)).toBe(true);
+    expect(bundle.directory.startsWith(path.join(await fs.realpath(dir), 'jobs', run.jobId) + path.sep)).toBe(true);
     expect(bundle.texts).toEqual(['first', '', 'third']);
     expect(bundle.manifest.pages.map(p => p.page)).toEqual([1, 2, 3]);
     expect(await fs.readFile(deckPagePath(bundle, 1))).toEqual(png(1));
@@ -262,5 +262,147 @@ describe('complete immutable deck bundles', () => {
     await fs.unlink(deckPagePath(bundle, 2)); const repaired = await expectRebuilt(bundle);
     expect(await hashFile(deckPagePath(repaired, 1))).toBe(originalPageOneHash);
     expect(db.readArtifactSelection(run.jobId, 'script')).toEqual(selected);
+  });
+});
+
+// Each regression exercises the published bundle/selection, not only path helpers.
+describe('review regressions: physical files and numbered v1 paths', () => {
+  it.each(['case-alias', 'swapped-ids', 'hard-link', 'text-alias'])(
+    'regenerates after %s corruption with a matching manifest hash', async kind => {
+      const bundle = await ensure();
+      const originalPageOneHash = await hashFile(deckPagePath(bundle, 1));
+      if (kind === 'case-alias') {
+        const alias = path.join(bundle.directory, 'PAGES', 'SLIDE-1.PNG');
+        await fs.mkdir(path.dirname(alias), { recursive: true });
+        try { await fs.access(alias); } catch { await fs.link(deckPagePath(bundle, 1), alias); }
+        expect((await fs.stat(alias)).ino).toBe((await fs.stat(deckPagePath(bundle, 1))).ino);
+        await rewrite(bundle, m => { m.pages[1] = { ...m.pages[0], page: 2, path: 'PAGES/SLIDE-1.PNG' }; });
+      } else if (kind === 'swapped-ids') {
+        await rewrite(bundle, m => { m.pages[0].page = 2; m.pages[1].page = 1; });
+      } else if (kind === 'hard-link') {
+        const second = deckPagePath(bundle, 2);
+        await fs.unlink(second); await fs.link(deckPagePath(bundle, 1), second);
+        await rewrite(bundle, m => { m.pages[1] = { ...m.pages[0], page: 2, path: m.pages[1].path }; });
+      } else {
+        const text = path.join(bundle.directory, 'texts.json');
+        const alias = path.join(bundle.directory, 'TEXTS.JSON');
+        try { await fs.access(alias); } catch { await fs.link(text, alias); }
+        await rewrite(bundle, m => { m.text.path = 'TEXTS.JSON'; });
+      }
+      const repaired = await expectRebuilt(bundle);
+      expect(await hashFile(deckPagePath(repaired, 1))).toBe(originalPageOneHash);
+      expect(await fs.readFile(deckPagePath(repaired, 2))).toEqual(png(2));
+    });
+
+  it('accepts zero-padded Poppler page names in a real ten-page blank PDF and on reuse', async () => {
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [' + Array.from({ length: 10 }, (_, i) => `${i + 3} 0 R`).join(' ') + '] /Count 10 >>',
+      ...Array(10).fill('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 30 40] /Resources << >> >>'),
+    ];
+    let contents = '%PDF-1.4\n';
+    const offsets = objects.map((body, i) => {
+      const offset = contents.length; contents += `${i + 1} 0 obj\n${body}\nendobj\n`; return offset;
+    });
+    const xref = contents.length;
+    contents += 'xref\n0 13\n0000000000 65535 f \n';
+    for (const offset of offsets) contents += `${String(offset).padStart(10, '0')} 00000 n \n`;
+    contents += `trailer\n<< /Size 13 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+    await fs.writeFile(pdf, contents);
+    const ctx = createOperationContext({ emit: () => {} }); contexts.push(ctx);
+    const bundle = await ensure(undefined, ctx);
+    expect(bundle.manifest.pages[0]).toMatchObject({ page: 1, path: 'pages/slide-01.png' });
+    expect(bundle.manifest.pages[9]).toMatchObject({ page: 10, path: 'pages/slide-10.png' });
+    expect(bundle.texts).toEqual(Array(10).fill(''));
+    expect((await ensure(undefined, ctx)).directory).toBe(bundle.directory);
+  });
+});
+
+async function treeSnapshot(directory: string): Promise<Record<string, string>> {
+  const snapshot: Record<string, string> = {};
+  async function visit(current: string) {
+    for (const name of (await fs.readdir(current)).sort()) {
+      const file = path.join(current, name); const stat = await fs.lstat(file);
+      const relative = path.relative(directory, file);
+      if (stat.isDirectory()) { snapshot[relative] = 'directory'; await visit(file); }
+      else snapshot[relative] = await hashFile(file);
+    }
+  }
+  await visit(directory); return snapshot;
+}
+
+describe('review regressions: physical jobs-root containment', () => {
+  it.each([
+    ['fresh', 'job'], ['fresh', 'work'], ['reuse', 'job'], ['reuse', 'work'],
+  ])('rejects %s %s symlinks before selected-file reads or writes through them', async (mode, component) => {
+    if (mode === 'reuse') await ensure();
+    const root = process.env.JOBS_DATA_DIR!;
+    const job = path.join(root, run.jobId);
+    const linked = component === 'job' ? job : path.join(job, 'work');
+    const outside = path.join(dir, 'external');
+    await fs.mkdir(path.dirname(linked), { recursive: true });
+    if (mode === 'reuse') await fs.rename(linked, outside);
+    else { await fs.mkdir(outside); await fs.writeFile(path.join(outside, 'untouched'), 'external bytes'); }
+    await fs.symlink(outside, linked);
+    const before = await treeSnapshot(outside);
+    const selection = db.readArtifactSelection(run.jobId, 'deck_bundle');
+    const inspected = vi.spyOn(fs, 'lstat');
+    await expect(ensure()).rejects.toThrow(/directory|bundle/);
+    expect(inspected.mock.calls.some(([file]) => path.basename(String(file)) === 'manifest.json')).toBe(false);
+    inspected.mockRestore();
+    expect(await treeSnapshot(outside)).toEqual(before);
+    expect(db.readArtifactSelection(run.jobId, 'deck_bundle')).toEqual(selection);
+  });
+
+  it('supports a configured root reached through a trusted path alias', async () => {
+    const root = process.env.JOBS_DATA_DIR!; await fs.mkdir(root, { recursive: true });
+    const alias = path.join(dir, 'configured-root-alias'); await fs.symlink(root, alias);
+    process.env.JOBS_DATA_DIR = alias;
+    const bundle = await ensure();
+    expect((await fs.realpath(bundle.directory)).startsWith(await fs.realpath(root) + path.sep)).toBe(true);
+    expect((await ensure()).directory).toBe(bundle.directory);
+  });
+});
+
+describe('review regressions: raw text budget versus JSON allocation', () => {
+  const rawLimit = 32 * 1024 * 1024;
+  const escapedLength = 17 * 1024 * 1024;
+
+  it('publishes valid escape-heavy raw text even when its JSON exceeds 32 MiB', async () => {
+    rawText = '"'.repeat(escapedLength) + '\f\f\f';
+    expect(Buffer.byteLength(rawText)).toBeLessThan(rawLimit);
+    const bundle = await ensure();
+    expect(bundle.manifest.text.size).toBeGreaterThan(rawLimit);
+    expect(bundle.texts.map(text => text.length)).toEqual([escapedLength, 0, 0]);
+    calls = [];
+    expect((await ensure()).directory).toBe(bundle.directory); expect(calls).toEqual([]);
+  });
+
+  it('reuses bounded decoded text whose serialized JSON exceeds 32 MiB', async () => {
+    const bundle = await ensure();
+    const file = path.join(bundle.directory, 'texts.json');
+    await fs.writeFile(file, JSON.stringify(['"'.repeat(escapedLength), '', '']));
+    const sha256 = await hashFile(file); const size = (await fs.stat(file)).size;
+    await rewrite(bundle, m => { m.text = { path: 'texts.json', sha256, size }; });
+    calls = [];
+    const reused = await ensure();
+    expect(reused.directory).toBe(bundle.directory);
+    expect(reused.texts.map(text => text.length)).toEqual([escapedLength, 0, 0]);
+    expect(calls).toEqual([]);
+  });
+
+  it('rejects extraction whose raw UTF-8 text exceeds the existing 32 MiB budget', async () => {
+    rawText = 'a'.repeat(rawLimit + 1) + '\f\f\f';
+    await expect(ensure()).rejects.toThrow(/32MB limit/);
+    expect(db.readArtifactSelection(run.jobId, 'deck_bundle')).toBeNull();
+  });
+
+  it.each([rawLimit + 1, rawLimit])('regenerates reused text of %s bytes exceeding the minimum raw UTF-8 budget', async length => {
+    const bundle = await ensure(); const file = path.join(bundle.directory, 'texts.json');
+    await fs.writeFile(file, JSON.stringify(['a'.repeat(length), '', '']));
+    const sha256 = await hashFile(file); const size = (await fs.stat(file)).size;
+    await rewrite(bundle, m => { m.text = { path: 'texts.json', sha256, size }; });
+    const repaired = await expectRebuilt(bundle);
+    expect(repaired.texts).toEqual(['first', '', 'third']);
   });
 });
