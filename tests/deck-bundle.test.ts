@@ -406,3 +406,46 @@ describe('review regressions: raw text budget versus JSON allocation', () => {
     expect(repaired.texts).toEqual(['first', '', 'third']);
   });
 });
+
+describe('review regressions: one immutable selection snapshot', () => {
+  it.each(['corrupt', 'valid'])('authenticates the %s candidate even when another ensure replaces its selection', async kind => {
+    const first = await ensure();
+    if (kind === 'corrupt') {
+      const textFile = path.join(first.directory, 'texts.json');
+      await fs.writeFile(textFile, JSON.stringify(['corrupt candidate', '', 'third']));
+      const manifestFile = await manifestPath(first);
+      const manifest = JSON.parse(await fs.readFile(manifestFile, 'utf8')) as DeckManifest;
+      manifest.text.sha256 = await hashFile(textFile); manifest.text.size = (await fs.stat(textFile)).size;
+      // Members and manifest agree, but the DB still records the original manifest checksum.
+      await fs.writeFile(manifestFile, JSON.stringify(manifest));
+      const recorded = db.readArtifactSelection(run.jobId, 'deck_bundle');
+      if (recorded?.outcome !== 'available') throw new Error('Missing original selection');
+      expect((await fs.stat(manifestFile)).size).toBe(recorded.size);
+      expect(await hashFile(manifestFile)).not.toBe(recorded.sha256);
+    }
+    const realpath = fs.realpath.bind(fs);
+    let replacing = false; let replacementDirectory = '';
+    vi.spyOn(fs, 'realpath').mockImplementation(async file => {
+      const resolved = await realpath(file);
+      if (String(file) === first.directory && !replacing) {
+        replacing = true;
+        if (kind === 'valid') {
+          // Publish a distinct B without changing the valid immutable bytes of A.
+          db.getDatabase().prepare('DELETE FROM selected_artifacts WHERE job_id=? AND logical_key=?')
+            .run(run.jobId, 'deck_bundle');
+        }
+        const replacement = await ensure();
+        replacementDirectory = replacement.directory;
+        expect(replacementDirectory).not.toBe(first.directory);
+        expect(db.readArtifactSelection(run.jobId, 'deck_bundle')).toMatchObject({
+          outcome: 'available', filePath: await manifestPath(replacement),
+        });
+      }
+      return resolved;
+    });
+    const returned = await ensure();
+    expect(replacementDirectory).not.toBe('');
+    expect(returned.texts).toEqual(['first', '', 'third']);
+    if (kind === 'corrupt') expect(returned.directory).not.toBe(first.directory);
+  });
+});

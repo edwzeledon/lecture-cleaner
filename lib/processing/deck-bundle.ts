@@ -7,7 +7,7 @@ import type { Run } from '@/lib/db/job-runs';
 import { readArtifactSelection } from '@/lib/db/artifacts';
 import { jobsDataDir } from '@/lib/paths';
 import { extractPdfText, getPdfPageCount, renderPdfToPngs } from '@/lib/slides/pdf';
-import { artifactFingerprint, getSelectedArtifact, selectPublishedArtifact } from './artifact-store';
+import { artifactFingerprint, selectPublishedArtifact } from './artifact-store';
 import { InputError, isInterruption, OwnershipLostError } from './errors';
 import { runOperation, throwIfInterrupted, type OperationContext } from './operation';
 import { validatePng } from './png-validate';
@@ -117,11 +117,14 @@ async function describeMember(directory: string, relative: string, ctx: Operatio
 
 async function validateBundle(
   directory: string, sourceSha256: string, ctx: OperationContext,
+  selectedManifest?: Pick<DeckMember, 'size' | 'sha256'>,
 ): Promise<DeckBundle> {
   throwIfInterrupted(ctx);
   const manifestFile = await regularMember(directory, MANIFEST);
   // A legitimate 100-page manifest is small; bound untrusted JSON allocation.
-  if ((await fs.stat(manifestFile)).size > 1024 * 1024) invalid();
+  const manifestSize = (await fs.stat(manifestFile)).size;
+  if (manifestSize > 1024 * 1024 || (selectedManifest && manifestSize !== selectedManifest.size)) invalid();
+  if (selectedManifest && await digest(manifestFile, ctx) !== selectedManifest.sha256) invalid();
   const manifest = JSON.parse(await fs.readFile(manifestFile, 'utf8')) as DeckManifest;
   if (!manifest || manifest.version !== 1 || manifest.sourceSha256 !== sourceSha256 ||
       manifest.extractionRevision !== EXTRACTION_REVISION || !Number.isSafeInteger(manifest.pageCount) ||
@@ -194,11 +197,9 @@ export function ensureDeckBundle(
           if (path.basename(candidate.filePath) !== MANIFEST || (await fs.lstat(storedDirectory)).isSymbolicLink()) invalid();
           const directory = await fs.realpath(storedDirectory);
           if (path.dirname(directory) !== parent) invalid();
-          // Check physical containment before the existing API opens/hashes
-          // the selected manifest. DB lookup alone does not read its files.
-          const selected = await getSelectedArtifact(run.jobId, 'deck_bundle', fingerprint);
-          throwIfInterrupted(ctx);
-          if (selected?.outcome === 'available') return await validateBundle(directory, sourceSha256, ctx);
+          // Authenticate the same immutable row used for physical containment,
+          // even if another run replaces the current selection while we await.
+          return await validateBundle(directory, sourceSha256, ctx, candidate);
         } catch (error) {
           throwIfInterrupted(ctx);
           if (isInterruption(error)) throw error;
