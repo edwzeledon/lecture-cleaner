@@ -4,6 +4,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { readArtifactSelection, selectArtifact, type SelectedArtifact } from '@/lib/db/artifacts';
 import type { Run } from '@/lib/db/job-runs';
+import { throwIfInterrupted, type OperationContext } from './operation';
 
 export type { SelectedArtifact } from '@/lib/db/artifacts';
 export type ArtifactValidator = (filePath: string) => Promise<{ duration?: number } | void>;
@@ -63,4 +64,24 @@ export async function publishArtifact(
 export function selectUnavailableQuiz(run: Run, fingerprint: string, warning: string): boolean {
   return selectArtifact(run, { jobId: run.jobId, logicalKey: 'quiz', outcome: 'unavailable',
     fingerprint, producerToken: run.token, generation: run.generation, warning });
+}
+
+/** Select an already atomically published immutable file without moving it away from its members. */
+export async function selectPublishedArtifact(
+  run: Run, key: string, filePath: string, fingerprint: string,
+  ctx: OperationContext,
+): Promise<SelectedArtifact | 'lost-ownership'> {
+  let release!: () => void;
+  ctx.scope.track(new Promise<void>(resolve => { release = resolve; }));
+  try {
+    throwIfInterrupted(ctx);
+    const stat = await fs.lstat(filePath);
+    if (!stat.isFile() || stat.size === 0) throw new Error('Artifact must be a nonempty regular file');
+    throwIfInterrupted(ctx);
+    const sha256 = await hashFile(filePath);
+    throwIfInterrupted(ctx);
+    const selected: SelectedArtifact = { jobId: run.jobId, logicalKey: key, outcome: 'available',
+      filePath, sha256, size: stat.size, fingerprint, producerToken: run.token, generation: run.generation };
+    return selectArtifact(run, selected) ? selected : 'lost-ownership';
+  } finally { release(); }
 }
