@@ -67,7 +67,7 @@ describe('provider request boundaries', () => {
     const upload = deferred<object>(), poll = deferred<object>();
     sdk.upload.mockReturnValueOnce(upload.promise).mockResolvedValue(active);
     sdk.get.mockReturnValue(poll.promise);
-    sdk.generate.mockResolvedValue({ text: '{"ok":true}' });
+    sdk.generate.mockResolvedValue({ candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }] });
     const context = createOperationContext({ limits: { model: 5000 }, emit: silent });
     const pdf = Buffer.from('deck');
     const generator = client();
@@ -124,7 +124,7 @@ describe('provider request boundaries', () => {
 
   it('preserves ordinary attempt count and redacts exhausted provider failures', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(silent);
-    sdk.generate.mockResolvedValue({ text: 'invalid ' + canary });
+    sdk.generate.mockResolvedValue({ candidates: [{ content: { parts: [{ text: 'invalid ' + canary }] } }] });
     const pending = client().generateJson(canary).catch(e => e);
     await vi.runAllTimersAsync();
     expect(sdk.generate).toHaveBeenCalledTimes(3);

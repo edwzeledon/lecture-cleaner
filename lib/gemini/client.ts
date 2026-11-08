@@ -242,7 +242,12 @@ export class GeminiClient implements JsonGenerator, ImageGenerator {
         },
       });
       throwIfInterrupted(ctx);
-      return extractJson(response.text ?? '');
+      // The SDK's response.text getter logs unrecognized provider field names.
+      let text = '';
+      for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+        if (part.thought !== true && typeof part.text === 'string') text += part.text;
+      }
+      return extractJson(text);
     });
   }
 

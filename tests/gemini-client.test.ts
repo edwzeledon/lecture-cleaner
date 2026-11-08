@@ -131,6 +131,29 @@ describe('HardQuotaExhaustedError', () => {
   });
 });
 
+it('parses first-candidate text without logging private SDK response fields', async () => {
+  const { GeminiClient } = await import('@/lib/gemini/client');
+  const canary = 'PRIVATE-FIELD-CANARY';
+  const output = (['warn', 'info', 'log', 'error', 'debug'] as const).map(method =>
+    vi.spyOn(console, method).mockImplementation(() => {}));
+  vi.stubGlobal('fetch', async () => Response.json({ candidates: [
+    { content: { parts: [
+      { text: '{"items":[', [canary]: 'private' },
+      { text: 'reasoning is not JSON', thought: true },
+      { text: '1,2]}' },
+    ] } },
+    { content: { parts: [{ text: 'another candidate' }] } },
+  ] }));
+  try {
+    const client = new GeminiClient({ apiKey: 'offline-test', maxRetries: 1 });
+    await expect(client.generateJson('test')).resolves.toEqual({ items: [1, 2] });
+    expect(JSON.stringify(output.map(log => log.mock.calls))).not.toContain(canary);
+  } finally {
+    for (const log of output) log.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
 it('retains the resumable upload protocol when adding request timeouts to the installed SDK', async () => {
   const { GeminiClient } = await import('@/lib/gemini/client');
   const { createOperationContext } = await import('@/lib/processing/operation');
