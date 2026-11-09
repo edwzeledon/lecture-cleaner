@@ -1,3 +1,4 @@
+import { OwnershipLostError } from '@/lib/processing/errors';
 import { selectArtifact, type SelectedArtifact } from './artifacts';
 import { randomUUID } from 'crypto';
 import { Job, JobStage } from '@/lib/types';
@@ -155,7 +156,7 @@ export function completeRun(run: Run, output: OutputPackage): boolean {
       throw new Error('Incomplete output package');
     }
     for (const artifact of output.artifacts) {
-      if (!selectArtifact(run, artifact)) throw new Error('Run lost ownership');
+      if (!selectArtifact(run, artifact)) throw new OwnershipLostError('Run lost ownership');
     }
     safeRun(`UPDATE jobs SET status='COMPLETED', progress=100, current_step='Done',
       output_path=@out, qa_digest_path=@qa, output_duration=@duration,

@@ -4,11 +4,12 @@ import { finished } from 'node:stream/promises';
 import path from 'path';
 import { readArtifactSelection, selectArtifact, type SelectedArtifact } from '@/lib/db/artifacts';
 import type { Run } from '@/lib/db/job-runs';
+import { withLocalWork } from './local-work';
 import { isInterruption } from './errors';
 import { createOperationContext, runOperation, throwIfInterrupted, type OperationContext, type OperationDetails } from './operation';
 
 export type { SelectedArtifact } from '@/lib/db/artifacts';
-export type ArtifactValidator = (filePath: string) => Promise<{ duration?: number } | void>;
+export type ArtifactValidator = (filePath: string, options?: { context: OperationContext }) => Promise<{ duration?: number } | void>;
 
 /** Callers include upstream hashes and all relevant voice/render/prompt settings, in stable order. */
 export function artifactFingerprint(parts: readonly (string | Buffer)[]): string {
@@ -75,12 +76,12 @@ export async function getSelectedArtifact(
 /** Producer must finish and close the temporary file before calling. Never write the returned path. */
 export function publishArtifact(
   run: Run, key: string, temporaryPath: string, fingerprint: string, validate: ArtifactValidator,
-  options: { afterRename?: (filePath: string) => Promise<void>; context?: OperationContext } = {},
+  options: { afterRename?: (filePath: string, context?: OperationContext) => Promise<void>; context?: OperationContext } = {},
 ): Promise<SelectedArtifact | 'lost-ownership'> {
   return artifactOperation(options.context, 'publication', async ctx => {
     const stat = fs.lstatSync(temporaryPath);
     if (!stat.isFile() || stat.size === 0) throw new Error('Artifact must be a nonempty regular file');
-    const metadata = await validate(temporaryPath);
+    const metadata = await withLocalWork(ctx, () => validate(temporaryPath, { context: ctx }));
     throwIfInterrupted(ctx);
     const sha256 = await hashFile(temporaryPath, ctx);
     throwIfInterrupted(ctx);
@@ -88,7 +89,8 @@ export function publishArtifact(
       `.artifact-g${run.generation}-${artifactFingerprint([run.token]).slice(0, 16)}-`));
     const filePath = path.join(attempt, `artifact${path.extname(temporaryPath)}`);
     fs.renameSync(temporaryPath, filePath);
-    await options.afterRename?.(filePath);
+    const { afterRename } = options;
+    if (afterRename) await withLocalWork(ctx, () => afterRename(filePath, ctx));
     throwIfInterrupted(ctx);
     const selected: SelectedArtifact = { jobId: run.jobId, logicalKey: key, outcome: 'available',
       filePath, sha256, size: stat.size, fingerprint, producerToken: run.token, generation: run.generation,

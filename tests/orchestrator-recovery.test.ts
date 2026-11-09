@@ -1,8 +1,8 @@
 import { createCommandHost } from '@/lib/processing/command-host';
-import { createOperationContext, type OperationContext } from '@/lib/processing/operation';
+import { createOperationContext, type OperationContext, type OperationEvent } from '@/lib/processing/operation';
 import type { TranscriptSegment } from '@/lib/types';
 import type { DeckBundle } from '@/lib/processing/deck-bundle';
-import { OwnershipLostError, ShutdownError } from '@/lib/processing/errors';
+import { OperationTimeoutError, OwnershipLostError, ShutdownError } from '@/lib/processing/errors';
 import * as dispatcher from '@/lib/queue/dispatch';
 import { execFileSync } from 'node:child_process';
 import fs from 'fs';
@@ -511,4 +511,91 @@ describe('worker-facing orchestrator errors', () => {
     await expect(orch.processRun({ ...run, signal: controller.signal })).rejects.toBe(reason);
     expect(getJob(jobId)?.status).toBe('QUEUED');
   });
+});
+
+describe('terminal transaction timing', () => {
+  it.each(['committed', 'expired before entry', 'rollback', 'member lease expiry'] as const)('%s preserves the SQLite outcome', async mode => {
+    const { run, jobId } = await setup(generator().gen);
+    const db = getDatabase();
+    const events: OperationEvent[] = [];
+    const realNow = performance.now.bind(performance);
+    let elapsed = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + elapsed);
+    const realWallTime = Date.now.bind(Date);
+    let wallOffset = 0;
+    const wall = vi.spyOn(Date, 'now').mockImplementation(() => realWallTime() + wallOffset);
+    db.function('advance_completion_clock', () => {
+      if (mode === 'member lease expiry') wallOffset = 90_001;
+      else elapsed = 50;
+      return 0;
+    });
+    db.exec(`CREATE TEMP TRIGGER cross_completion_boundary AFTER INSERT ON selected_artifacts
+      WHEN NEW.logical_key='final_video' BEGIN
+      SELECT advance_completion_clock();
+      ${mode === 'rollback' ? "SELECT RAISE(ABORT, 'forced rollback');" : ''} END`);
+    const orch = new ProcessingOrchestrator({ tts: fixtureTts(), generator: generator().gen,
+      operationLimits: { 'db-completion': 20 },
+      operationEvents(event) {
+        if (event.operation !== 'db-completion') return;
+        events.push(event);
+        if (event.phase === 'start' && mode === 'expired before entry') elapsed = 50;
+      },
+    });
+    const complete = vi.spyOn(database, 'completeRun');
+    try {
+      const result = orch.processRun(run);
+      if (mode === 'committed') await result;
+      if (mode === 'expired before entry') await expect(result).rejects.toBeInstanceOf(OperationTimeoutError);
+      if (mode === 'rollback') await expect(result).rejects.toThrow('Processing failed.');
+      if (mode === 'member lease expiry') await expect(result).rejects.toBeInstanceOf(OwnershipLostError);
+      const outcome = { committed: 'success', 'expired before entry': 'timeout', rollback: 'error', 'member lease expiry': 'ownership-lost' }[mode];
+      expect(events.map(e => [e.phase, e.outcome])).toEqual([['start', undefined], ['end', outcome]]);
+      expect(complete).toHaveBeenCalledTimes(mode === 'expired before entry' ? 0 : 1);
+      const selected = db.prepare("SELECT logical_key FROM selected_artifacts WHERE job_id=? AND (logical_key IN ('final_video','scenes_manifest','qa_digest') OR logical_key LIKE 'output_%') ORDER BY logical_key").all(jobId);
+      const audits = db.prepare("SELECT artifact_type AS logical_key FROM artifacts WHERE job_id=? AND (artifact_type IN ('final_video','scenes_manifest','qa_digest') OR artifact_type LIKE 'output_%') ORDER BY artifact_type").all(jobId);
+      const keys = mode === 'committed' ? ['final_video','output_quiz','output_thumb/0','output_thumb/1','output_thumb/2','scenes_manifest'] : [];
+      expect(selected).toEqual(keys.map(logical_key => ({ logical_key })));
+      expect(audits).toEqual(selected);
+      expect(getJob(jobId)?.status).toBe(mode === 'committed' ? 'COMPLETED' : 'VIDEO_RENDER');
+      if (mode === 'committed') expect(events[1].durationMs).toBeGreaterThanOrEqual(50);
+    } finally { db.exec('DROP TRIGGER cross_completion_boundary'); clock.mockRestore(); wall.mockRestore(); complete.mockRestore(); }
+  });
+});
+
+it.each(['legacy TTS', 'package checkpoint'] as const)('joins the %s file writer before stopping its claimed run', async kind => {
+  const { run, jobId } = await setup(generator().gen);
+  const controller = new AbortController();
+  const stop = new ShutdownError();
+  let enter!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const order: string[] = [];
+  let checkpointSignal: AbortSignal | undefined;
+  async function writer(file: string) {
+    enter();
+    await gate;
+    await fs.promises.writeFile(file, 'local writer finished');
+    order.push('file closed');
+  }
+  const orch = new ProcessingOrchestrator({ generator: generator().gen, operationEvents() {},
+    tts: kind === 'legacy TTS' ? { name: 'gated', async synthesize(_text, file) { await writer(file); } } : fixtureTts(),
+    checkpoint: async (key, file, child) => {
+      if (kind === 'package checkpoint' && key === 'package_video') {
+        checkpointSignal = child?.signal;
+        await writer(file + '.marker');
+      }
+    },
+  });
+  const result = orch.processRun({ ...run, signal: controller.signal }).catch(error => { order.push('run settled'); return error; });
+  try {
+    await Promise.race([entered, result]);
+    controller.abort(stop);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(order).toEqual([]);
+    if (kind === 'package checkpoint') expect(checkpointSignal?.reason).toBe(stop);
+  } finally { release(); await result; }
+  expect(await result).toBe(stop);
+  expect(order).toEqual(['file closed','run settled']);
+  expect(readArtifactSelection(jobId, kind === 'legacy TTS' ? 'audio/0' : 'final_video')).toBeNull();
 });

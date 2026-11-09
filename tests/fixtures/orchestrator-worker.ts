@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { execFileSync } from 'child_process';
+import { abortableDelay, throwIfInterrupted } from '../../lib/processing/operation';
 import { ProcessingOrchestrator, type OrchestratorDeps } from '../../lib/processing/orchestrator';
 import { createLectureQueue } from '../../lib/queue/queue';
 import { createLectureWorker } from '../../lib/queue/worker';
@@ -31,11 +32,14 @@ const deps = {
   tts: { name: 'fixture-tts-v1', async synthesize(_text: string, output: string) {
     execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', '1', '-q:a', '9', '-y', output]);
   } },
-  async checkpoint(key: string, file: string) {
+  async checkpoint(key, file, ctx) {
+    if (!ctx) throw new Error('Missing checkpoint context');
+    throwIfInterrupted(ctx);
     const target = await fs.readFile(path.join(root, 'checkpoint-target'), 'utf8').catch(() => '');
+    throwIfInterrupted(ctx);
     if (key !== target) return;
     await fs.writeFile(path.join(root, 'checkpoint-reached'), JSON.stringify({ key, file, pid: process.pid }));
-    while (await fs.access(path.join(root, 'checkpoint-target')).then(() => true, () => false)) await new Promise(r => setTimeout(r, 100));
+    while (await fs.access(path.join(root, 'checkpoint-target')).then(() => true, () => false)) await abortableDelay(100, ctx);
   },
 } as OrchestratorDeps;
 

@@ -7,6 +7,7 @@ import { jobsDataDir } from '@/lib/paths';
 import { extractPdfText, getPdfPageCount, renderPdfToPngs } from '@/lib/slides/pdf';
 import { artifactFingerprint, hashFile, selectPublishedArtifact } from './artifact-store';
 import { InputError, isInterruption, OwnershipLostError } from './errors';
+import type { FileCheckpoint } from './local-work';
 import { runOperation, throwIfInterrupted, type OperationContext } from './operation';
 import { validatePng } from './png-validate';
 
@@ -159,7 +160,7 @@ export function deckPagePath(bundle: DeckBundle, page: number): string {
 
 export function ensureDeckBundle(
   run: Run, pdfPath: string, context: OperationContext,
-  options: { checkpoint?: (key: string, path: string) => Promise<void> } = {},
+  options: { checkpoint?: FileCheckpoint } = {},
 ): Promise<DeckBundle> {
   return runOperation(context, 'pdf', async ctx => {
     // Register before even mkdir/mkdtemp/hash acquisition. runOperation races abort,
@@ -228,14 +229,14 @@ export function ensureDeckBundle(
       }
       await fs.writeFile(path.join(staging, MANIFEST), JSON.stringify(manifest));
       await validateBundle(staging, sourceSha256, ctx);
-      await options.checkpoint?.('deck_bundle:before-rename', path.join(staging, MANIFEST));
+      await options.checkpoint?.('deck_bundle:before-rename', path.join(staging, MANIFEST), ctx);
       throwIfInterrupted(ctx);
       const directory = path.join(parent, `deck-bundle-${randomUUID()}`);
       await fs.rename(staging, directory);
       staging = undefined; // Published orphans are immutable and are never cleaned here.
       throwIfInterrupted(ctx);
       const manifestFile = path.join(directory, MANIFEST);
-      await options.checkpoint?.('deck_bundle', manifestFile);
+      await options.checkpoint?.('deck_bundle', manifestFile, ctx);
       throwIfInterrupted(ctx);
       const selection = await selectPublishedArtifact(run, 'deck_bundle', manifestFile, fingerprint, ctx);
       if (selection === 'lost-ownership') throw new OwnershipLostError();

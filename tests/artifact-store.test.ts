@@ -1,4 +1,4 @@
-import { createOperationContext } from '@/lib/processing/operation';
+import { createOperationContext, type OperationEvent } from '@/lib/processing/operation';
 import { ShutdownError, OwnershipLostError, OperationTimeoutError } from '@/lib/processing/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
@@ -194,9 +194,18 @@ describe('checked media validation', () => {
     const metadata = await validateAudio(input);
     expect(metadata.duration).toBeGreaterThan(0.9);
     expect(metadata.duration).toBeLessThan(1.2);
-    const selected = await publishArtifact(run, 'audio:0', input, fingerprint, validateAudio);
-    expect(selected).toMatchObject({ outcome: 'available', duration: metadata.duration });
-    expect(await getSelectedArtifact(run.jobId, 'audio:0', fingerprint)).toEqual(selected);
+    const events: OperationEvent[] = [];
+    const context = createOperationContext({ emit: event => events.push(event) });
+    try {
+      const selected = await publishArtifact(run, 'audio:0', input, fingerprint, validateAudio, { context });
+      expect(selected).toMatchObject({ outcome: 'available', duration: metadata.duration });
+      const publication = events.find(e => e.operation === 'publication' && e.phase === 'start');
+      expect(publication).toBeDefined();
+      for (const operation of ['probe', 'decode']) {
+        expect(events).toContainEqual(expect.objectContaining({ operation, phase: 'end', outcome: 'success', parentOperationId: publication!.operationId }));
+      }
+      expect(await getSelectedArtifact(run.jobId, 'audio:0', fingerprint)).toEqual(selected);
+    } finally { await context.scope.close(); }
   });
 
   it('rejects nonempty truncated MP3 rather than trusting a decodable prefix', async () => {
@@ -300,4 +309,41 @@ describe.each([new ShutdownError(), new OwnershipLostError(), new OperationTimeo
       await expect(getSelectedArtifact(run.jobId, 'script', fingerprint, context)).rejects.toBe(reason);
     } finally { await context.scope.close(); }
   });
+});
+
+it.each(['validator', 'rename observer'] as const)('joins a gated local %s before publishing an interruption', async kind => {
+  const controller = new AbortController();
+  const reason = new ShutdownError();
+  const ctx = createOperationContext({ signal: controller.signal, emit() {} });
+  let enter!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const order: string[] = [];
+  async function observer(file: string) {
+    enter();
+    await gate;
+    await fs.writeFile(file + '.observed', 'closed');
+    order.push('file closed');
+    if (kind === 'rename observer') throw Error('observer failed after shutdown');
+  }
+  let callbackSignal: AbortSignal | undefined;
+  const result = publishArtifact(run, 'script', await temporary(), fingerprint, kind === 'validator'
+    ? (file, options) => { callbackSignal = options?.context.signal; return observer(file); }
+    : validateText, {
+    context: ctx,
+    afterRename: kind === 'rename observer'
+      ? (file, child) => { callbackSignal = child?.signal; return observer(file); } : undefined,
+  }).catch(error => error)
+    .finally(async () => { await ctx.scope.close(); order.push('drained'); });
+  try {
+    await Promise.race([entered, result]);
+    controller.abort(reason);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(order).toEqual([]);
+    expect(callbackSignal?.reason).toBe(reason);
+  } finally { release(); await result; }
+  expect(await result).toBe(reason);
+  expect(order).toEqual(['file closed', 'drained']);
+  expect(db.readArtifactSelection(run.jobId, 'script')).toBeNull();
 });

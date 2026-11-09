@@ -6,11 +6,13 @@ import {
   createJob, getJob, updateJobPaths,
   failJob, completeRun, saveArtifact,
   getSegments, markInputsReady,
-  updateRunProgress, updateRunMetadata, replaceRunTranscript, withRunOwnership, readArtifactSelection, type Run as DatabaseRun,
+  updateRunProgress, updateRunMetadata, replaceRunTranscript, withRunOwnership, readArtifactSelection, type Run as DatabaseRun, type OutputPackage,
 } from '@/lib/db';
-import { InputError, ConfigurationError, isInterruption, OwnershipLostError } from '@/lib/processing/errors';
+import { InputError, ConfigurationError, isInterruption, OwnershipLostError, OperationTimeoutError, ShutdownError } from '@/lib/processing/errors';
 import { parseZoomTranscript } from '@/lib/transcript';
 import { createOperationContext, runOperation, throwIfInterrupted, type OperationContext, type OperationLimits, type OperationEvent } from './operation';
+import { emitEvent, eventFields } from './operation-events';
+import { withLocalWork, type FileCheckpoint } from './local-work';
 import { safeDiagnostic, writeDiagnostic } from './diagnostics';
 import type { CommandHost } from './command-types';
 import { createValidationReporter } from './run-progress';
@@ -49,6 +51,36 @@ function sceneRun(run: Run, scene: number): Run {
   return { ...run, ctx: { ...run.ctx, identity: { ...run.ctx.identity, scene } } };
 }
 
+// SQLite is synchronous. Check the deadline at admission and measure the full
+// transaction. Once it commits, its durable result determines the span outcome.
+function completeOutput(run: Run, output: OutputPackage): void {
+  const { ctx } = run;
+  throwIfInterrupted(ctx);
+  const start = performance.now();
+  const deadline = start + ctx.limits['db-completion'];
+  const span = { ...eventFields(ctx.identity, {}, ctx.operationId), operationId: randomUUID(), operation: 'db-completion' as const };
+  emitEvent(ctx.emit, { ...span, phase: 'start', monotonicMs: start });
+  let outcome: OperationEvent['outcome'] = 'success';
+  let cancelledAtMs: number | undefined;
+  try {
+    throwIfInterrupted(ctx);
+    if (performance.now() >= deadline) throw new OperationTimeoutError('db-completion');
+    if (!completeRun(run, output)) throw new OwnershipLostError('Run lost ownership');
+  } catch (error) {
+    if (isInterruption(error)) {
+      cancelledAtMs = performance.now();
+      if (error instanceof OperationTimeoutError) outcome = 'timeout';
+      else if (error instanceof ShutdownError) outcome = 'shutdown';
+      else outcome = 'ownership-lost';
+    } else outcome = 'error';
+    throw error;
+  } finally {
+    const now = performance.now();
+    emitEvent(ctx.emit, { ...span, phase: 'end', monotonicMs: now, durationMs: now - start, outcome,
+      ...(cancelledAtMs !== undefined && { cancelledAtMs, cleanupMs: 0 }) });
+  }
+}
+
 // Do not expose parser messages, provider responses, or file paths to the queue/API.
 function publicFailure(error: unknown): Error {
   if (isInterruption(error)) return error;
@@ -74,7 +106,7 @@ export interface OrchestratorDeps {
   imageGenerator?: ImageGenerator | null;
   tts?: TtsEngine;
   /** Optional fault-injection observer for tests, after validation and before selection. */
-  checkpoint?: (key: string, path: string) => Promise<void>;
+  checkpoint?: FileCheckpoint;
 }
 
 /** Pushed once per job when the image quota is hard-exhausted (never clears on retry). */
@@ -219,18 +251,23 @@ export class ProcessingOrchestrator {
     return validateReviewScript(JSON.parse(fs.readFileSync(job.scriptPath, 'utf8')), deck.manifest.pageCount);
   }
 
+  private async checkpoint(key: string, file: string, ctx: OperationContext): Promise<void> {
+    const observer = this.deps.checkpoint;
+    if (observer) await withLocalWork(ctx, () => observer(key, file, ctx));
+  }
+
   private async publish(run: Run, key: string, temp: string, fingerprint: string,
     validate: (file: string, ctx: OperationContext) => ReturnType<Parameters<typeof publishArtifact>[4]>): Promise<Extract<SelectedArtifact, { outcome: 'available' }>> {
     this.owned(run, () => {});
     const metadata = await runOperation(run.ctx, 'integrity', async ctx => {
-      const metadata = await validate(temp, ctx);
+      const metadata = await withLocalWork(ctx, () => validate(temp, ctx));
       throwIfInterrupted(ctx);
-      await this.deps.checkpoint?.(key, temp);
+      await this.checkpoint(key, temp, ctx);
       throwIfInterrupted(ctx);
       return metadata;
     });
     const result = await publishArtifact(run, key, temp, fingerprint, async () => metadata,
-      { context: run.ctx, afterRename: this.deps.checkpoint && (file => this.deps.checkpoint!(`renamed:${key}`, file)) });
+      { context: run.ctx, afterRename: this.deps.checkpoint && ((file, ctx) => this.deps.checkpoint!(`renamed:${key}`, file, ctx)) });
     if (result === 'lost-ownership') throw new OwnershipLostError('Run lost ownership');
     if (result.outcome !== 'available') throw new Error(`Artifact ${key} unavailable`);
     return result;
@@ -483,8 +520,10 @@ export class ProcessingOrchestrator {
         const attempt = { ...current, ctx: child };
         await this.withRetries(attempt, 3, async () => {
           const temp = path.join(this.dirs(current.jobId).audio, `.audio-${randomUUID()}.mp3`);
-          if (tts instanceof EdgeTtsEngine) await tts.synthesize(scene.narration, temp, child);
-          else await runOperation(child, 'tts', request => tts.synthesize(scene.narration, temp, request));
+          const synthesize = (request: OperationContext) =>
+            withLocalWork(request, () => tts.synthesize(scene.narration, temp, request));
+          if (tts instanceof EdgeTtsEngine) await synthesize(child);
+          else await runOperation(child, 'tts', synthesize);
           throwIfInterrupted(child);
           await this.publish(attempt, `audio/${i}`, temp, fingerprint, (file, ctx) => validateAudio(file, { context: ctx }));
         });
@@ -550,9 +589,9 @@ export class ProcessingOrchestrator {
       if (thumb.outcome !== 'available') throw new Error('Selected thumbnail unavailable');
       const thumbName = `scene-${String(i).padStart(3, '0')}.png`;
       const thumbPath = path.join(temporaryPackage, 'thumbs', thumbName);
-      await runOperation(current.ctx, 'publication', async () => {
+      await runOperation(current.ctx, 'publication', async child => {
         fs.copyFileSync(thumb.filePath, thumbPath);
-        await this.deps.checkpoint?.(`package_thumb/${i}`, thumbPath);
+        await this.checkpoint(`package_thumb/${i}`, thumbPath, child);
       }, { bytes: thumb.size });
       manifestScenes.push({ index: i, start: t, end: t + duration, sectionTitle: scene.sectionTitle ?? '',
         title: label, narration: scene.narration, thumbUrl: `/outputs/${jobId}/${packageId}/thumbs/${thumbName}`,
@@ -585,11 +624,11 @@ export class ProcessingOrchestrator {
     }, { mediaSeconds: t });
     this.progress(run, 'VIDEO_RENDER', 94, 'Publishing output');
     const artifacts = await runOperation(run.ctx, 'publication', async ctx => {
-      await this.deps.checkpoint?.('package_video', finalVideo);
+      await this.checkpoint('package_video', finalVideo, ctx);
       throwIfInterrupted(ctx);
       const manifest: SceneManifest = { version: 1, jobId, duration: t, scenes: manifestScenes };
       fs.writeFileSync(path.join(temporaryPackage, 'scenes.json'), JSON.stringify(manifest, null, 2));
-      await this.deps.checkpoint?.('package_manifest', path.join(temporaryPackage, 'scenes.json'));
+      await this.checkpoint('package_manifest', path.join(temporaryPackage, 'scenes.json'), ctx);
       throwIfInterrupted(ctx);
       const members = [ { key: 'final_video', name: 'condensed_lecture.mp4' }, { key: 'scenes_manifest', name: 'scenes.json' },
         ...manifestScenes.map(scene => ({ key: `output_thumb/${scene.index}`, name: `thumbs/scene-${String(scene.index).padStart(3, '0')}.png` })) ];
@@ -603,13 +642,13 @@ export class ProcessingOrchestrator {
           fs.copyFileSync(quiz.filePath, path.join(temporaryPackage, 'quiz.json'));
         }, { bytes: quiz.size });
         throwIfInterrupted(ctx);
-        await this.deps.checkpoint?.('package_quiz', path.join(temporaryPackage, 'quiz.json'));
+        await this.checkpoint('package_quiz', path.join(temporaryPackage, 'quiz.json'), ctx);
         throwIfInterrupted(ctx);
         members.push({ key: 'output_quiz', name: 'quiz.json' });
       }
       if (script.qa.length) {
         fs.writeFileSync(path.join(temporaryPackage, 'qa_digest.md'), this.buildQaDigest(job, script));
-        await this.deps.checkpoint?.('package_qa_digest', path.join(temporaryPackage, 'qa_digest.md'));
+        await this.checkpoint('package_qa_digest', path.join(temporaryPackage, 'qa_digest.md'), ctx);
         throwIfInterrupted(ctx);
         members.push({ key: 'qa_digest', name: 'qa_digest.md' });
       }
@@ -624,14 +663,11 @@ export class ProcessingOrchestrator {
           size: fs.statSync(filePath).size, fingerprint: artifactFingerprint(['output-package-v1', packageId, sha256]),
           producerToken: run.token, generation: run.generation, ...(member.key === 'final_video' ? { duration: t } : {}) });
       }
-      await this.deps.checkpoint?.('final_package', packageDir);
+      await this.checkpoint('final_package', packageDir, ctx);
       throwIfInterrupted(ctx);
       return artifacts;
     });
-    await runOperation(run.ctx, 'db-completion', async ctx => {
-      throwIfInterrupted(ctx);
-      if (!completeRun(run, { artifacts, duration: t })) throw new OwnershipLostError('Run lost ownership');
-    });
+    completeOutput(run, { artifacts, duration: t });
     // Selected clips/thumbnails live in immutable subdirectories of scratch; retain them for retries.
   }
 
