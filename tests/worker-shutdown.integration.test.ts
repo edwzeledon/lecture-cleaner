@@ -1,0 +1,283 @@
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { execFileSync, fork, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createLectureQueue } from '../lib/queue/queue';
+import { enqueueDispatch, queueJobId } from '../lib/queue/dispatch';
+import { ProcessingOrchestrator } from '../lib/processing/orchestrator';
+import { claimRun, safeRun, closeDatabase, getJob, markInputsReady, type Dispatch } from '../lib/db';
+import type { GuardIdentity, WorkloadCleanupEvidence } from '../lib/processing/command-types';
+import { recoverGuard } from '../lib/processing/process-group';
+
+const container = 'lc-stop-' + randomUUID();
+const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
+let port: string, root: string, index = 0, owned = false;
+let queue: ReturnType<typeof createLectureQueue>;
+let child: ChildProcess | undefined;
+let log = '', messages: string[] = [];
+const guards = new Map<string, GuardIdentity>();
+const python = process.env.PYTHON || path.resolve('.venv/bin/python3');
+const file = (name: string) => path.join(root, name);
+const poll = (fn: () => unknown, timeout = 15000) => expect.poll(fn, { timeout, interval: 30 });
+beforeAll(() => {
+  docker('run', '-d', '--rm', '--name', container, '-p', '127.0.0.1::6379', 'redis:7-alpine');
+  owned = true; port = docker('port', container, '6379/tcp').split(':').at(-1)!;
+});
+afterAll(() => { if (owned) docker('stop', '-t', '0', container); });
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'lc-worker-stop-'));
+  vi.stubEnv('JOBS_DATA_DIR', file('jobs'));
+  vi.stubEnv('OUTPUTS_DIR', file('outputs'));
+  vi.stubEnv('DB_PATH', file('db.sqlite'));
+  vi.stubEnv('REDIS_URL', 'redis://127.0.0.1:' + port + '/' + ++index);
+  queue = createLectureQueue();
+  await queue.waitUntilReady();
+  execFileSync(python, ['-c', "from PIL import Image; import sys; a=Image.new('RGB',(320,180),'white'); a.save(sys.argv[1],save_all=True,append_images=[a]); a.save(sys.argv[2])", file('slides.pdf'), file('fixture.png')]);
+  // Interpose only on the real inspector's final observation for the registered
+  // fixture group. All actual verification and signaling still use its OS checks.
+  await fs.writeFile(file('python'), `#!/bin/sh
+if [ "$4" = scan ] && [ -f "$RECOVERY_TEST_ROOT/hold-scan" ] && [ "$7" = "$(cat "$RECOVERY_TEST_ROOT/hold-scan")" ]; then
+  result=$("$FIXTURE_PYTHON" "$@") || exit $?
+  if [ "$result" = '"absent"' ]; then
+    touch "$RECOVERY_TEST_ROOT/scanning"
+    while [ -f "$RECOVERY_TEST_ROOT/hold-scan" ]; do sleep 0.02; done
+  fi
+  echo "$result"
+  exit 0
+fi
+exec "$FIXTURE_PYTHON" "$@"
+`, { mode: 0o755 });
+});
+afterEach(async () => {
+  await fs.rm(file('hold-scan'), { force: true });
+  if (child && child.exitCode === null && child.signalCode === null) {
+    const exit = new Promise(resolve => child!.once('exit', resolve));
+    child.kill('SIGKILL'); await exit;
+  }
+  for (const identity of guards.values()) {
+    await recoverGuard(identity, {termGraceMs: 0, onCleanupUncertain() { throw Error('Fixture cleanup uncertain'); }});
+  }
+  guards.clear(); child = undefined;
+  await queue.close(); closeDatabase(); vi.unstubAllEnvs();
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+function launch(extra: Record<string, string> = {}) {
+  log = ''; messages = [];
+  child = fork('scripts/worker.ts', [], { execArgv: ['--import', 'tsx'], silent: true, env: {
+    PATH: process.env.PATH, HOME: root, NODE_ENV: 'test', DB_PATH: file('db.sqlite'), REDIS_URL: process.env.REDIS_URL,
+    JOBS_DATA_DIR: file('jobs'), OUTPUTS_DIR: file('outputs'), RECOVERY_TEST_ROOT: root,
+    LC_FOUNDATION_FIXTURE: path.basename(root), FIXTURE_PYTHON: python, PYTHON: file('python'), LECTURE_TEST_ADAPTER: 'frozen', LECTURE_WORKER_START_PAUSED: '1',
+    ...extra,
+  }});
+  child.stdout!.on('data', chunk => { log += chunk; });
+  child.stderr!.on('data', chunk => { log += chunk; });
+  child.on('message', raw => {
+    const msg = raw as { protocol: number; type: string; guardId: string; identity: GuardIdentity; evidence?: WorkloadCleanupEvidence };
+    if (msg.protocol !== 1) return;
+    messages.push(msg.type);
+    if (msg.type === 'guard-register') {
+      guards.set(msg.guardId, msg.identity);
+      send('guard-registered', { guardId: msg.guardId });
+    }
+    if (msg.type === 'workload-cleaned' && msg.evidence?.guardId === msg.guardId &&
+        msg.evidence.guard === 'reaped' && ['terminated','never-started'].includes(msg.evidence.workload)) {
+      guards.delete(msg.guardId);
+    }
+  });
+}
+function send(type: string, fields = {}) { child!.send({protocol: 1, type, ...fields}); }
+async function ready(extra?: Record<string, string>) {
+  launch(extra);
+  await poll(() => messages.includes('worker-ready'), 4000).toBe(true);
+}
+async function dispatch() {
+  const id = await new ProcessingOrchestrator().prepareJob({ slides: { name: 'slides.pdf',
+    content: await fs.readFile(file('slides.pdf')) }, lectureContext: {} });
+  const d = markInputsReady(id, getJob(id)!);
+  await enqueueDispatch(d, queue);
+  return d;
+}
+async function snapshot(d: Dispatch) {
+  const job = (await queue.getJob(queueJobId(d)))!;
+  return { id: job.id, state: await job.getState(), attemptsMade: job.attemptsMade, generation: job.data.generation,
+    status: getJob(d.jobId)?.status, token: getJob(d.jobId)?.runToken };
+}
+async function stopped() {
+  await poll(() => child!.exitCode).toBe(0);
+  expect(messages).toContain('worker-stopped');
+}
+it('keeps Redis attempts and dispatch identity across four stops and acknowledges a committed completion during stop', async () => {
+  await ready();
+  const d = await dispatch(), before = await snapshot(d);
+  await fs.writeFile(file('model-control'), 'hold');
+  for (let cycle = 0; cycle < 4; cycle++) {
+    if (cycle) await ready();
+    expect((await snapshot(d)).state).toBe('waiting');
+    send('worker-start');
+    await poll(() => existsSync(file('model-reached'))).toBe(true);
+    expect(JSON.parse(await fs.readFile(file('model-reached'), 'utf8'))).toMatchObject({ attempt: 1, generation: 1 });
+    send('worker-stop', {budgetMs: 10000}); await stopped();
+    const after = await snapshot(d);
+    expect(after).toMatchObject({id: before.id, state: 'waiting', attemptsMade: 0, status: 'QUEUED'});
+    expect(getJob(d.jobId)?.currentStep).toBe('Stopped; waiting for restart');
+    await fs.rm(file('model-reached'));
+  }
+  const afterFourStops = await snapshot(d);
+  expect(afterFourStops.attemptsMade).toBe(before.attemptsMade);
+  expect(afterFourStops.generation).toBe(before.generation);
+  await fs.rm(file('model-control')); await fs.writeFile(file('stop-at-commit'), '');
+  await ready(); send('worker-start'); await poll(() => messages.includes('worker-stopped'), 120000).toBe(true);
+  await stopped(); expect(await snapshot(d)).toMatchObject({state:'completed', status:'COMPLETED', attemptsMade:1});
+});
+it('counts each of three model deadlines once and admits a subsequent job', async () => {
+  await ready({ LECTURE_TIMEOUT_MODEL_MS: '500' }); await fs.writeFile(file('model-control'), 'hold');
+  const d = await dispatch(); send('worker-start');
+  for (const attemptsMade of [1, 2, 3]) {
+    await poll(async () => (await snapshot(d)).attemptsMade, 25000).toBe(attemptsMade);
+  }
+  const afterThreeTimeouts = await snapshot(d);
+  expect(afterThreeTimeouts.status).toBe('FAILED');
+  expect(afterThreeTimeouts.attemptsMade).toBe(3);
+  const next = await dispatch(); await poll(() => getJob(next.jobId)?.runToken).toBeTruthy();
+  send('worker-stop', { budgetMs: 10000 }); await stopped();
+});
+it.each(['guard-death', 'shutdown-guard-death', 'self-escalation', 'unknown'] as const)(
+  'holds broker and owner through the real host termination barrier for %s', async mode => {
+    await ready({ LECTURE_TIMEOUT_SHUTDOWN_MS: mode === 'unknown' ? '700' : '15000' });
+    await fs.writeFile(file('model-control'), 'guard');
+    const d = await dispatch(), next = await dispatch(); send('worker-start');
+    await poll(() => existsSync(file('descendant'))).toBe(true);
+    const [id] = guards.values();
+    expect(id).toBeDefined();
+    const before = await snapshot(d);
+    await fs.writeFile(file('hold-scan'), id.guardId);
+    const stop = mode === 'shutdown-guard-death' || mode === 'self-escalation';
+    if (stop) send('worker-stop', { budgetMs: 14000 });
+    if (mode === 'shutdown-guard-death') await poll(() => existsSync(file('leader-term'))).toBe(true);
+    if (mode !== 'self-escalation') {
+      const matched = execFileSync(python, ['-I', '-S', 'tests/fixtures/signal-foundation-fixture.py',
+        String(id.pid), 'SIGKILL'], { env: {...process.env, LC_FOUNDATION_FIXTURE: path.basename(root)}, encoding: 'utf8' });
+      expect(matched.trim()).toBe('matched');
+    }
+    await poll(() => existsSync(file('scanning'))).toBe(true);
+    expect(await snapshot(d)).toMatchObject({ state:'active', attemptsMade:0, token:before.token });
+    expect(before.token).toBeTruthy();
+    expect(getJob(next.jobId)?.runToken).toBeUndefined();
+    expect(messages).not.toContain('worker-stopped');
+    expect(guards.has(id.guardId)).toBe(true);
+    if (mode === 'unknown') {
+      await poll(() => child!.exitCode, 6000).toBe(1);
+      expect(await snapshot(d)).toMatchObject({state:'active', attemptsMade:0, token:before.token});
+      expect(messages).not.toContain('worker-stopped'); expect(guards.has(id.guardId)).toBe(true);
+      expect(log).toContain('"service":"worker","code":"cleanup-uncertain"');
+      return;
+    }
+    await fs.rm(file('hold-scan'));
+    if (stop) {
+      await stopped(); expect(await snapshot(d)).toMatchObject({state:'waiting', attemptsMade:0});
+      expect(getJob(next.jobId)?.runToken).toBeUndefined();
+    } else {
+      await poll(async () => (await snapshot(d)).attemptsMade).toBe(1);
+      await poll(() => getJob(next.jobId)?.runToken).toBeTruthy();
+      send('worker-stop', {budgetMs: 14000}); await stopped();
+    }
+    expect(guards.has(id.guardId)).toBe(false);
+  });
+it.each([{NODE_ENV:'production', LECTURE_TEST_ADAPTER:'frozen'}, {NODE_ENV:'test', LECTURE_TEST_ADAPTER:'./private-DO-NOT-LOG'}])(
+  'rejects an unauthorized adapter before readiness', async overrides => {
+    launch(overrides); await poll(() => child!.exitCode, 4000).toBe(1);
+    expect(messages).not.toContain('worker-ready'); expect(log).not.toContain('private-DO-NOT-LOG');
+  });
+it('preserves the nonterminal dispatch when Redis stops answering during shutdown', async () => {
+  await ready(); await fs.writeFile(file('model-control'), 'hold');
+  const d = await dispatch(); send('worker-start');
+  await poll(() => existsSync(file('model-reached'))).toBe(true);
+  docker('pause', container);
+  try {
+    send('worker-stop', { budgetMs: 900 });
+    await poll(() => child!.exitCode, 5000).toBe(1);
+    expect(messages).not.toContain('worker-stopped');
+    expect(getJob(d.jobId)).toMatchObject({status:'QUEUED', runToken:undefined, retryCount:0, queueGeneration:1});
+  } finally { docker('unpause', container); }
+  const after = await snapshot(d);
+  // A sent Redis script can still commit after the client disconnects.
+  expect(['active','waiting']).toContain(after.state);
+  expect(after.attemptsMade).toBe(0);
+});
+it('drains a parent-controlled worker after its IPC channel disconnects', async () => {
+  await ready(); await fs.writeFile(file('model-control'), 'hold');
+  const d = await dispatch(); send('worker-start');
+  await poll(() => existsSync(file('model-reached'))).toBe(true);
+  child!.disconnect(); await poll(() => child!.exitCode).toBe(0);
+  expect(await snapshot(d)).toMatchObject({state:'waiting', status:'QUEUED', attemptsMade:0});
+});
+it('can be stopped during a Redis readiness wait', async () => {
+  docker('pause', container);
+  try {
+    launch();
+    await poll(() => log.includes('"operation":"startup"')).toBe(true);
+    send('worker-stop', {budgetMs: 4000});
+    await stopped();
+    expect(messages).not.toContain('worker-ready');
+  } finally { docker('unpause', container); }
+});
+
+it('keeps a replacement SQLite claim untouched when the stale delivery returns to waiting', async () => {
+  await ready(); await fs.writeFile(file('model-control'), 'hold');
+  const d = await dispatch(); send('worker-start');
+  await poll(() => existsSync(file('model-reached'))).toBe(true);
+  safeRun('UPDATE jobs SET lease_until_ms=@expired WHERE id=@id', {expired:Date.now()-1, id:d.jobId});
+  expect(claimRun(d.jobId, 1, 'replacement', Date.now()).status).toBe('claimed');
+  const before = getJob(d.jobId);
+  child!.kill('SIGTERM'); await stopped();
+  expect(getJob(d.jobId)).toEqual(before);
+  expect(await snapshot(d)).toMatchObject({state:'waiting', attemptsMade:0, token:'replacement'});
+});
+it('starts standalone intake after readiness and drains on SIGINT', async () => {
+  await fs.writeFile(file('model-control'), 'hold');
+  launch({LECTURE_WORKER_START_PAUSED: '0'});
+  await poll(() => log.includes('[worker] ready')).toBe(true);
+  const d = await dispatch();
+  await poll(() => existsSync(file('model-reached'))).toBe(true);
+  child!.kill('SIGINT');
+  await poll(() => child!.exitCode).toBe(0);
+  expect(await snapshot(d)).toMatchObject({state:'waiting', attemptsMade:0});
+  expect(messages).not.toContain('worker-ready');
+});
+it('forces a blocked drain on a second signal without acknowledging the delivery', async () => {
+  await ready(); await fs.writeFile(file('model-control'), 'guard');
+  const d = await dispatch(); send('worker-start');
+  await poll(() => existsSync(file('descendant'))).toBe(true);
+  const [identity] = guards.values();
+  await fs.writeFile(file('hold-scan'), identity.guardId);
+  const before = await snapshot(d);
+  child!.kill('SIGTERM'); await poll(() => existsSync(file('scanning'))).toBe(true);
+  child!.kill('SIGINT'); await poll(() => child!.exitCode, 1500).toBe(1);
+  expect(await snapshot(d)).toMatchObject({state:'active', attemptsMade:0, token:before.token});
+  expect(messages).not.toContain('worker-stopped');
+  expect(guards.has(identity.guardId)).toBe(true);
+});
+
+it('counts a model timeout already in guard cleanup when shutdown arrives', async () => {
+  await ready({LECTURE_TIMEOUT_MODEL_MS: '1200'}); await fs.writeFile(file('model-control'), 'guard');
+  const d = await dispatch(); send('worker-start');
+  await poll(() => existsSync(file('leader-term'))).toBe(true);
+  expect((await snapshot(d)).attemptsMade).toBe(0);
+  send('worker-stop', {budgetMs:12000});
+  await stopped();
+  expect(await snapshot(d)).toMatchObject({state:'delayed', attemptsMade:1, status:'QUEUED'});
+  expect(getJob(d.jobId)?.currentStep).toBe('Queued for retry');
+});
+it('leaves an active delivery with a missing queue lock for stalled recovery', async () => {
+  await ready(); await fs.writeFile(file('model-control'), 'hold');
+  const d = await dispatch(); send('worker-start');
+  await poll(() => existsSync(file('model-reached'))).toBe(true);
+  const client = await queue.client;
+  expect(await client.del(queue.toKey(queueJobId(d) + ':lock'))).toBe(1);
+  send('worker-stop', {budgetMs:10000}); await stopped();
+  expect(await snapshot(d)).toMatchObject({state:'active', attemptsMade:0, status:'QUEUED', token:undefined});
+});

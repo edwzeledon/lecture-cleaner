@@ -86,14 +86,30 @@ let producerQueue: Queue<Dispatch> | undefined;
 export function getLectureQueue(): Queue<Dispatch> {
   return producerQueue ??= createLectureQueue();
 }
-/** Await this before constructing/running any Worker. */
-export async function prepareQueueForWorkers(queue: DispatchQueue): Promise<void> {
-  const broker = await waitForBroker(queue);
-  await broker.setGlobalConcurrency(1);
+/** Cancel a broker wait and observe its late result. Callers fence subsequent local work. */
+export async function awaitBroker<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  let interrupt!: () => void;
+  const cancelled = new Promise<never>((_, reject) => { interrupt = () => reject(signal.reason); });
+  signal.addEventListener('abort', interrupt, { once: true });
+  if (signal.aborted) interrupt();
+  try {
+    const value = await Promise.race([pending, cancelled]);
+    signal.throwIfAborted();
+    return value;
+  } finally { signal.removeEventListener('abort', interrupt); }
+}
+
+/** Set shared queue concurrency before starting intake. */
+export async function prepareQueueForWorkers(queue: DispatchQueue, signal?: AbortSignal): Promise<void> {
+  const broker = await waitForBroker(queue, signal);
+  signal?.throwIfAborted();
+  await awaitBroker(broker.setGlobalConcurrency(1), signal);
 }
 
 /** Bound initial connection waits without allowing a timed-out add to execute later. */
-export async function waitForBroker(queue: DispatchQueue): Promise<DispatchQueue> {
+export async function waitForBroker(queue: DispatchQueue, signal?: AbortSignal): Promise<DispatchQueue> {
+  signal?.throwIfAborted();
   const holder = queueHolders.get(queue);
   if (holder?.closed) throw new Error('Queue is closed');
   const current = holder ? (holder.current ??= holder.factory()) : queue;
@@ -101,12 +117,13 @@ export async function waitForBroker(queue: DispatchQueue): Promise<DispatchQueue
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Error('Redis connection timed out');
   try {
-    await Promise.race([
+    await awaitBroker(Promise.race([
       current.waitUntilReady(),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeout), 5_000); }),
-    ]);
+    ]), signal);
     return current;
   } catch (error) {
+    signal?.throwIfAborted();
     if (holder && error !== timeout && holder.current === current) {
       holder.current = undefined;
       const close = firstClose.get(current as ClosableQueue) ?? (current as ClosableQueue).close.bind(current);

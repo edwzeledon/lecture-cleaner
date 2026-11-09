@@ -2,11 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { UnrecoverableError, type JobsOptions } from 'bullmq';
+import { UnrecoverableError, WaitingError, type JobsOptions } from 'bullmq';
 import * as db from '@/lib/db';
 import type { Dispatch, Run } from '@/lib/db';
-import { createLectureWorker, type WorkerRuntime, type WorkerRun, type WorkerJob, type WorkerHandle } from '@/lib/queue/worker';
-import { InputError, ConfigurationError } from '@/lib/processing/errors';
+import { createLectureWorker, type WorkerRuntime, type WorkerRun, type WorkerJob, type WorkerHandle, type WorkerDependencies } from '@/lib/queue/worker';
+import { InputError, ConfigurationError, OperationTimeoutError, ShutdownError } from '@/lib/processing/errors';
+import { createOperationContext, runOperation } from '@/lib/processing/operation';
 import { publishArtifact } from '@/lib/processing/artifact-store';
 import { reconcileOnce } from '@/lib/queue/reconcile';
 import { queueJobId } from '@/lib/queue/dispatch';
@@ -26,7 +27,7 @@ let queue: MemoryQueue;
 let runtime: WorkerRuntime | undefined;
 let dir: string;
 let oldPath: string | undefined;
-let execute: (job: WorkerJob) => Promise<void>;
+let execute: (job: WorkerJob, lockToken?: string) => Promise<void>;
 let failure: (job: WorkerJob | undefined, error: Error) => void;
 let workerClosed: boolean;
 let allowClose: () => Promise<void>;
@@ -35,7 +36,7 @@ function queued(): Dispatch {
   return db.markInputsReady(db.createJob('slides.pdf').id, { slidesPath: '/input/slides.pdf' });
 }
 function job(data: Dispatch, attemptsMade = 0): WorkerJob {
-  return { data, attemptsMade, opts: { attempts: 3 }, getState: async () => 'failed' };
+  return { data, attemptsMade, opts: { attempts: 3 }, getState: async () => 'failed', moveToWait: vi.fn(async () => 0) };
 }
 function complete(run: Run) {
   expect(db.completeRun(run, { duration: 10, artifacts: ['final_video', 'scenes_manifest'].map(logicalKey => ({
@@ -43,17 +44,23 @@ function complete(run: Run) {
     sha256: 'fixture', size: 10, fingerprint: 'fixture', producerToken: run.token, generation: run.generation,
   })) })).toBe(true);
 }
-async function start(processor: (run: WorkerRun) => Promise<void>) {
-  runtime = await createLectureWorker({ queue, processor, clock: Date.now, workerFactory: (_name, process, options) => {
-    expect(queue.globalConcurrency).toBe(1); // Must precede construction, not just processing.
+const runs = vi.fn(async () => {});
+const pauses = vi.fn<(local: boolean) => Promise<void>>(async () => {});
+let autorun: boolean | undefined;
+let connectionReady: () => Promise<void>;
+async function start(processor: (run: WorkerRun) => Promise<void>, extra: Partial<WorkerDependencies> = {}) {
+  runtime = await createLectureWorker({ queue, processor, clock: Date.now, ...extra, workerFactory: (_name, process, options) => {
+    autorun = options.autorun;
     expect(options).toMatchObject({ concurrency: 1, maxStalledCount: 2, connection: { maxRetriesPerRequest: null } });
     execute = process;
     const handle: WorkerHandle = {
+      waitUntilReady: connectionReady, run: runs, pause: pauses,
       on(event, listener) { if (event === 'failed') failure = listener as typeof failure; return handle; },
       async close() { await allowClose(); workerClosed = true; },
     };
     return handle;
   } });
+  await runtime.ready;
   return runtime;
 }
 beforeEach(() => {
@@ -61,6 +68,7 @@ beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lc-worker-'));
   process.env.DB_PATH = path.join(dir, 'test.db');
   vi.useFakeTimers(); vi.setSystemTime(now);
+  runs.mockClear(); pauses.mockReset(); connectionReady = async () => {};
   queue = new MemoryQueue(); workerClosed = false; allowClose = async () => {};
 });
 afterEach(async () => {
@@ -71,6 +79,128 @@ afterEach(async () => {
 });
 
 describe('worker runtime', () => {
+  it('gates intake on readiness and an idempotent explicit start', async () => {
+    let connected!: () => void;
+    connectionReady = () => new Promise(resolve => { connected = resolve; });
+    const starting = start(async () => {}, { autoStart: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(autorun).toBe(false);
+    expect(runs).not.toHaveBeenCalled();
+    connected(); const handle = await starting;
+    expect(runs).not.toHaveBeenCalled();
+    handle.start(); handle.start();
+    expect(runs).toHaveBeenCalledTimes(1);
+  });
+  it('closes a partially ready worker when startup is interrupted', async () => {
+    connectionReady = () => new Promise(() => {});
+    const controller = new AbortController();
+    const context = createOperationContext({ signal: controller.signal });
+    const starting = start(async () => {}, { startupContext: context });
+    const failed = starting.then(() => 'resolved', error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort(new ShutdownError());
+    expect(await failed).toBeInstanceOf(ShutdownError);
+    expect(workerClosed).toBe(true);
+    expect(runs).not.toHaveBeenCalled();
+  });
+  it('joins partially constructed local resources in the supplied startup scope', async () => {
+    connectionReady = () => new Promise(() => {});
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    allowClose = () => hold;
+    const root = createOperationContext({limits:{startup:25}});
+    let ended = false;
+    const pending = runOperation(root, 'startup', ctx => start(async () => {}, {startupContext:ctx}))
+      .catch(error => error).finally(() => { ended = true; });
+    await vi.advanceTimersByTimeAsync(30);
+    const earlyEnd = ended;
+    release();
+    expect(await pending).toBeInstanceOf(OperationTimeoutError);
+    expect(earlyEnd).toBe(false);
+    expect(workerClosed).toBe(true);
+    await root.scope.close();
+  });
+  it('removes the queue initialization timer when broker readiness never resolves', async () => {
+    Object.assign(queue, {waitUntilReady: () => new Promise(() => {})});
+    const controller = new AbortController();
+    const context = createOperationContext({signal:controller.signal});
+    const pending = start(async () => {}, {startupContext:context}).catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort(new ShutdownError());
+    expect(await pending).toBeInstanceOf(ShutdownError);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(workerClosed).toBe(true);
+  });
+  it('stops before claim contention ends without changing the foreign owner', async () => {
+    const dispatch = queued(); db.claimRun(dispatch.jobId, 1, 'foreign', now);
+    const processor = vi.fn(async () => {});
+    const handle = await start(processor);
+    const record = job(dispatch);
+    const result = execute(record, 'broker-lock').catch(error => error);
+    const stopping = handle.stop();
+    expect(handle.stop()).toBe(stopping);
+    await stopping; expect(await result).toBeInstanceOf(WaitingError);
+    expect(pauses).toHaveBeenCalledWith(true);
+    expect(processor).not.toHaveBeenCalled();
+    expect(record.moveToWait).toHaveBeenCalledWith('broker-lock');
+    expect(db.getJob(dispatch.jobId)?.runToken).toBe('foreign');
+  });
+  it('pauses broker intake before interrupting an admitted run', async () => {
+    const dispatch = queued();
+    let signal!: AbortSignal, releasePause!: () => void;
+    pauses.mockImplementationOnce(() => new Promise(resolve => { releasePause = resolve; }));
+    const handle = await start(async run => {
+      signal = run.signal;
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    });
+    const result = execute(job(dispatch), 'broker-lock').catch(error => error);
+    const stopping = handle.stop();
+    const interruptedBeforePause = signal.aborted;
+    releasePause();
+    await stopping;
+    expect(await result).toBeInstanceOf(WaitingError);
+    expect(interruptedBeforePause).toBe(false);
+  });
+  it('keeps the owner and broker lock until the worker host has drained', async () => {
+    const dispatch = queued(); let verify!: () => void;
+    const barrier = new Promise<void>(resolve => { verify = resolve; });
+    const commandHost = {run: vi.fn(), drain: () => barrier, forceStop: () => barrier};
+    const handle = await start(async run => {
+      await new Promise<void>(resolve => run.signal.addEventListener('abort', () => resolve(), {once: true}));
+      run.signal.throwIfAborted();
+    }, { commandHost });
+    const record = job(dispatch);
+    const result = execute(record, 'broker-lock').catch(error => error);
+    const owner = db.getJob(dispatch.jobId)?.runToken;
+    const stopping = handle.stop();
+    await vi.advanceTimersByTimeAsync(0);
+    const held = db.getJob(dispatch.jobId)?.runToken;
+    const earlyMoves = vi.mocked(record.moveToWait).mock.calls.length;
+    verify(); await stopping;
+    expect(await result).toBeInstanceOf(WaitingError);
+    expect(held).toBe(owner);
+    expect(earlyMoves).toBe(0);
+  });
+  it.each(['commit','timeout'] as const)('preserves a prior %s when shutdown reaches the unwinding processor', async mode => {
+    const dispatch = queued(); let finish!: () => void;
+    const handle = await start(async run => {
+      expect(run.attempt).toBe(2);
+      if (mode === 'commit') complete(run);
+      await new Promise<void>(resolve => { finish = resolve; });
+      if (mode === 'timeout') throw new OperationTimeoutError('model');
+      run.signal.throwIfAborted();
+    });
+    const record = job(dispatch, 1);
+    const result = execute(record, 'broker-lock');
+    const outcome = result.catch(error => error);
+    const stop = handle.stop(); await vi.advanceTimersByTimeAsync(0);
+    finish();
+    if (mode === 'commit') expect(await outcome).toBeUndefined();
+    else expect(await outcome).toBeInstanceOf(OperationTimeoutError);
+    await stop;
+    expect(record.moveToWait).not.toHaveBeenCalled();
+    expect(db.getJob(dispatch.jobId)?.status).toBe(mode === 'commit' ? 'COMPLETED' : 'QUEUED');
+  });
   it('prepares global/local concurrency before construction and awaits startup reconciliation', async () => {
     const dispatch = queued();
     await start(async () => {});
@@ -120,8 +250,8 @@ describe('worker runtime', () => {
   it('aborts on ownership loss and rejects stale progress and publication without affecting the new owner', async () => {
     const dispatch = queued(); let oldRun!: WorkerRun; let finish!: () => void;
     await start(async run => { oldRun = run; await new Promise<void>(resolve => { finish = resolve; }); });
-    const result = execute(job(dispatch));
-    const rejected = expect(result).rejects.toThrow(/ownership/i);
+    const result = execute(job(dispatch), 'broker-lock');
+    const rejected = expect(result).rejects.toBeInstanceOf(WaitingError);
     db.safeRun('UPDATE jobs SET lease_until_ms=@now WHERE id=@id', { now: Date.now(), id: dispatch.jobId });
     expect(db.claimRun(dispatch.jobId, 1, 'replacement', Date.now()).status).toBe('claimed');
     await vi.advanceTimersByTimeAsync(15_000);
@@ -139,8 +269,8 @@ describe('worker runtime', () => {
   ])('does not sync $error.message after a replacement owner releases its claim', async ({ error, attemptsMade }) => {
     const dispatch = queued(); let reject!: (error: Error) => void;
     await start(async () => { await new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; }); });
-    const result = execute(job(dispatch, attemptsMade));
-    const rejected = expect(result).rejects.toThrow(error.message);
+    const result = execute(job(dispatch, attemptsMade), 'broker-lock');
+    const rejected = expect(result).rejects.toBeInstanceOf(WaitingError);
     db.safeRun('UPDATE jobs SET lease_until_ms=@now WHERE id=@id', { now: Date.now(), id: dispatch.jobId });
     const replacement = { ...dispatch, token: 'replacement' };
     expect(db.claimRun(dispatch.jobId, 1, replacement.token, Date.now()).status).toBe('claimed');

@@ -33,6 +33,25 @@ function run(token = 'owner') {
 }
 
 describe('durable dispatch and ownership', () => {
+  it('stops only the live owner and preserves its generation, progress, selections and retry count', () => {
+    const owner = run();
+    db.updateRunProgress(owner, 'VIDEO_RENDER', 72, 'Rendering');
+    db.safeRun("UPDATE jobs SET retry_count=2,error_message='previous',error_stage='VIDEO_RENDER' WHERE id=@id", { id: owner.jobId });
+    const artifact = { ...owner, producerToken: owner.token, logicalKey: 'quiz', outcome: 'available' as const,
+      filePath: '/selected/quiz.json', fingerprint: 'quiz-v1', size: 2, sha256: 'ab' };
+    expect(db.selectArtifact(owner, artifact)).toBe(true);
+    expect(db.markRunStopped({ ...owner, token: 'stale' })).toBe(false);
+    expect(db.markRunStopped({ ...owner, generation: 0 })).toBe(false);
+    expect(db.markRunStopped(owner)).toBe(true);
+    expect(db.getJob(owner.jobId)).toMatchObject({status: 'QUEUED', currentStep: 'Stopped; waiting for restart',
+      progress: 72, queueGeneration: 1, retryCount: 2, runToken: undefined, leaseUntilMs: undefined,
+      errorMessage: undefined, errorStage: undefined});
+    expect(db.readArtifactSelection(owner.jobId, 'quiz')).toMatchObject({ filePath: artifact.filePath });
+    const expired = run();
+    vi.mocked(Date.now).mockReturnValue(now + 90_000);
+    expect(db.markRunStopped(expired)).toBe(false);
+  });
+
   it('publishes paths and generation 1 atomically, and rejects incomplete uploads', () => {
     const job = db.createJob('lecture.vtt');
     expect(db.claimRun(job.id, 0, 'worker', now)).toEqual({ status: 'not-ready' });
@@ -127,8 +146,10 @@ describe('durable dispatch and ownership', () => {
     db.completeJob(completed.jobId, '/out/video.mp4', null, 10);
     expect(db.getJob(completed.jobId)).toMatchObject({ status: 'COMPLETED', runToken: undefined, leaseUntilMs: undefined });
     expect(db.updateRunProgress(completed, 'VIDEO_RENDER', 90, 'late')).toBe(false);
+    expect(db.markRunStopped(completed)).toBe(false);
     const failed = run();
     db.failJob(failed.jobId, 'error', 'PARSING_INPUTS');
+    expect(db.markRunStopped(failed)).toBe(false);
     expect(db.getJob(failed.jobId)).toMatchObject({ status: 'FAILED', runToken: undefined, leaseUntilMs: undefined });
   });
 

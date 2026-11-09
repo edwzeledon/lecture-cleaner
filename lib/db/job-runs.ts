@@ -80,6 +80,12 @@ export function updateRunProgress(run: Run, stage: JobStage, progress: number, s
     { ...run, now: Date.now(), stage, progress, step }).changes > 0;
 }
 
+export function markRunStopped(run: Run): boolean {
+  return safeRun(`UPDATE jobs SET status='QUEUED', current_step='Stopped; waiting for restart',
+    error_message=NULL, error_stage=NULL, run_token=NULL, lease_until_ms=NULL WHERE ${owner}`,
+    { ...run, now: Date.now() }).changes > 0;
+}
+
 export function releaseRun(run: Run): boolean {
   return safeRun(`UPDATE jobs SET run_token=NULL, lease_until_ms=NULL WHERE ${owner}`,
     { ...run, now: Date.now() }).changes > 0;

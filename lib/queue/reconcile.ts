@@ -2,8 +2,9 @@ import { getAllJobs, getJob } from '@/lib/db/jobs';
 import { safeRun } from '@/lib/db/client';
 import type { Dispatch } from '@/lib/db/job-runs';
 import type { JobStage } from '@/lib/types';
+import { ShutdownError } from '@/lib/processing/errors';
 import { enqueueDispatch, isDispatchReady, queueJobId } from './dispatch';
-import { waitForBroker, type DispatchQueue, type QueueRecord } from './queue';
+import { awaitBroker, waitForBroker, type DispatchQueue, type QueueRecord } from './queue';
 
 export interface ReconcileSummary {
   added: number;
@@ -40,10 +41,11 @@ function failInterruptedUploads(nowMs: number): number {
   return count;
 }
 
-async function pruneFailures(queue: DispatchQueue, nowMs: number, summary: ReconcileSummary): Promise<void> {
+async function pruneFailures(queue: DispatchQueue, nowMs: number, summary: ReconcileSummary, signal?: AbortSignal): Promise<void> {
   // Never queue.clean('failed'): it cannot check SQLite before deletion.
   const eligible: QueueRecord[] = [];
-  for (const record of await queue.getFailed(0, -1)) {
+  for (const record of await awaitBroker(queue.getFailed(0, -1), signal)) {
+    signal?.throwIfAborted();
     if (record.data && terminalOrAbsent(getJob(record.data.jobId)?.status)) eligible.push(record);
   }
   eligible.sort((a, b) => (b.finishedOn ?? Infinity) - (a.finishedOn ?? Infinity));
@@ -51,27 +53,33 @@ async function pruneFailures(queue: DispatchQueue, nowMs: number, summary: Recon
     if (index < 1_000 && !(record.finishedOn !== undefined && record.finishedOn < nowMs - 30 * 86_400_000)) continue;
     try {
       // A manual retry can change SQLite while Redis is being read.
-      if (await record.getState() !== 'failed' || !terminalOrAbsent(getJob(record.data.jobId)?.status)) continue;
-      await record.remove();
+      const state = await awaitBroker(record.getState(), signal);
+      signal?.throwIfAborted();
+      if (state !== 'failed' || !terminalOrAbsent(getJob(record.data.jobId)?.status)) continue;
+      await awaitBroker(record.remove(), signal);
       summary.pruned++;
-    } catch { summary.deferred++; }
+    } catch { signal?.throwIfAborted(); summary.deferred++; }
   }
 }
 
-export async function reconcileOnce(queue: DispatchQueue, nowMs = Date.now()): Promise<ReconcileSummary> {
+export async function reconcileOnce(queue: DispatchQueue, nowMs = Date.now(), signal?: AbortSignal): Promise<ReconcileSummary> {
   const summary: ReconcileSummary = { added: 0, present: 0, deferred: 0, failed: 0, uploadsFailed: 0, pruned: 0 };
+  signal?.throwIfAborted();
   summary.uploadsFailed = failInterruptedUploads(nowMs);
-  try { queue = await waitForBroker(queue); } catch { summary.deferred++; return summary; }
+  try { queue = await waitForBroker(queue, signal); } catch { signal?.throwIfAborted(); summary.deferred++; return summary; }
+  signal?.throwIfAborted();
   for (const job of getAllJobs()) {
     const dispatch = { jobId: job.id, generation: job.queueGeneration };
     if (!isDispatchReady(dispatch, nowMs)) continue;
     try {
-      const record = await queue.getJob(queueJobId(dispatch));
+      const record = await awaitBroker(queue.getJob(queueJobId(dispatch)), signal);
+      signal?.throwIfAborted();
       if (!record) {
-        summary[await enqueueDispatch(dispatch, queue, nowMs)]++;
+        summary[await enqueueDispatch(dispatch, queue, nowMs, signal)]++;
         continue;
       }
-      const state = await record.getState();
+      const state = await awaitBroker(record.getState(), signal);
+      signal?.throwIfAborted();
       if (state === 'failed') {
         if (failDispatch(dispatch, record.failedReason || 'Queue processing failed', nowMs)) summary.failed++;
       } else if (state === 'completed') {
@@ -81,33 +89,43 @@ export async function reconcileOnce(queue: DispatchQueue, nowMs = Date.now()): P
       } else {
         summary.present++;
       }
-    } catch { summary.deferred++; }
+    } catch { signal?.throwIfAborted(); summary.deferred++; }
   }
-  try { await pruneFailures(queue, nowMs, summary); } catch { summary.deferred++; }
+  try { await pruneFailures(queue, nowMs, summary, signal); } catch { signal?.throwIfAborted(); summary.deferred++; }
   return summary;
 }
 
 /** Starts once at worker startup, then keeps repairing handoff gaps independently. */
 export function startReconciliation(queue: DispatchQueue, options: {
+  requireInitialSuccess?: boolean;
   clock?: () => number;
   onError?: (error: unknown) => void;
 } = {}): { ready: Promise<void>; stop: () => Promise<void> } {
+  const controller = new AbortController();
   let pending: Promise<void> | undefined;
-  let stopped = false;
-  const tick = (): Promise<void> => {
-    if (stopped) return Promise.resolve();
+  const tick = (initial = false): Promise<void> => {
+    if (controller.signal.aborted) return Promise.resolve();
     if (pending) return pending;
-    pending = reconcileOnce(queue, (options.clock ?? Date.now)())
-      .then(() => undefined)
-      .catch(error => { options.onError?.(error); })
+    pending = reconcileOnce(queue, (options.clock ?? Date.now)(), controller.signal)
+      .then(summary => {
+        if (initial && options.requireInitialSuccess && summary.deferred) throw new Error('Initial queue reconciliation deferred.');
+      })
+      .catch(error => {
+        if (initial && options.requireInitialSuccess) throw error;
+        if (!controller.signal.aborted) options.onError?.(error);
+      })
       .finally(() => { pending = undefined; });
     return pending;
   };
-  const ready = tick();
+  const ready = tick(true);
   const timer = setInterval(() => { void tick(); }, 30_000);
   timer.unref();
   return {
     ready,
-    async stop() { stopped = true; clearInterval(timer); await pending; },
+    async stop() {
+      clearInterval(timer);
+      controller.abort(new ShutdownError());
+      await pending?.catch(() => {});
+    },
   };
 }

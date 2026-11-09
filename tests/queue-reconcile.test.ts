@@ -106,6 +106,47 @@ describe('durable queue dispatch', () => {
 });
 
 describe('live reconciliation', () => {
+  it('fences queue preparation after late broker readiness', async () => {
+    let answer!: () => void;
+    const gated = Object.assign(queue, { waitUntilReady: () => new Promise<void>(resolve => { answer = resolve; }) });
+    const stop = new AbortController();
+    const reason = new Error('stopping startup');
+    const prep = prepareQueueForWorkers(gated, stop.signal).catch(error => error);
+    stop.abort(reason); answer();
+    expect(await prep).toBe(reason);
+    expect(queue.globalConcurrency).toBe(0);
+  });
+  it('stops awaiting a dispatch lookup and fences late admission', async () => {
+    const dispatch = queued();
+    let answer!: (record: undefined) => void;
+    queue.getJob = () => new Promise(resolve => { answer = resolve; });
+    const stop = new AbortController();
+    const reason = new Error('closing reconciliation');
+    const added = enqueueDispatch(dispatch, queue, now, stop.signal).catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    stop.abort(reason);
+    expect(await added).toBe(reason);
+    answer(undefined); await vi.advanceTimersByTimeAsync(0);
+    expect(queue.adds).toEqual([]);
+  });
+  it('rejects worker readiness on a deferred initial reconciliation', async () => {
+    queue.offline = true;
+    const loop = startReconciliation(queue, { requireInitialSuccess: true });
+    try { await expect(loop.ready).rejects.toThrow(); }
+    finally { await loop.stop(); }
+  });
+  it('interrupts a blocked initial reconciliation and fences its late failed result', async () => {
+    const dispatch = queued();
+    let finish!: (state: string) => void;
+    const record = queue.record(dispatch, 'failed');
+    record.getState = vi.fn(record.getState).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const loop = startReconciliation(queue, { requireInitialSuccess: true });
+    const outcome = loop.ready.catch(error => error);
+    await vi.advanceTimersByTimeAsync(0);
+    const closed = loop.stop();
+    finish('failed'); await closed; await outcome;
+    expect(db.getJob(dispatch.jobId)?.status).toBe('QUEUED');
+  });
   it('recovers from a rejected broker initialization using the queue retained by the timer', async () => {
     const dispatch = queued();
     let brokerRecovered = false;
