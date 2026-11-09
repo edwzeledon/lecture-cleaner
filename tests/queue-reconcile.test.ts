@@ -147,6 +147,52 @@ describe('live reconciliation', () => {
     finish('failed'); await closed; await outcome;
     expect(db.getJob(dispatch.jobId)?.status).toBe('QUEUED');
   });
+  it('joins every retired producer and the active replacement for concurrent close callers', async () => {
+    const releases: (() => void)[] = [];
+    const closed: number[] = [];
+    let instances = 0;
+    const stable = createRecoverableQueue(() => {
+      const index = instances++;
+      return Object.assign(new MemoryQueue(), {
+        async waitUntilReady() { if (index < 2) throw new Error('Initialization failed'); },
+        async close() {
+          if (index < 2) await new Promise<void>(resolve => { releases[index] = resolve; });
+          closed.push(index);
+        },
+      });
+    });
+    for (let i = 0; i < 2; i++) await expect(prepareQueueForWorkers(stable)).rejects.toThrow();
+    await prepareQueueForWorkers(stable);
+    let acknowledgements = 0;
+    const stops = [stable.close(), stable.close()].map(close => close.then(() => { acknowledgements++; }));
+    await vi.advanceTimersByTimeAsync(0);
+    releases[0](); await vi.advanceTimersByTimeAsync(0);
+    const early = acknowledgements;
+    releases[1](); await Promise.all(stops);
+    expect(early).toBe(0);
+    expect(acknowledgements).toBe(2);
+    expect(closed.sort()).toEqual([0,1,2]);
+  });
+  it('reports an already rejected retired close after its replacement becomes ready', async () => {
+    let instances = 0, rejected = false, replacementClosed = false;
+    const stable = createRecoverableQueue(() => {
+      const first = instances++ === 0;
+      return Object.assign(new MemoryQueue(), {
+        async waitUntilReady() { if (first) throw new Error('Initialization failed'); },
+        async close() {
+          if (first) { rejected = true; throw new Error('private close details'); }
+          replacementClosed = true;
+        },
+      });
+    });
+    await expect(prepareQueueForWorkers(stable)).rejects.toThrow('Initialization failed');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rejected).toBe(true);
+    await prepareQueueForWorkers(stable);
+    await expect(stable.close()).rejects.toThrow('Producer connection close failed.');
+    expect(replacementClosed).toBe(true);
+    await expect(stable.close()).rejects.toThrow('Producer connection close failed.');
+  });
   it('recovers from a rejected broker initialization using the queue retained by the timer', async () => {
     const dispatch = queued();
     let brokerRecovered = false;

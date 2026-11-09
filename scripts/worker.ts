@@ -85,6 +85,7 @@ async function main(): Promise<void> {
     const orchestrator = new ProcessingOrchestrator({ ...deps, commandHost });
     queue = createLectureQueue();
     creating = createLectureWorker({ queue, commandHost, autoStart: false, startupContext: context,
+      onFatal() { process.exitCode = 1; void shutdown(); },
       processor: run => orchestrator.processRun(run) });
     runtime = await creating;
     await runtime.ready;

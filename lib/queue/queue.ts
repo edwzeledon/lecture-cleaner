@@ -49,28 +49,43 @@ export function workerConnectionOptions(redisUrl = process.env.REDIS_URL ?? 'red
   return { ...redisConnectionOptions(redisUrl), enableOfflineQueue: true, maxRetriesPerRequest: null };
 }
 type ClosableQueue = DispatchQueue & { close(): Promise<void> };
-type QueueHolder = { current?: ClosableQueue; factory: () => ClosableQueue; closed: boolean };
+type QueueHolder = {
+  current?: ClosableQueue;
+  factory: () => ClosableQueue;
+  pendingCloses: Set<Promise<void>>;
+  closeFailed: boolean;
+  closing?: Promise<void>;
+};
 const queueHolders = new WeakMap<DispatchQueue, QueueHolder>();
+
+const firstClose = new WeakMap<ClosableQueue, () => Promise<void>>();
+
+function retireQueue(holder: QueueHolder, queue: ClosableQueue) {
+  const close = firstClose.get(queue) ?? queue.close.bind(queue);
+  const pending = Promise.resolve().then(close)
+    .catch(() => { holder.closeFailed = true; })
+    .finally(() => { holder.pendingCloses.delete(pending); });
+  holder.pendingCloses.add(pending);
+}
 
 /** Keep a stable handle while replacing a permanently rejected BullMQ initialization. */
 export function createRecoverableQueue<T extends ClosableQueue>(factory: () => T): T {
   const first = factory();
-  const holder: QueueHolder = { current: first, factory, closed: false };
+  const holder: QueueHolder = { current: first, factory, pendingCloses: new Set(), closeFailed: false };
   queueHolders.set(first, holder);
-  const closeFirst = first.close.bind(first);
-  first.close = async () => {
-    if (holder.closed) return;
-    holder.closed = true;
-    const current = holder.current;
-    holder.current = undefined;
-    if (current === first) await closeFirst();
-    else if (current) await current.close();
+  firstClose.set(first, first.close.bind(first));
+  first.close = () => {
+    if (!holder.closing) {
+      if (holder.current) retireQueue(holder, holder.current);
+      holder.current = undefined;
+      holder.closing = Promise.all(holder.pendingCloses).then(() => {
+        if (holder.closeFailed) throw new Error('Producer connection close failed.');
+      });
+    }
+    return holder.closing;
   };
-  // Closing a rejected first instance must bypass the stable handle above.
-  firstClose.set(first, closeFirst);
   return first;
 }
-const firstClose = new WeakMap<ClosableQueue, () => Promise<void>>();
 
 export function createLectureQueue(redisUrl?: string): Queue<Dispatch> {
   return createRecoverableQueue(() => {
@@ -111,7 +126,7 @@ export async function prepareQueueForWorkers(queue: DispatchQueue, signal?: Abor
 export async function waitForBroker(queue: DispatchQueue, signal?: AbortSignal): Promise<DispatchQueue> {
   signal?.throwIfAborted();
   const holder = queueHolders.get(queue);
-  if (holder?.closed) throw new Error('Queue is closed');
+  if (holder?.closing) throw new Error('Queue is closed');
   const current = holder ? (holder.current ??= holder.factory()) : queue;
   if (!current.waitUntilReady) return current;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -126,8 +141,7 @@ export async function waitForBroker(queue: DispatchQueue, signal?: AbortSignal):
     signal?.throwIfAborted();
     if (holder && error !== timeout && holder.current === current) {
       holder.current = undefined;
-      const close = firstClose.get(current as ClosableQueue) ?? (current as ClosableQueue).close.bind(current);
-      void close().catch(() => {});
+      retireQueue(holder, current as ClosableQueue);
     }
     throw error;
   } finally {

@@ -80,10 +80,17 @@ export function updateRunProgress(run: Run, stage: JobStage, progress: number, s
     { ...run, now: Date.now(), stage, progress, step }).changes > 0;
 }
 
+// The worker owns diagnostics for these settlement queries. SQLite errors must
+// reach its forced-recovery path without logging raw statements or stacks.
+export function readDispatchStage(dispatch: Dispatch): JobStage | undefined {
+  return getDatabase().prepare('SELECT status FROM jobs WHERE id=? AND queue_generation=?')
+    .pluck().get(dispatch.jobId, dispatch.generation) as JobStage | undefined;
+}
+
 export function markRunStopped(run: Run): boolean {
-  return safeRun(`UPDATE jobs SET status='QUEUED', current_step='Stopped; waiting for restart',
-    error_message=NULL, error_stage=NULL, run_token=NULL, lease_until_ms=NULL WHERE ${owner}`,
-    { ...run, now: Date.now() }).changes > 0;
+  return getDatabase().prepare(`UPDATE jobs SET status='QUEUED', current_step='Stopped; waiting for restart',
+    error_message=NULL, error_stage=NULL, run_token=NULL, lease_until_ms=NULL WHERE ${owner}`)
+    .run({ ...run, now: Date.now() }).changes > 0;
 }
 
 export function releaseRun(run: Run): boolean {

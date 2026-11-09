@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { createLectureQueue } from '../lib/queue/queue';
 import { enqueueDispatch, queueJobId } from '../lib/queue/dispatch';
 import { ProcessingOrchestrator } from '../lib/processing/orchestrator';
@@ -23,7 +24,7 @@ const python = process.env.PYTHON || path.resolve('.venv/bin/python3');
 const file = (name: string) => path.join(root, name);
 const poll = (fn: () => unknown, timeout = 15000) => expect.poll(fn, { timeout, interval: 30 });
 beforeAll(() => {
-  docker('run', '-d', '--rm', '--name', container, '-p', '127.0.0.1::6379', 'redis:7-alpine');
+  docker('run', '-d', '--rm', '--name', container, '-p', '127.0.0.1::6379', 'redis:7-alpine', 'redis-server', '--databases', '64');
   owned = true; port = docker('port', container, '6379/tcp').split(':').at(-1)!;
 });
 afterAll(() => { if (owned) docker('stop', '-t', '0', container); });
@@ -34,7 +35,9 @@ beforeEach(async () => {
   vi.stubEnv('DB_PATH', file('db.sqlite'));
   vi.stubEnv('REDIS_URL', 'redis://127.0.0.1:' + port + '/' + ++index);
   queue = createLectureQueue();
-  await queue.waitUntilReady();
+  const client = await queue.waitUntilReady();
+  docker('exec', container, 'redis-cli', '-n', String(index), 'SET', 'fixture:db', String(index));
+  expect(await client.get('fixture:db')).toBe(String(index));
   execFileSync(python, ['-c', "from PIL import Image; import sys; a=Image.new('RGB',(320,180),'white'); a.save(sys.argv[1],save_all=True,append_images=[a]); a.save(sys.argv[2])", file('slides.pdf'), file('fixture.png')]);
   // Interpose only on the real inspector's final observation for the registered
   // fixture group. All actual verification and signaling still use its OS checks.
@@ -67,7 +70,7 @@ afterEach(async () => {
 
 function launch(extra: Record<string, string> = {}) {
   log = ''; messages = [];
-  child = fork('scripts/worker.ts', [], { execArgv: ['--import', 'tsx'], silent: true, env: {
+  child = fork('scripts/worker.ts', [], { execArgv: ['--import', 'tsx', ...(existsSync(file('broker-fault')) ? ['--import', './tests/fixtures/worker-broker-faults.mjs'] : [])], silent: true, env: {
     PATH: process.env.PATH, HOME: root, NODE_ENV: 'test', DB_PATH: file('db.sqlite'), REDIS_URL: process.env.REDIS_URL,
     JOBS_DATA_DIR: file('jobs'), OUTPUTS_DIR: file('outputs'), RECOVERY_TEST_ROOT: root,
     LC_FOUNDATION_FIXTURE: path.basename(root), FIXTURE_PYTHON: python, PYTHON: file('python'), LECTURE_TEST_ADAPTER: 'frozen', LECTURE_WORKER_START_PAUSED: '1',
@@ -280,4 +283,80 @@ it('leaves an active delivery with a missing queue lock for stalled recovery', a
   expect(await client.del(queue.toKey(queueJobId(d) + ':lock'))).toBe(1);
   send('worker-stop', {budgetMs:10000}); await stopped();
   expect(await snapshot(d)).toMatchObject({state:'active', attemptsMade:0, status:'QUEUED', token:undefined});
+});
+
+
+it.each([0, 2])('preserves %i previous attempts when a competing SQLite writer blocks stop', async previous => {
+  const d = await dispatch();
+  await fs.writeFile(file('model-control'), 'hold');
+  const client = await queue.client;
+  const key = queue.toKey(queueJobId(d));
+  const attempts = async () => Number(await client.hget(key, 'atm') ?? 0);
+  if (previous) {
+    await ready({LECTURE_TIMEOUT_MODEL_MS:'300'}); send('worker-start');
+    await poll(attempts, 25000).toBe(previous);
+    send('worker-stop', {budgetMs:10000}); await stopped();
+    await fs.rm(file('model-reached'), {force:true});
+  }
+  await ready(); send('worker-start');
+  await poll(() => existsSync(file('model-reached'))).toBe(true);
+  expect(await attempts()).toBe(previous);
+  const next = await dispatch();
+  const before = getJob(d.jobId)!;
+  expect(before.runToken).toBeTruthy();
+  const writer = new Database(file('db.sqlite'));
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    send('worker-stop', {budgetMs:7000});
+    // Observe the bug promptly even on the final attempt, when the failed-event
+    // handler could also be waiting for this writer.
+    await poll(async () => child!.exitCode !== null || await attempts() !== previous, 12000).toBe(true);
+    expect(await attempts()).toBe(previous);
+    expect(child!.exitCode).toBe(1);
+    expect(messages).not.toContain('worker-stopped');
+    expect(await snapshot(d)).toMatchObject({state:'active', token:before.runToken, status:before.status});
+    expect(getJob(d.jobId)).toEqual(before);
+    expect(getJob(next.jobId)?.runToken).toBeUndefined();
+    expect(log).not.toMatch(/SQLITE_BUSY|SqliteError|Database error:|database is locked/);
+  } finally { if (writer.inTransaction) writer.exec('ROLLBACK'); writer.close(); }
+});
+it('preserves the dispatch on an indeterminate SQLite completion recheck', async () => {
+  await fs.writeFile(file('broker-fault'), 'read');
+  await ready(); await fs.writeFile(file('model-control'), 'hold');
+  const d = await dispatch(); send('worker-start');
+  await poll(() => existsSync(file('model-reached'))).toBe(true);
+  const before = getJob(d.jobId);
+  await fs.writeFile(file('break-authority-read'), '');
+  send('worker-stop', {budgetMs:900});
+  await poll(() => child!.exitCode !== null).toBe(true);
+  expect(await snapshot(d)).toMatchObject({state:'active', token:before!.runToken, attemptsMade:0});
+  expect(child!.exitCode).toBe(1);
+  expect(messages).not.toContain('worker-stopped');
+  expect(log).not.toContain('private-settlement-read');
+});
+it.each(['release','withhold'])('joins a retired producer close on startup failure (%s)', async mode => {
+  await fs.writeFile(file('broker-fault'), 'init');
+  launch({LECTURE_TIMEOUT_SHUTDOWN_MS:'1200'});
+  await poll(() => existsSync(file('producer-closing'))).toBe(true);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  expect(messages).not.toContain('worker-stopped');
+  expect(messages).not.toContain('worker-ready');
+  if (mode === 'release') await fs.writeFile(file('release-close'), '');
+  await poll(() => child!.exitCode, 3000).toBe(1);
+  expect(existsSync(file('producer-closed'))).toBe(mode === 'release');
+  expect(messages.includes('worker-stopped')).toBe(mode === 'release');
+  expect(log).not.toContain('private-init-failure');
+});
+it('closes the service after a rejected intake loop and survives a transient error event', async () => {
+  await fs.writeFile(file('broker-fault'), 'run');
+  await ready(); send('worker-start');
+  await poll(() => existsSync(file('transient-event'))).toBe(true);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  expect(existsSync(file('producer-closing'))).toBe(false);
+  expect(child!.exitCode).toBeNull();
+  await fs.writeFile(file('reject-run'), '');
+  await poll(() => child!.exitCode, 2500).toBe(1);
+  expect(existsSync(file('producer-closed'))).toBe(true);
+  expect(existsSync(file('database-closed'))).toBe(true);
+  expect(log).not.toMatch(/private-intake-failure|private-transient-event/);
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ErrorCode, Worker, UnrecoverableError, WaitingError, type JobsOptions, type WorkerOptions } from 'bullmq';
 import { getJob } from '@/lib/db/jobs';
-import { claimRun, renewRun, markRunStopped, markQueueRetry, markTerminalFailure, type Dispatch, type Run } from '@/lib/db/job-runs';
+import { claimRun, renewRun, readDispatchStage, markRunStopped, markQueueRetry, markTerminalFailure, type Dispatch, type Run } from '@/lib/db/job-runs';
 import { InputError, ConfigurationError, OperationTimeoutError, OwnershipLostError, ShutdownError } from '@/lib/processing/errors';
 import { safeDiagnostic, writeDiagnostic } from '@/lib/processing/diagnostics';
 import { abortableDelay, createOperationContext, runOperation, throwIfInterrupted, type OperationContext } from '@/lib/processing/operation';
@@ -44,14 +44,17 @@ export interface WorkerDependencies {
   clock?: () => number;
   redisUrl?: string;
   onError?: (error: unknown) => void;
+  /** The intake loop itself terminated. Its service owner must also close the producer and DB. */
+  onFatal?: () => void;
   workerFactory?: (name: string, processor: (job: WorkerJob, bullLockToken?: string) => Promise<void>, options: WorkerOptions) => WorkerHandle;
 }
 const abandoned = new Promise<never>(() => {});
+const reportError = (error: unknown) => writeDiagnostic('worker', safeDiagnostic(error));
 
 /** SQLite leases fence one job. Global concurrency serializes jobs sharing the Redis DB, prefix and queue.
  * Separate Redis configurations sharing a SQLite store are unsupported. The launcher lock fences duplicate launchers. */
 export async function createLectureWorker({ queue, processor, commandHost, clock = Date.now, redisUrl,
-  autoStart = true, startupContext, onError = error => writeDiagnostic('worker', safeDiagnostic(error)),
+  autoStart = true, startupContext, onFatal, onError = reportError,
   workerFactory = (name, process, options) => new Worker<Dispatch>(name, process, options),
 }: WorkerDependencies): Promise<WorkerRuntime> {
   const lifetime = new AbortController();
@@ -65,6 +68,13 @@ export async function createLectureWorker({ queue, processor, commandHost, clock
   let localDrain: Promise<void> | undefined;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
 
+  function abandonDispatch(error: unknown): Promise<never> {
+    void stop().catch(reportError);
+    void forceClose().catch(reportError);
+    void Promise.resolve().then(() => onError(error)).catch(reportError);
+    return abandoned;
+  }
+
   async function returnDispatch(job: WorkerJob, lockToken?: string): Promise<never> {
     if (forced) return abandoned;
     try {
@@ -75,10 +85,7 @@ export async function createLectureWorker({ queue, processor, commandHost, clock
       if (code !== ErrorCode.JobLockNotExist && code !== ErrorCode.JobLockMismatch &&
           code !== ErrorCode.JobNotInState && code !== ErrorCode.JobNotExist) {
         // Redis may have performed the move before losing the reply. Never move this dispatch to failed.
-        onError(error);
-        void stop().catch(onError);
-        void forceClose().catch(onError);
-        return abandoned;
+        return abandonDispatch(error);
       }
       // A different delivery owns the lock, or stalled recovery will reclaim the active job.
     }
@@ -92,50 +99,52 @@ export async function createLectureWorker({ queue, processor, commandHost, clock
     let owned: WorkerRun | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     try {
-      if (pausing) { await pausing; throw new ShutdownError(); }
-      for (;;) {
-        throwIfInterrupted(ctx);
-        const claim = claimRun(jobId, generation, token, clock());
-        if (claim.status === 'claimed') { owned = { ...claim.run, signal: ctx.signal, attempt }; break; }
-        if (claim.status === 'busy') { await abortableDelay(1000, ctx); continue; }
-        if (claim.status === 'stale' || claim.status === 'missing') return;
-        if (claim.status === 'terminal' && getJob(jobId)?.status === 'COMPLETED') return;
-        throw new UnrecoverableError(claim.status === 'terminal' ? 'Dispatch is already failed' : 'Dispatch inputs are not ready');
+      let processingError: Error | undefined;
+      try {
+        if (pausing) { await pausing; throw new ShutdownError(); }
+        for (;;) {
+          throwIfInterrupted(ctx);
+          const claim = claimRun(jobId, generation, token, clock());
+          if (claim.status === 'claimed') { owned = { ...claim.run, signal: ctx.signal, attempt }; break; }
+          if (claim.status === 'busy') { await abortableDelay(1000, ctx); continue; }
+          if (claim.status === 'stale' || claim.status === 'missing') return;
+          if (claim.status === 'terminal' && readDispatchStage(job.data) === 'COMPLETED') return;
+          throw new UnrecoverableError(claim.status === 'terminal' ? 'Dispatch is already failed' : 'Dispatch inputs are not ready');
+        }
+        heartbeat = setInterval(() => {
+          try {
+            if (renewRun(jobId, generation, token, clock())) return;
+            if (readDispatchStage(job.data) === 'COMPLETED') return;
+          } catch (error) { onError(error); }
+          controller.abort(new OwnershipLostError('Run lost ownership'));
+          clearInterval(heartbeat);
+        }, 15000);
+        heartbeat.unref();
+        await processor(owned); // The orchestrator joins its operation scope and every command barrier.
+      } catch (error) {
+        processingError = error instanceof Error ? error : new Error('Processing failed');
       }
-      heartbeat = setInterval(() => {
-        try {
-          if (renewRun(jobId, generation, token, clock())) return;
-          const current = getJob(jobId);
-          if (current?.queueGeneration === generation && current.status === 'COMPLETED') return;
-        } catch (error) { onError(error); }
-        controller.abort(new OwnershipLostError('Run lost ownership'));
-        clearInterval(heartbeat);
-      }, 15000);
-      heartbeat.unref();
-      await processor(owned); // The orchestrator joins its operation scope and every command barrier.
+
       if (localDrain) await localDrain;
       if (forced) return abandoned;
-      const current = getJob(jobId);
-      if (current?.queueGeneration === generation && current.status === 'COMPLETED') return;
-      throwIfInterrupted(ctx);
-      throw new Error('Processor returned without durable completion');
-    } catch (error) {
-      if (localDrain) await localDrain;
-      if (forced) return abandoned;
-      const current = getJob(jobId);
-      if (current?.queueGeneration === generation && current.status === 'COMPLETED') return;
-      const cause = error instanceof OperationTimeoutError || error instanceof OwnershipLostError
-        ? error : ctx.signal.aborted ? ctx.signal.reason : error;
-      if (cause instanceof ShutdownError || cause instanceof OwnershipLostError) {
+      const cause = processingError instanceof OperationTimeoutError || processingError instanceof OwnershipLostError
+        ? processingError : ctx.signal.aborted ? ctx.signal.reason : processingError;
+      let stage;
+      try {
+        stage = readDispatchStage(job.data);
+        if (stage === 'COMPLETED') return;
         if (owned && cause instanceof ShutdownError) markRunStopped(owned);
-        return returnDispatch(job, lockToken);
+      } catch (error) {
+        // Authority is indeterminate. Preserve the active delivery for stalled recovery.
+        return abandonDispatch(error);
       }
+      if (cause instanceof ShutdownError || cause instanceof OwnershipLostError) return returnDispatch(job, lockToken);
       if (!owned) throw cause;
       const failure = cause instanceof InputError || cause instanceof ConfigurationError
-        ? new UnrecoverableError(cause.message) : cause instanceof Error ? cause : new Error('Processing failed');
+        ? new UnrecoverableError(cause.message) : cause instanceof Error ? cause : new Error('Processor returned without durable completion');
       const terminal = failure instanceof UnrecoverableError || attempt >= (job.opts.attempts ?? LECTURE_JOB_OPTIONS.attempts!);
       const updated = terminal
-        ? markTerminalFailure(jobId, generation, failure.message, current?.status ?? 'QUEUED', token)
+        ? markTerminalFailure(jobId, generation, failure.message, stage ?? 'QUEUED', token)
         : markQueueRetry(jobId, generation, failure.message, token);
       if (!updated) return returnDispatch(job, lockToken);
       throw failure;
@@ -167,7 +176,11 @@ export async function createLectureWorker({ queue, processor, commandHost, clock
     requested = true;
     if (!prepared || running || pausing || forced || lifetime.signal.aborted) return;
     running = true;
-    void worker.run().catch(error => { onError(error); void stop().catch(onError); });
+    void worker.run().catch(error => Promise.all([
+      stop(), // Arm the watchdog before either notification can run.
+      Promise.resolve().then(onFatal),
+      Promise.resolve().then(() => onError(error)),
+    ])).catch(reportError);
   }
   function forceClose(): Promise<void> {
     forced = true;

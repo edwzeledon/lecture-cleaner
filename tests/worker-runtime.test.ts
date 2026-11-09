@@ -79,6 +79,17 @@ afterEach(async () => {
 });
 
 describe('worker runtime', () => {
+  it('arms bounded local shutdown even if a fatal notification throws', async () => {
+    const observed = vi.fn();
+    const onFatal = vi.fn(() => { throw new Error('private-owner-error'); });
+    const handle = await start(async () => {}, {autoStart:false, onError:observed, onFatal});
+    runs.mockRejectedValueOnce(new Error('intake terminated'));
+    handle.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onFatal).toHaveBeenCalledOnce();
+    expect(observed).toHaveBeenCalledOnce();
+    expect(workerClosed).toBe(true);
+  });
   it('gates intake on readiness and an idempotent explicit start', async () => {
     let connected!: () => void;
     connectionReady = () => new Promise(resolve => { connected = resolve; });
