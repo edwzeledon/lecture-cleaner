@@ -248,3 +248,41 @@ describe('accepted retry with a failed status refresh', () => {
     } finally { stopPolling(); vi.useRealTimers(); }
   });
 });
+
+it('throttles validation display across streams and fences late, replaced and expired writers', async () => {
+  const db = await import('@/lib/db');
+  const { createValidationReporter } = await import('@/lib/processing/run-progress');
+  const { createOperationContext } = await import('@/lib/processing/operation');
+  const { OwnershipLostError } = await import('@/lib/processing/errors');
+  const job = db.createJob('validation.pdf');
+  const dispatch = db.markInputsReady(job.id, { slidesPath: '/validation.pdf' });
+  const claim = db.claimRun(job.id, dispatch.generation, 'first', Date.now());
+  if (claim.status !== 'claimed') throw Error('claim failed');
+  const context = createOperationContext({ emit() {} });
+  const clock = vi.spyOn(performance, 'now');
+  const validationUpdateTimes: number[] = [];
+  const report = createValidationReporter(claim.run, context);
+  try {
+    let old = '';
+    for (const t of [0, 990, 999, 1000, 1550, 2050]) {
+      clock.mockReturnValue(t);
+      report({ stream: t < 1000 ? 'audio' : 'video', decodedSeconds: t/1000, expectedSeconds: 60 });
+      const step = db.getJob(job.id)!.currentStep;
+      if (step !== old) { validationUpdateTimes.push(t); old = step; }
+    }
+    expect(validationUpdateTimes).toEqual([0,1000,2050]);
+    expect(validationUpdateTimes.every((t,i,a) => i === 0 || t - a[i - 1] >= 1000)).toBe(true);
+    expect(old).toMatch(/video.*2.*60/i);
+    db.getDatabase().prepare('UPDATE jobs SET lease_until_ms=0 WHERE id=?').run(job.id);
+    clock.mockReturnValue(4000);
+    const update = () => report({ stream: 'audio', decodedSeconds: 55, expectedSeconds: 60 });
+    expect(update).toThrow(OwnershipLostError);
+    expect(db.claimRun(job.id, dispatch.generation, 'next', Date.now()).status).toBe('claimed');
+    expect(update).toThrow(OwnershipLostError);
+    const staleOwnerProgressWrites = Number(db.getJob(job.id)!.currentStep !== old);
+    expect(staleOwnerProgressWrites).toBe(0);
+    await context.scope.close();
+    expect(update).not.toThrow();
+    expect(db.getJob(job.id)!.currentStep).toBe(old);
+  } finally { clock.mockRestore(); await context.scope.close(); }
+});

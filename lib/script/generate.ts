@@ -1,7 +1,10 @@
 import {
   AnalogyProposal, LectureContext, LectureScript, QuizQuestion, ReviewMode, Scene, TranscriptSegment,
 } from '@/lib/types';
-import { JsonGenerator } from '@/lib/gemini';
+import { isInterruption } from '@/lib/processing/errors';
+import { writeDiagnostic, safeDiagnostic } from '@/lib/processing/diagnostics';
+import { createOperationContext, runOperation, throwIfInterrupted, type OperationContext } from '@/lib/processing/operation';
+import { GeminiClient, JsonGenerator } from '@/lib/gemini';
 import {
   buildOutlinePrompt, buildReviewScriptPrompt, buildAuditPrompt, buildRepairScenesPrompt, buildQuizPrompt,
   buildAnalogyPrompt, BUDGET_RANGE,
@@ -11,6 +14,25 @@ import {
   validateOutline, validateReviewScript, validateReviewScenes, validateCoverage, validateQuiz, validateAnalogies,
   Outline,
 } from './schema';
+
+async function requestDocument(generator: JsonGenerator, prompt: string, pdf: Buffer, context?: OperationContext) {
+  const root = context ?? createOperationContext();
+  try {
+    // The SDK adapter owns one deadline across upload, polling and backoff.
+    // Injected generators receive the same per-request boundary.
+    const result = generator instanceof GeminiClient
+      ? await generator.generateJsonWithDocument(prompt, pdf, root)
+      : await runOperation(root, 'model', child => generator.generateJsonWithDocument(prompt, pdf, child));
+    throwIfInterrupted(root);
+    return result;
+  } finally { if (!context) await root.scope.close(); }
+}
+
+function optionalFailure(error: unknown, context?: OperationContext): void {
+  if (context) throwIfInterrupted(context);
+  if (isInterruption(error)) throw error;
+  writeDiagnostic('pipeline', safeDiagnostic(error));
+}
 
 export function formatTranscript(segments: TranscriptSegment[]): string {
   return segments
@@ -226,7 +248,7 @@ export function trimToTarget(
  */
 export async function generateFinalReviewScript(
   generator: JsonGenerator,
-  inputs: ReviewScriptInputs
+  inputs: ReviewScriptInputs, context?: OperationContext,
 ): Promise<Omit<ReviewScriptResult, 'quiz'>> {
   const warnings: string[] = [];
   const range = BUDGET_RANGE[inputs.mode];
@@ -234,9 +256,9 @@ export async function generateFinalReviewScript(
     inputs.segments && inputs.segments.length > 0 ? formatTranscript(inputs.segments) : null;
 
   // 1. Outline (load-bearing: invalid → stage fails). It chooses the length.
-  const outlineRaw = await generator.generateJsonWithDocument(
+  const outlineRaw = await requestDocument(generator,
     buildOutlinePrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, inputs.mode),
-    inputs.deckPdf
+    inputs.deckPdf, context
   );
   const outline = validateOutline(outlineRaw, inputs.pageCount);
   const target = Math.min(range.max, Math.max(range.min, outline.totalWords));
@@ -266,9 +288,9 @@ export async function generateFinalReviewScript(
         };
 
   // 2. Script following the outline (load-bearing: invalid → stage fails).
-  const raw = await generator.generateJsonWithDocument(
+  const raw = await requestDocument(generator,
     buildReviewScriptPrompt(inputs.context, inputs.pageCount, transcriptText, inputs.notesText, promptOutline, target),
-    inputs.deckPdf
+    inputs.deckPdf, context
   );
   let script = validateReviewScript(raw, inputs.pageCount);
   if (!transcriptText && script.qa.length > 0) script = { ...script, qa: [] };
@@ -286,17 +308,18 @@ export async function generateFinalReviewScript(
     ),
   ];
   if (unknownSections.length > 0) {
-    warnings.push(`Script invented sections not in the outline (exempt from trimming): ${unknownSections.join(', ')}.`);
+    warnings.push('Script invented sections not in the outline (exempt from trimming).');
   }
 
   // 3. Audit → 4. repair (both degrade gracefully). Accepted repairs are
   // exam-critical by construction → protected from the trim below.
   let protectedScenes = new Set<Scene>();
-  const auditRaw = await generator.generateJsonWithDocument(buildAuditPrompt(script), inputs.deckPdf);
+  const auditRaw = await requestDocument(generator, buildAuditPrompt(script), inputs.deckPdf, context);
   let missing: ReturnType<typeof validateCoverage> | null = null;
   try {
     missing = validateCoverage(auditRaw);
-  } catch {
+  } catch (error) {
+    optionalFailure(error, context);
     warnings.push('Coverage audit response was invalid — skipping coverage repair.');
   }
   if (missing && missing.length > 0) {
@@ -304,21 +327,22 @@ export async function generateFinalReviewScript(
     bodySections.delete(script.scenes[0].sectionTitle!);
     bodySections.delete(script.scenes[script.scenes.length - 1].sectionTitle!);
 
-    const repairRaw = await generator.generateJsonWithDocument(
+    const repairRaw = await requestDocument(generator,
       buildRepairScenesPrompt(missing, [...bodySections], target),
-      inputs.deckPdf
+      inputs.deckPdf, context
     );
     let additional: Scene[] | null = null;
     try {
       additional = validateReviewScenes((repairRaw as { scenes?: unknown })?.scenes ?? [], inputs.pageCount);
-    } catch {
+    } catch (error) {
+      optionalFailure(error, context);
       warnings.push('Coverage repair response was invalid — no repair scenes added.');
     }
     if (additional) {
       const inBody: Scene[] = [];
       for (const cand of additional) {
         if (bodySections.has(cand.sectionTitle!)) inBody.push(cand);
-        else warnings.push(`Repair scene for section "${cand.sectionTitle}" was dropped (not a body section).`);
+        else warnings.push('Repair scene was dropped (not a body section).');
       }
       const deduped = filterDuplicateScenes(script.scenes, inBody);
       if (deduped.length > 0) {
@@ -329,11 +353,11 @@ export async function generateFinalReviewScript(
   }
 
   // 5. Trim AFTER repair (replaces v5 compression): advisory, never fails.
+  if (context) throwIfInterrupted(context);
   const { scenes: trimmed, dropped } = trimToTarget(script.scenes, outline, target, protectedScenes);
   if (dropped.length > 0) {
     script = { ...script, scenes: trimmed };
-    const sections = [...new Set(dropped.map((s) => s.sectionTitle))].join(', ');
-    warnings.push(`Trimmed ${dropped.length} scene(s) to fit the ${target}-word target (from: ${sections}).`);
+    warnings.push(`Trimmed ${dropped.length} scene(s) to fit the ${target}-word target.`);
   }
 
   // 6. Analogy scenes (degrades gracefully): one section-opening everyday-life
@@ -348,14 +372,15 @@ export async function generateFinalReviewScript(
   analogyBodySections.delete(script.scenes[script.scenes.length - 1].sectionTitle!);
   if (analogyBodySections.size > 0) {
     try {
-      const analogyRaw = await generator.generateJsonWithDocument(buildAnalogyPrompt(script), inputs.deckPdf);
+      const analogyRaw = await requestDocument(generator, buildAnalogyPrompt(script), inputs.deckPdf, context);
       const analogies = validateAnalogies(analogyRaw, script);
       if (analogies.length === 0) {
         warnings.push('Analogy generation produced no usable analogies — the review ships without analogy scenes.');
       } else {
         script = { ...script, scenes: insertAnalogyScenes(script.scenes, analogies) };
       }
-    } catch {
+    } catch (error) {
+      optionalFailure(error, context);
       warnings.push('Analogy generation failed — the review ships without analogy scenes.');
     }
   }
@@ -385,22 +410,23 @@ export async function generateFinalReviewScript(
 
 /** Quiz depends on the final scene order and may be independently retried. */
 export async function generateReviewQuiz(
-  generator: JsonGenerator, script: LectureScript, deckPdf: Buffer
+  generator: JsonGenerator, script: LectureScript, deckPdf: Buffer, context?: OperationContext,
 ): Promise<{ quiz: QuizQuestion[] | null; warning?: string }> {
   try {
-    const quizRaw = await generator.generateJsonWithDocument(buildQuizPrompt(script), deckPdf);
+    const quizRaw = await requestDocument(generator, buildQuizPrompt(script), deckPdf, context);
     const questions = validateQuiz(quizRaw, script);
     return questions.length > 0 ? { quiz: questions } : {
       quiz: null, warning: 'Quiz generation produced no usable questions — the review ships without checkpoints.',
     };
-  } catch {
+  } catch (error) {
+    optionalFailure(error, context);
     return { quiz: null, warning: 'Quiz generation failed — the review ships without checkpoint questions.' };
   }
 }
 
 /** Compatibility API preserving the original prompt sequence. */
-export async function generateReviewScript(generator: JsonGenerator, inputs: ReviewScriptInputs): Promise<ReviewScriptResult> {
-  const result = await generateFinalReviewScript(generator, inputs);
-  const quiz = await generateReviewQuiz(generator, result.script, inputs.deckPdf);
+export async function generateReviewScript(generator: JsonGenerator, inputs: ReviewScriptInputs, context?: OperationContext): Promise<ReviewScriptResult> {
+  const result = await generateFinalReviewScript(generator, inputs, context);
+  const quiz = await generateReviewQuiz(generator, result.script, inputs.deckPdf, context);
   return { ...result, warnings: quiz.warning ? [...result.warnings, quiz.warning] : result.warnings, quiz: quiz.quiz };
 }

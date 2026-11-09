@@ -1,20 +1,29 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
 import {
   initializeDatabase, closeDatabase, getJob, getSegmentCount, createSegmentsFromTranscript,
-  safeAll, readArtifactSelection, claimRun, markInputsReady, type Run,
+  safeAll, readArtifactSelection, claimRun, markInputsReady,
 } from '@/lib/db';
 import { ProcessingOrchestrator } from '@/lib/processing';
+import * as media from '@/lib/processing/media-validate';
+import { ShutdownError, OwnershipLostError, OperationTimeoutError } from '@/lib/processing/errors';
 import { parseZoomTranscript } from '@/lib/transcript';
 import { HardQuotaExhaustedError, ImageGenerator, JsonGenerator } from '@/lib/gemini';
 import { TtsEngine } from '@/lib/tts/types';
 import { QuizManifest, SceneManifest } from '@/lib/types';
-import { fixturePdf, fixturePng } from './helpers/fixtures';
+import { fixturePdf, fixturePng, fixtureSilence } from './helpers/fixtures';
 
-function slideTextsPath(jobId: string): string {
-  return path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'slides', 'slide_texts.json');
+function claimJob(jobId: string) {
+  const job = getJob(jobId)!;
+  const generation = job.queueGeneration || markInputsReady(jobId, job).generation;
+  const claim = claimRun(jobId, generation, 'test-worker', Date.now());
+  if (claim.status !== 'claimed') throw new Error('Expected a claimed job');
+  return claim.run;
+}
+function processClaim(orch: ProcessingOrchestrator, jobId: string) {
+  return orch.processRun(claimJob(jobId));
 }
 function genSlidePath(jobId: string, index: number): string {
   return path.join(
@@ -190,7 +199,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
       slides: deck(),
       lectureContext: { courseName: 'CS101', audienceLevel: 'undergraduate' },
     });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
 
     const job = getJob(jobId)!;
     expect(job.errorMessage).toBeUndefined();
@@ -225,7 +234,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     };
     const orch = new ProcessingOrchestrator({ generator: fakeGenerator(overBudget), tts: fakeTts });
     const jobId = await orch.prepareJob({ slides: deck(), lectureContext: { audienceLevel: 'undergraduate' } });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
     const job = getJob(jobId)!;
     expect(job.status).toBe('COMPLETED');
     expect(job.warnings).toBeDefined();
@@ -243,7 +252,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
       transcript: { name: 'lecture.vtt', content: Buffer.from(VTT) },
       lectureContext: { lectureTopic: 'Sorting' },
     });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
 
     const job = getJob(jobId)!;
     expect(job.errorMessage).toBeUndefined();
@@ -263,11 +272,10 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
       transcript: { name: 'garbage.txt', content: Buffer.from('this is not a transcript') },
       lectureContext: {},
     });
-    await expect(orch.processJob(jobId)).rejects.toThrow(/could not parse transcript/i);
+    await expect(processClaim(orch, jobId)).rejects.toThrow(/check the supplied lecture files/i);
     const job = getJob(jobId)!;
-    expect(job.status).toBe('FAILED');
-    expect(job.errorMessage).toMatch(/could not parse transcript/i);
-    expect(job.errorStage).toBe('PARSING_INPUTS');
+    expect(job.status).toBe('PARSING_INPUTS');
+    expect(job.outputPath).toBeUndefined();
   });
 
   it('rejects an oversized deck before creating a job row', async () => {
@@ -287,14 +295,14 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
     });
     createSegmentsFromTranscript(jobId, parseZoomTranscript(VTT));
     expect(getSegmentCount(jobId)).toBeGreaterThan(0);
-    expect(fs.existsSync(slideTextsPath(jobId))).toBe(false);
+    expect(readArtifactSelection(jobId, 'deck_bundle')).toBeNull();
 
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
 
     const job = getJob(jobId)!;
     expect(job.errorMessage).toBeUndefined();
     expect(job.status).toBe('COMPLETED');
-    expect(fs.existsSync(slideTextsPath(jobId))).toBe(true);
+    expect(readArtifactSelection(jobId, 'deck_bundle')?.outcome).toBe('available');
   }, 180_000);
 
   it('writes a scene manifest and thumbnails for the study player', async () => {
@@ -303,7 +311,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
       slides: deck(),
       lectureContext: { lectureTopic: 'Sorting' },
     });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
 
     const job = getJob(jobId)!;
     expect(job.status).toBe('COMPLETED');
@@ -353,7 +361,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
 
     // Resume on a COMPLETED job leaves the manifest byte-identical.
     const before = fs.readFileSync(manifestPath, 'utf-8');
-    await orch.processJob(jobId);
+    await orch.resumeJob(jobId);
     expect(getJob(jobId)!.status).toBe('COMPLETED');
     expect(getJob(jobId)!.errorMessage).toBeUndefined();
     expect(fs.readFileSync(manifestPath, 'utf-8')).toBe(before);
@@ -367,7 +375,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
       transcript: { name: 'lecture.vtt', content: Buffer.from(VTT) },
       lectureContext: {},
     });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
     expect(getJob(jobId)!.status).toBe('COMPLETED');
     expect(gen.scriptCalls()).toBe(1);
 
@@ -388,7 +396,7 @@ describe('v4 orchestrator end-to-end (fake Gemini/TTS, real ffmpeg + Pillow)', (
       slides: deck(),
       lectureContext: { lectureTopic: 'Sorting' },
     });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
 
     const job = getJob(jobId)!;
     expect(job.status).toBe('COMPLETED');
@@ -408,17 +416,13 @@ describe('v11 analogy illustrations (fake image generator)', () => {
   const analogyGenerator = (outlineSections = ['Merge sort', 'Bubble sort']) =>
     fakeGenerator(ANALOGY_SCRIPT, { analogies: ANALOGIES, outlineSections });
 
-  /** sortedSlidePngs is private; deck-page indexing correctness is worth asserting directly. */
-  const deckPngs = (orch: ProcessingOrchestrator, jobId: string): string[] =>
-    (orch as unknown as { sortedSlidePngs(id: string): string[] }).sortedSlidePngs(jobId);
-
   it('illustrates analogy scenes and marks them in the manifest', async () => {
     const images = fakeImages();
     const orch = new ProcessingOrchestrator({
       generator: analogyGenerator(), imageGenerator: images, tts: fakeTts,
     });
     const jobId = await orch.prepareJob({ slides: deck(), lectureContext: { audienceLevel: 'undergraduate' } });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
 
     const job = getJob(jobId)!;
     expect(job.errorMessage).toBeUndefined();
@@ -445,9 +449,9 @@ describe('v11 analogy illustrations (fake image generator)', () => {
     }
 
     // Deck-page listing must never pick up analogy-*.png (would corrupt page indexing).
-    const pages = deckPngs(orch, jobId);
-    expect(pages).toHaveLength(2);
-    expect(pages.some((p) => path.basename(p).startsWith('analogy'))).toBe(false);
+    const bundle = readArtifactSelection(jobId, 'deck_bundle');
+    if (bundle?.outcome !== 'available') throw Error('Missing deck');
+    expect(JSON.parse(fs.readFileSync(bundle.filePath, 'utf8')).pages.map((p: { page: number }) => p.page)).toEqual([1, 2]);
   }, 180_000);
 
   it('falls back to text slides for every analogy after a hard image quota error', async () => {
@@ -459,7 +463,7 @@ describe('v11 analogy illustrations (fake image generator)', () => {
       generator: analogyGenerator(['Merge sort']), imageGenerator: images, tts: fakeTts,
     });
     const jobId = await orch.prepareJob({ slides: deck(), lectureContext: {} });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
 
     const job = getJob(jobId)!;
     expect(job.status).toBe('COMPLETED');
@@ -485,36 +489,68 @@ describe('v11 analogy illustrations (fake image generator)', () => {
       generator: analogyGenerator(), imageGenerator: images, tts: fakeTts,
     });
     const jobId = await orch.prepareJob({ slides: deck(), lectureContext: {} });
-    await orch.processJob(jobId);
+    await processClaim(orch, jobId);
 
     const job = getJob(jobId)!;
     expect(job.status).toBe('COMPLETED');
     expect(images.calls()).toBe(2);
     expect(isGeneratedImage(analogySlidePath(jobId, 1))).toBe(false); // fallback
     expect(isGeneratedImage(analogySlidePath(jobId, 3))).toBe(true);  // real image
-    expect(job.warnings!.some((w) => w.includes('Analogy illustration failed') && w.includes('Merge sort'))).toBe(true);
+    expect(job.warnings!.some((w) => w.includes('Analogy illustration failed') && w.includes('scene 2'))).toBe(true);
     expect(job.warnings!.some((w) => w.includes('image quota'))).toBe(false);
   }, 180_000);
 
   it('reuses selected analogy images on a resumed run', async () => {
     const images = fakeImages();
-    const orch = new ProcessingOrchestrator({ generator: analogyGenerator(), imageGenerator: images, tts: fakeTts });
+    const reason = new ShutdownError();
+    const orch = new ProcessingOrchestrator({ generator: analogyGenerator(), imageGenerator: images,
+      tts: { name: 'stop-before-audio', async synthesize() { throw reason; } } });
     const jobId = await orch.prepareJob({ slides: deck(), lectureContext: {} });
-    const dispatch = markInputsReady(jobId, { slidesPath: getJob(jobId)!.slidesPath });
-    const claim = claimRun(jobId, dispatch.generation, 'analogy-test', Date.now());
-    if (claim.status !== 'claimed') throw new Error('Claim failed');
-    const stage = orch as unknown as {
-      runParsing(run: Run): Promise<void>;
-      runScriptGeneration(run: Run): Promise<void>;
-      runAnalogyImages(run: Run): Promise<void>;
-    };
-    await stage.runParsing(claim.run);
-    await stage.runScriptGeneration(claim.run);
-    await stage.runAnalogyImages(claim.run);
+    const run = claimJob(jobId);
+    await expect(orch.processRun(run)).rejects.toBe(reason);
     const selected = ANALOGY_INDICES.map(i => readArtifactSelection(jobId, `slide/${i}`));
-    await stage.runAnalogyImages(claim.run);
+    await expect(orch.processRun(run)).rejects.toBe(reason);
     expect(ANALOGY_INDICES.map(i => readArtifactSelection(jobId, `slide/${i}`))).toEqual(selected);
     expect(images.calls()).toBe(2);
     expect(getJob(jobId)!.warnings?.some((w) => w.includes('Analogy illustration'))).not.toBe(true);
   }, 180_000);
+});
+
+describe('pipeline interruption boundaries', () => {
+  let run: ReturnType<typeof claimJob>;
+  const generator = fakeGenerator(ANALOGY_SCRIPT, { analogies: ANALOGIES, outlineSections: ['Merge sort', 'Bubble sort'] });
+  beforeAll(async () => {
+    const stop = new ShutdownError();
+    const orch = new ProcessingOrchestrator({ generator, imageGenerator: fakeImages(() => { throw stop; }) });
+    const jobId = await orch.prepareJob({ slides: deck(), lectureContext: {} });
+    run = claimJob(jobId);
+    await expect(orch.processRun(run)).rejects.toBe(stop);
+  });
+  describe.each(['image', 'tts', 'validation', 'prepublication'] as const)('%s interruption', stage => {
+    it.each([new ShutdownError(), new OwnershipLostError(), new OperationTimeoutError('tts')])('stops at the exact reason %j without selecting a fallback or retry', async reason => {
+      const images = fakeImages(() => { if (stage === 'image') throw reason; });
+      const synthesize: TtsEngine['synthesize'] = async (_text, out) => {
+        if (stage === 'tts') throw reason;
+        fs.copyFileSync(fixtureSilence(), out);
+      };
+      const tts = { name: 'bounded', synthesize: vi.fn(synthesize) };
+      const validate = vi.spyOn(media, 'validateAudio');
+      if (stage === 'validation') validate.mockRejectedValue(reason);
+      const orch = new ProcessingOrchestrator({ generator, imageGenerator: images, tts,
+        operationEvents() {},
+        checkpoint: async key => { if (stage === 'prepublication' && key === 'renamed:audio/0') throw reason; },
+      });
+      try {
+        await expect(orch.processRun(run)).rejects.toBe(reason);
+        if (stage === 'image') {
+          expect(images.calls()).toBe(1);
+          expect(readArtifactSelection(run.jobId, 'slide/1')).toBeNull();
+        }
+        expect(tts.synthesize).toHaveBeenCalledTimes(stage === 'image' ? 0 : 1);
+        expect(readArtifactSelection(run.jobId, 'audio/0')).toBeNull();
+        expect(readArtifactSelection(run.jobId, 'clip/0')).toBeNull();
+        expect(getJob(run.jobId)?.outputPath).toBeUndefined();
+      } finally { validate.mockRestore(); }
+    });
+  });
 });

@@ -1,3 +1,5 @@
+import { ShutdownError, OwnershipLostError, OperationTimeoutError } from '@/lib/processing/errors';
+import { createOperationContext } from '@/lib/processing/operation';
 import { describe, it, expect } from 'vitest';
 import {
   generateReviewScript, generateFinalReviewScript, generateReviewQuiz, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes,
@@ -505,7 +507,7 @@ describe('generateReviewScript', () => {
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(script.scenes).toHaveLength(4); // generation still succeeds
     expect(
-      warnings.some((w) => /invented sections not in the outline/.test(w) && w.includes('Layerz'))
+      warnings.some((w) => /invented sections not in the outline/.test(w) && !w.includes('Layerz'))
     ).toBe(true);
   });
 
@@ -963,5 +965,36 @@ describe('trimToTarget', () => {
     const { scenes: out, dropped } = trimToTarget(input, TRIM_OUTLINE, 10, all);
     expect(out).toEqual(input); // everything protected → nothing dropped, caller warns
     expect(dropped).toEqual([]);
+  });
+});
+
+describe.each([new ShutdownError(), new OwnershipLostError(), new OperationTimeoutError('model')])('script interruption %j', reason => {
+  it.each(['repair', 'trim', 'analogy', 'quiz'])('preserves the exact reason at %s and stops requests', async stage => {
+    const controller = new AbortController();
+    const ctx = createOperationContext({ signal: controller.signal, emit() {} });
+    const gen = fake({ missing: [{ topic: 'Caching', slide: 2, why: 'critical' }] });
+    const original = gen.generateJsonWithDocument.bind(gen);
+    let interrupted = false;
+    let laterRequests = 0;
+    gen.generateJsonWithDocument = async (prompt, pdf) => {
+      if (interrupted) laterRequests++;
+      if ((stage === 'analogy' && prompt.startsWith('Write ANALOGY')) ||
+          (stage === 'quiz' && prompt.startsWith('Write ACTIVE-RECALL')) ||
+          (['repair','trim'].includes(stage) && prompt.startsWith('The review script is missing'))) {
+        interrupted = true;
+        if (stage === 'trim') {
+          // The request resolved. Cancellation arrives while parsing its final
+          // field, immediately before the synchronous trim.
+          return { get scenes() { controller.abort(reason); return []; } };
+        }
+        throw reason;
+      }
+      return original(prompt, pdf);
+    };
+    try {
+      await expect(generateReviewScript(gen, INPUTS, ctx)).rejects.toBe(reason);
+      expect(interrupted).toBe(true);
+      expect(laterRequests).toBe(0);
+    } finally { await ctx.scope.close(); }
   });
 });

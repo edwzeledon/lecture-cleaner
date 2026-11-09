@@ -1,13 +1,11 @@
-import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { finished } from 'node:stream/promises';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { Run } from '@/lib/db/job-runs';
 import { readArtifactSelection } from '@/lib/db/artifacts';
 import { jobsDataDir } from '@/lib/paths';
 import { extractPdfText, getPdfPageCount, renderPdfToPngs } from '@/lib/slides/pdf';
-import { artifactFingerprint, selectPublishedArtifact } from './artifact-store';
+import { artifactFingerprint, hashFile, selectPublishedArtifact } from './artifact-store';
 import { InputError, isInterruption, OwnershipLostError } from './errors';
 import { runOperation, throwIfInterrupted, type OperationContext } from './operation';
 import { validatePng } from './png-validate';
@@ -92,27 +90,12 @@ async function regularMember(directory: string, member: string): Promise<string>
   return absolute;
 }
 
-// The operation's pre-acquisition barrier joins this stream and every local FS operation on abort.
-async function digest(file: string, ctx: OperationContext): Promise<string> {
-  throwIfInterrupted(ctx);
-  const hash = createHash('sha256');
-  const stream = createReadStream(file, { signal: ctx.signal });
-  try {
-    for await (const chunk of stream) { throwIfInterrupted(ctx); hash.update(chunk); }
-    throwIfInterrupted(ctx);
-    return hash.digest('hex');
-  } finally {
-    stream.destroy();
-    await finished(stream).catch(() => {});
-  }
-}
-
 async function describeMember(directory: string, relative: string, ctx: OperationContext): Promise<DeckMember> {
   throwIfInterrupted(ctx);
   const file = await regularMember(directory, relative);
   const stat = await fs.stat(file);
   if (!Number.isSafeInteger(stat.size) || stat.size <= 0) invalid();
-  return { path: relative, size: stat.size, sha256: await digest(file, ctx) };
+  return { path: relative, size: stat.size, sha256: await hashFile(file, ctx) };
 }
 
 async function validateBundle(
@@ -124,7 +107,7 @@ async function validateBundle(
   // A legitimate 100-page manifest is small; bound untrusted JSON allocation.
   const manifestSize = (await fs.stat(manifestFile)).size;
   if (manifestSize > 1024 * 1024 || (selectedManifest && manifestSize !== selectedManifest.size)) invalid();
-  if (selectedManifest && await digest(manifestFile, ctx) !== selectedManifest.sha256) invalid();
+  if (selectedManifest && await hashFile(manifestFile, ctx) !== selectedManifest.sha256) invalid();
   const manifest = JSON.parse(await fs.readFile(manifestFile, 'utf8')) as DeckManifest;
   if (!manifest || manifest.version !== 1 || manifest.sourceSha256 !== sourceSha256 ||
       manifest.extractionRevision !== EXTRACTION_REVISION || !Number.isSafeInteger(manifest.pageCount) ||
@@ -188,7 +171,7 @@ export function ensureDeckBundle(
       throwIfInterrupted(ctx);
       const parent = await bundleParent(run, ctx);
       if ((await fs.stat(pdfPath)).size > MAX_DECK_BYTES) throw new InputError('Slide deck exceeds the 32MB limit.');
-      const sourceSha256 = await digest(pdfPath, ctx);
+      const sourceSha256 = await hashFile(pdfPath, ctx);
       const fingerprint = artifactFingerprint([sourceSha256, EXTRACTION_REVISION]);
       const candidate = readArtifactSelection(run.jobId, 'deck_bundle');
       if (candidate?.outcome === 'available' && candidate.fingerprint === fingerprint) {
@@ -199,7 +182,12 @@ export function ensureDeckBundle(
           if (path.dirname(directory) !== parent) invalid();
           // Authenticate the same immutable row used for physical containment,
           // even if another run replaces the current selection while we await.
-          return await validateBundle(directory, sourceSha256, ctx, candidate);
+          return await runOperation(ctx, 'integrity', async child => {
+            let finish!: () => void;
+            child.scope.track(new Promise<void>(resolve => { finish = resolve; }));
+            try { return await validateBundle(directory, sourceSha256, child, candidate); }
+            finally { finish(); }
+          }, { reuse: 'reused', bytes: candidate.size });
         } catch (error) {
           throwIfInterrupted(ctx);
           if (isInterruption(error)) throw error;

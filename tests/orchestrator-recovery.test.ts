@@ -1,3 +1,10 @@
+import { createCommandHost } from '@/lib/processing/command-host';
+import { createOperationContext, type OperationContext } from '@/lib/processing/operation';
+import type { TranscriptSegment } from '@/lib/types';
+import type { DeckBundle } from '@/lib/processing/deck-bundle';
+import { OwnershipLostError, ShutdownError } from '@/lib/processing/errors';
+import * as dispatcher from '@/lib/queue/dispatch';
+import { execFileSync } from 'node:child_process';
 import fs from 'fs';
 import path from 'path';
 import * as database from '@/lib/db';
@@ -7,7 +14,7 @@ import type { TtsEngine } from '@/lib/tts/types';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { InputError, ConfigurationError } from '@/lib/processing/errors';
 import { ProcessingOrchestrator } from '@/lib/processing/orchestrator';
-import { claimRun, closeDatabase, getDatabase, getJob, getSegmentCount, initializeDatabase, markInputsReady, readArtifactSelection, releaseRun, updateRunProgress, type Run } from '@/lib/db';
+import { claimRun, closeDatabase, getDatabase, getJob, getSegmentCount, initializeDatabase, markInputsReady, readArtifactSelection, releaseRun, type Run } from '@/lib/db';
 import type { JsonGenerator } from '@/lib/gemini';
 import { fixturePdf, fixtureSilence, fixturePng } from './helpers/fixtures';
 
@@ -44,7 +51,44 @@ type Stages = {
   runAudioSynthesis(run: Run): Promise<void>;
   runVideoRender(run: Run): Promise<void>;
 };
-function stages(orch: ProcessingOrchestrator) { return orch as unknown as Stages; }
+function stages(orch: ProcessingOrchestrator): Stages {
+  type Claimed = Run & {ctx: OperationContext; stop: AbortController};
+  const processor = orch as unknown as {
+    runParsing(run: Claimed): Promise<unknown>;
+    runScriptGeneration(run: Claimed, inputs: {deck: DeckBundle; transcript: {bytes: Buffer; segments: TranscriptSegment[]} | null}): Promise<void>;
+    runAudioSynthesis(run: Claimed, deck: DeckBundle): Promise<void>;
+    runVideoRender(run: Claimed, deck: DeckBundle): Promise<void>;
+    appendWarnings(run: Claimed, warnings: string[]): void;
+  };
+  async function stage(run: Run, name: 'runParsing' | 'runScriptGeneration' | 'runAudioSynthesis' | 'runVideoRender') {
+    const stop = new AbortController();
+    const ctx = createOperationContext({ identity: run, signal: stop.signal, emit() {} });
+    const claimed = { ...run, ctx, stop };
+    try {
+      if (name === 'runParsing') { await processor.runParsing(claimed); return; }
+      const manifestPath = selectedFile(run.jobId, 'deck_bundle').filePath;
+      const directory = path.dirname(manifestPath);
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const deck = { directory, manifest, texts: JSON.parse(fs.readFileSync(path.join(directory, manifest.text.path), 'utf8')) };
+      if (name === 'runScriptGeneration') {
+        const file = getJob(run.jobId)?.transcriptPath;
+        await processor[name](claimed, { deck, transcript: file ? { bytes: fs.readFileSync(file), segments: database.getSegments(run.jobId) } : null });
+      } else await processor[name](claimed, deck);
+    } finally { await ctx.scope.close(); }
+  }
+  return {
+    runParsing: run => stage(run, 'runParsing'),
+    runScriptGeneration: run => stage(run, 'runScriptGeneration'),
+    runVideoRender: run => stage(run, 'runVideoRender'),
+    runAudioSynthesis: run => stage(run, 'runAudioSynthesis'),
+    appendWarnings(run, warnings) {
+      const stop = new AbortController();
+      const ctx = createOperationContext({ signal: stop.signal });
+      try { processor.appendWarnings({ ...run, ctx, stop }, warnings); }
+      finally { void ctx.scope.close(); }
+    },
+  };
+}
 async function setup(gen: JsonGenerator, transcript = false) {
   const orch = new ProcessingOrchestrator({ generator: gen });
   const jobId = await orch.prepareJob({ slides: { name: 'deck.pdf', content: fs.readFileSync(fixturePdf()) },
@@ -148,27 +192,20 @@ describe('script and quiz recovery', () => {
     releaseRun(replacement);
   });
 
-  it('renews the compatibility claim through a long run and records failure', async () => {
+  it('schedules independent compatibility submissions while the worker owns an active lecture', async () => {
     const { orch, run, jobId } = await setup(generator().gen);
-    releaseRun(run);
-    vi.useFakeTimers();
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const enqueue = vi.spyOn(dispatcher, 'enqueueDispatch').mockResolvedValue('added');
+    const inline = vi.spyOn(orch, 'processRun').mockResolvedValue();
+    const inputs = { slides: { name: 'deck.pdf', content: fs.readFileSync(fixturePdf()) }, lectureContext: {} };
     try {
-      vi.spyOn(orch, 'processRun').mockImplementation(async claimed => {
-        await new Promise(resolve => setTimeout(resolve, 105_000));
-        expect(updateRunProgress(claimed, 'SCRIPT_GENERATION', 30, 'Still running')).toBe(true);
-        throw new Error('simulated failure');
-      });
-      const processing = expect(orch.processJob(jobId)).rejects.toThrow('simulated failure');
-      await vi.advanceTimersByTimeAsync(105_000);
-      await processing;
-      expect(getJob(jobId)?.status).toBe('FAILED');
-      expect(getJob(jobId)?.errorMessage).toBe('simulated failure');
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      log.mockRestore();
-      vi.useRealTimers();
-    }
+      const first = await orch.startJob(inputs);
+      const second = await orch.prepareJob(inputs);
+      await orch.resumeJob(second);
+      expect(inline).not.toHaveBeenCalled();
+      expect(enqueue.mock.calls.map(([d]) => d)).toEqual([{ jobId: first, generation: 1 }, { jobId: second, generation: 1 }]);
+      expect(getJob(jobId)?.runToken).toBe(run.token);
+      expect([first, second].map(id => getJob(id)?.status)).toEqual(['QUEUED','QUEUED']);
+    } finally { enqueue.mockRestore(); inline.mockRestore(); }
   });
 
   it('parses transcripts idempotently and rejects stale progress and warning writes', async () => {
@@ -287,16 +324,65 @@ describe('selected scene media and final packages', () => {
     expect(readArtifactSelection(jobId, 'final_video')).toBeNull();
   }, 120_000);
 
-  it('invalidates clips and thumbnails for source changes and clips for section lead-in and narration changes', async () => {
+  it('repairing deck preserves unchanged script audio and clips', async () => {
+    const model = generator();
+    const { run, jobId } = await setup(model.gen);
+    const tts = fixtureTts();
+    const synth = vi.spyOn(tts, 'synthesize');
+    const orch = new ProcessingOrchestrator({ generator: model.gen, tts });
+    await stages(orch).runParsing(run);
+    await stages(orch).runScriptGeneration(run);
+    await stages(orch).runAudioSynthesis(run);
+    await stopBeforeManifest(orch, run);
+    const selections = () => Object.fromEntries(['script','quiz','audio/1','slide/1','clip/1','thumb/1'].map(key => [key, selectedFile(jobId, key)]));
+    const before = selections();
+    const deck = selectedFile(jobId, 'deck_bundle');
+    const manifest = JSON.parse(fs.readFileSync(deck.filePath, 'utf8'));
+    fs.unlinkSync(path.join(path.dirname(deck.filePath), manifest.pages[0].path));
+    model.calls.length = 0; synth.mockClear();
+    await stages(orch).runParsing(run);
+    await stages(orch).runScriptGeneration(run);
+    await stages(orch).runAudioSynthesis(run);
+    await stopBeforeManifest(orch, run);
+    expect(selectedFile(jobId, 'deck_bundle').filePath).not.toBe(deck.filePath);
+    const after = selections();
+    expect(after.script.filePath).toBe(before.script.filePath);
+    expect(after).toEqual(before);
+    expect(after['slide/1'].sha256).toBe(manifest.pages[0].sha256);
+    expect(model.calls).toEqual([]);
+    expect(synth).not.toHaveBeenCalled();
+  });
+
+  it('old loose page gap never shifts originalSlide', async () => {
+    const { run, jobId } = await setup(generator().gen);
+    const dir = path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'slides');
+    fs.copyFileSync(fixturePng(), path.join(dir, 'slide-2.png'));
+    fs.writeFileSync(path.join(dir, 'slide_texts.json'), '["stale"]');
+    const orch = new ProcessingOrchestrator({ generator: generator().gen, tts: fixtureTts() });
+    await stages(orch).runParsing(run);
+    await stages(orch).runScriptGeneration(run);
+    await stages(orch).runAudioSynthesis(run);
+    await stopBeforeManifest(orch, run);
+    const manifest = JSON.parse(fs.readFileSync(selectedFile(jobId, 'deck_bundle').filePath, 'utf8'));
+    expect(manifest.pageCount).toBe(2);
+    expect(selectedFile(jobId, 'slide/1').sha256).toBe(manifest.pages.find((p: {page:number}) => p.page === 1).sha256);
+    expect(fs.readFileSync(selectedFile(jobId, 'slide/1').filePath)).not.toEqual(fs.readFileSync(fixturePng()));
+  });
+
+  it('changed source invalidates affected dependencies', async () => {
     const { orch, run, jobId } = await mediaSetup();
     await stages(orch).runAudioSynthesis(run);
     await stopBeforeManifest(orch, run);
     const clip = selectedFile(jobId, 'clip/1');
     const thumb = selectedFile(jobId, 'thumb/1');
     const unchanged = selectedFile(jobId, 'clip/0');
-    const slidesDir = path.join(process.env.JOBS_DATA_DIR!, jobId, 'work', 'slides');
-    const page = fs.readdirSync(slidesDir).filter(name => name.startsWith('slide') && name.endsWith('.png')).sort()[0];
-    fs.copyFileSync(fixturePng(), path.join(slidesDir, page));
+    const beforeScript = selectedFile(jobId, 'script');
+    execFileSync(process.env.PYTHON || 'python3', ['-c', "from PIL import Image; import sys; Image.new('RGB',(320,180),'blue').save(sys.argv[1])", getJob(jobId)!.slidesPath!]);
+    const regen = generator();
+    await stages(orch).runParsing(run);
+    await stages(new ProcessingOrchestrator({ generator: regen.gen })).runScriptGeneration(run);
+    expect(regen.calls).toContain('outline');
+    expect(selectedFile(jobId,'script').fingerprint).not.toBe(beforeScript.fingerprint);
     await stopBeforeManifest(orch, run);
     const newImageClip = selectedFile(jobId, 'clip/1');
     expect(newImageClip.fingerprint).not.toBe(clip.fingerprint);
@@ -333,7 +419,7 @@ describe('selected scene media and final packages', () => {
     expect(getJob(jobId)!.status).toBe('COMPLETED');
   }, 120_000);
 
-  it('selects the entire package atomically and ignores replay after completion before acknowledgement', async () => {
+  it('completed lecture is not reparsed', async () => {
     const { orch, run, jobId } = await mediaSetup();
     await stages(orch).runAudioSynthesis(run);
     const fail = vi.spyOn(database, 'completeRun').mockImplementation(() => { throw new Error('crash before completion'); });
@@ -357,6 +443,36 @@ describe('selected scene media and final packages', () => {
     expect(fs.readFileSync(completed.outputPath!)).toEqual(bytes);
     expect(claimRun(jobId, run.generation, 'duplicate', Date.now()).status).toBe('terminal');
   }, 120_000);
+
+  it('preserves a typed validation reporter failure through real guarded line decoding', async () => {
+    const { run, jobId } = await mediaSetup();
+    const shutdown = new AbortController();
+    const reason = new OwnershipLostError('owner replaced during decode');
+    const guards = new Set<string>();
+    const host = createCommandHost({
+      async registerGuard(guard) { guards.add(guard.guardId); },
+      onWorkloadCleaned(guard) { guards.delete(guard.guardId); },
+    });
+    const orch = new ProcessingOrchestrator({ generator: generator().gen, tts: fixtureTts(), commandHost: host, operationEvents() {} });
+    const write = database.updateRunProgress;
+    let activeAtFailure = 0;
+    const progress = vi.spyOn(database, 'updateRunProgress').mockImplementation((owner, stage, percent, step) => {
+      if (step.startsWith('Validating video —')) {
+        activeAtFailure = guards.size;
+        queueMicrotask(() => shutdown.abort(new ShutdownError()));
+        throw reason;
+      }
+      return write(owner, stage, percent, step);
+    });
+    try {
+      await expect(orch.processRun({ ...run, signal: shutdown.signal })).rejects.toBe(reason);
+      expect(shutdown.signal.aborted).toBe(true);
+      expect(activeAtFailure).toBe(1);
+      expect(guards.size).toBe(0);
+    } finally { progress.mockRestore(); await host.drain(); }
+    expect(getJob(jobId)?.outputPath).toBeUndefined();
+    expect(readArtifactSelection(jobId, 'final_video')).toBeNull();
+  });
 
   it('cannot select a package after ownership is taken over during final assembly', async () => {
     const { orch, run, jobId } = await mediaSetup();
@@ -390,9 +506,9 @@ describe('worker-facing orchestrator errors', () => {
   });
   it('stops before processing when the worker abort signal is set', async () => {
     const { orch, run, jobId } = await setup(generator().gen);
-    vi.spyOn(stages(orch), 'runParsing').mockRejectedValue(new Error('processing started after abort'));
-    const controller = new AbortController(); controller.abort(new Error('lease renewal failed'));
-    await expect(orch.processRun({ ...run, signal: controller.signal })).rejects.toThrow('lease renewal failed');
+    const reason = new ShutdownError();
+    const controller = new AbortController(); controller.abort(reason);
+    await expect(orch.processRun({ ...run, signal: controller.signal })).rejects.toBe(reason);
     expect(getJob(jobId)?.status).toBe('QUEUED');
   });
 });

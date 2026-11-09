@@ -1,12 +1,15 @@
+import { createOperationContext } from '@/lib/processing/operation';
+import { ShutdownError, OwnershipLostError, OperationTimeoutError } from '@/lib/processing/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
+import { ReadStream } from 'node:fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import * as db from '@/lib/db';
 import type { Run } from '@/lib/db/job-runs';
 import {
-  artifactFingerprint, getSelectedArtifact, publishArtifact, selectUnavailableQuiz,
+  hashFile, artifactFingerprint, getSelectedArtifact, publishArtifact, selectUnavailableQuiz,
 } from '@/lib/processing/artifact-store';
 
 import { validateAudio, validateVideo } from '@/lib/processing/media-validate';
@@ -257,5 +260,44 @@ describe('checked media validation', () => {
     await expect(validateAudio(await temporary('broken MP3'))).rejects.toThrow();
     await expect(validateVideo(await temporary('broken MP4'))).rejects.toThrow();
     await expect(publishArtifact(run, 'script', await temporary(''), fingerprint, validateText)).rejects.toThrow(/nonempty/i);
+  });
+});
+
+describe.each([new ShutdownError(), new OwnershipLostError(), new OperationTimeoutError('integrity')])('artifact interruption %j', reason => {
+  it('closes a partially read hash stream before rejecting with the cancellation reason', async () => {
+    const file = await temporary('valid ' + 'x'.repeat(256 * 1024));
+    const controller = new AbortController();
+    const ctx = createOperationContext({ signal: controller.signal, emit() {} });
+    const push = ReadStream.prototype.push;
+    let closed = false;
+    let interrupted = false;
+    const spy = vi.spyOn(ReadStream.prototype, 'push').mockImplementation(function(this: ReadStream, chunk, encoding) {
+      if (this.path === file && chunk && !interrupted) {
+        interrupted = true;
+        this.once('close', () => { closed = true; });
+        queueMicrotask(() => controller.abort(reason));
+      }
+      return push.call(this, chunk, encoding);
+    });
+    try {
+      await expect(hashFile(file, ctx)).rejects.toBe(reason);
+      expect(interrupted).toBe(true);
+      expect(closed).toBe(true);
+      expect(db.readArtifactSelection(run.jobId, 'script')).toBeNull();
+    } finally { spy.mockRestore(); await ctx.scope.close(); }
+  });
+
+  it('fences hash, reuse, and publication after rename', async () => {
+    const controller = new AbortController();
+    const context = createOperationContext({ signal: controller.signal, emit() {} });
+    const input = await temporary();
+    try {
+      await expect(publishArtifact(run, 'script', input, fingerprint, validateText, {
+        context, afterRename: async () => { controller.abort(reason); },
+      })).rejects.toBe(reason);
+      expect(db.readArtifactSelection(run.jobId, 'script')).toBeNull();
+      await expect(hashFile(input, context)).rejects.toBe(reason);
+      await expect(getSelectedArtifact(run.jobId, 'script', fingerprint, context)).rejects.toBe(reason);
+    } finally { await context.scope.close(); }
   });
 });

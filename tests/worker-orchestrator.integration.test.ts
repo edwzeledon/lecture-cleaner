@@ -1,4 +1,4 @@
-import { test, expect } from 'vitest';
+import { test, expect, vi } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'child_process';
 import { randomUUID } from 'crypto';
 import fs from 'fs/promises';
@@ -196,4 +196,74 @@ test('real orchestrator checkpoints preserve selected inputs across process cras
     process.stdout.write(`QueueEvents stalled=${stalls}; QueueEvents failed SQLITE_BUSY=${busyFailures}\n`);
   } catch (error) { throw new Error(`orchestrator integration failed:\n${log}`, { cause: error }); }
   finally { await stopWeb(web); await stop(worker); await events?.close(); closeDb?.(); try { compose('down', '-v', '--remove-orphans'); } finally { await fs.rm(root, { recursive: true, force: true }); } }
+});
+
+test('compatibility submissions await real BullMQ delivery behind an active worker', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lecture-wrapper-'));
+  const project = `lc-wrapper-${randomUUID().replaceAll('-', '')}`;
+  const port = String(await freePort());
+  const redisUrl = `redis://127.0.0.1:${port}`;
+  const compose = (...args: string[]) => execFileSync('docker', ['compose', '-p', project, '-f', 'compose.test.yaml', ...args],
+    { env: { ...process.env, REDIS_TEST_PORT: port }, stdio: 'pipe' });
+  const db = await import('../lib/db');
+  const queues = await import('../lib/queue/queue');
+  const { queueJobId } = await import('../lib/queue/dispatch');
+  const { ProcessingOrchestrator } = await import('../lib/processing/orchestrator');
+  const { createLectureWorker } = await import('../lib/queue/worker');
+  let runtime: Awaited<ReturnType<typeof createLectureWorker>> | undefined;
+  let queue: ReturnType<typeof queues.createLectureQueue> | undefined;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  db.closeDatabase();
+  vi.stubEnv('DB_PATH', path.join(root, 'db.sqlite'));
+  vi.stubEnv('JOBS_DATA_DIR', path.join(root, 'jobs'));
+  vi.stubEnv('OUTPUTS_DIR', path.join(root, 'outputs'));
+  try {
+    compose('up', '-d', '--wait');
+    queue = queues.createLectureQueue(redisUrl);
+    vi.spyOn(queues, 'getLectureQueue').mockReturnValue(queue);
+    const orch = new ProcessingOrchestrator();
+    const inline = vi.spyOn(orch, 'processRun').mockRejectedValue(new Error('inline processing'));
+    const entries: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const inputs = { slides: { name: 'deck.pdf', content: Buffer.from('fake processor input') }, lectureContext: {} };
+    runtime = await createLectureWorker({ queue, redisUrl, processor: async run => {
+      entries.push(run.jobId);
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await gate;
+        expect(db.completeRun(run, { duration: 10, artifacts: ['final_video', 'scenes_manifest'].map(logicalKey => ({
+          logicalKey, jobId: run.jobId, generation: run.generation, producerToken: run.token, outcome: 'available',
+          filePath: path.join(root, logicalKey), fingerprint: 'fixture', sha256: 'fixture', size: 10,
+        })) })).toBe(true);
+      } finally { active--; }
+    } });
+    const blocker = await orch.startJob(inputs);
+    await until(async () => entries.includes(blocker));
+    const first = await orch.startJob(inputs);
+    const second = await orch.prepareJob(inputs);
+    await orch.resumeJob(second);
+    for (const id of [first, second]) {
+      const record = await queue.getJob(queueJobId({ jobId: id, generation: 1 }));
+      expect(await record?.getState()).toBe('waiting');
+      expect(db.getJob(id)?.runToken).toBeUndefined();
+    }
+    expect(entries).toEqual([blocker]);
+    expect(await queue.getGlobalConcurrency()).toBe(1);
+    release();
+    await until(async () => [first, second].every(id => db.getJob(id)?.status === 'COMPLETED'));
+    expect(entries).toEqual([blocker, first, second]);
+    expect(peak).toBe(1);
+    expect(inline).not.toHaveBeenCalled();
+  } finally {
+    release();
+    await runtime?.close();
+    await queue?.close();
+    db.closeDatabase();
+    vi.restoreAllMocks(); vi.unstubAllEnvs();
+    try { compose('down', '-v', '--remove-orphans'); }
+    finally { await fs.rm(root, { recursive: true, force: true }); }
+  }
 });
