@@ -76,30 +76,31 @@ describe('launcher locks', () => {
 });
 
 import { EventEmitter } from 'node:events';
-import { createLocalLauncher, type LauncherDependencies, type LocalService } from '../lib/local/launcher';
+import { createLocalLauncher, type LauncherDependencies, type LocalService, type ServiceCompletion } from '../lib/local/launcher';
 function deferred<T=void>() { let resolve!: (value:T)=>void; const promise = new Promise<T>(r=>{resolve=r;}); return {promise,resolve}; }
 class FakeService extends EventEmitter implements LocalService {
   sent: Record<string,unknown>[] = []; stopped = false; forced = false;
+  completionResult=deferred<ServiceCompletion>();completion=this.completionResult.promise;
   done = deferred(); closed = this.done.promise;
-  send(message: Record<string,unknown>) {this.sent.push(message); if(message.type==='worker-stop') this.stop();}
+  send(message: Record<string,unknown>) {this.sent.push(message); if(message.type==='worker-stop'){this.emit('message',{protocol:1,type:'worker-stopped'});this.completionResult.resolve({admitted:true,code:0,signaled:false,spawnError:false});this.stop();}}
   stop() {this.stopped=true; this.done.resolve();}
   async force() {this.forced=true;this.done.resolve();}
 }
-async function harness(options: {health?:boolean; preexisting?:boolean; neverClose?:boolean;blockPrerequisites?:boolean;spawnFailure?:boolean;startupMs?:number;shutdownMs?:number;webBridgeFactory?:LauncherDependencies['webBridge'];onStartupAbort?:()=>void}={}) {
+async function harness(options: {health?:boolean; preexisting?:boolean; neverClose?:boolean;blockPrerequisites?:boolean;spawnFailure?:boolean;startupMs?:number;shutdownMs?:number;webBridgeFactory?:LauncherDependencies['webBridge'];onStartupAbort?:()=>void;release?:()=>Promise<void>;locks?:LauncherDependencies['locks'];redisStop?:(signal:AbortSignal,budgetMs?:number)=>Promise<void>;healthProbe?:LauncherDependencies['health']}={}) {
   const cwd = await project();
   const config = resolveLocalConfig(cwd,{NODE_ENV:'test',GOOGLE_API_KEY:'private-key',LECTURE_TIMEOUT_STARTUP_MS:String(options.startupMs??100),LECTURE_TIMEOUT_SHUTDOWN_MS:String(options.shutdownMs??150)});
   const spawned:Array<{kind:'web'|'worker';env:NodeJS.ProcessEnv}>=[];
   const services: FakeService[] = [], output:string[] = [], started:string[]=[],stopped:string[]=[];
-  const release=vi.fn(async()=>{}), prerequisites=vi.fn(async(_config:LocalConfig,signal:AbortSignal)=>{if(options.onStartupAbort)signal.addEventListener('abort',options.onStartupAbort,{once:true});if(options.blockPrerequisites)await new Promise<void>(()=>{});}), init=vi.fn(async()=>{});
+  const release=vi.fn(options.release??(async()=>{})), prerequisites=vi.fn(async(_config:LocalConfig,signal:AbortSignal)=>{if(options.onStartupAbort)signal.addEventListener('abort',options.onStartupAbort,{once:true});if(options.blockPrerequisites)await new Promise<void>(()=>{});}), init=vi.fn(async()=>{});
   let healthy = options.health ?? true;
   const deps: LauncherDependencies = {
     webBridge:options.webBridgeFactory,
-    locks:async()=>({release}), prerequisites, bind:async()=>{}, initialize:init,
-    redis:async()=>({stop:async()=>{if(!options.preexisting)stopped.push('owned');}}),
+    locks:options.locks??(async()=>({release})), prerequisites, bind:async()=>{}, initialize:init,
+    redis:async()=>({stop:async(signal,budgetMs)=>{await options.redisStop?.(signal,budgetMs);if(!options.preexisting)stopped.push('owned');}}),
     start(_config,kind) {spawned.push({kind,env:_config.env});if(options.spawnFailure&&kind==='worker')throw new Error('Worker launch failed.');const child=new FakeService(); services.push(child); if(kind==='web')started.push('web');
       if(options.neverClose) {child.stop=()=>{}; child.force=async()=>{child.forced=true;};}
       return child;},
-    health:async()=>healthy,
+    health:options.healthProbe??(async()=>healthy),
     diagnostic:(service,code)=>output.push(service+':'+code), url:url=>output.push(url),
     recover:async()=>{}, commands:{drain:async()=>{},forceStop:async()=>{}},
   };
@@ -203,7 +204,7 @@ describe('native resource boundaries',()=>{
     };
     const resource=createManagedRedis(config,command,async()=>{});
     await resource.ready;await resource.stop(new AbortController().signal);
-    expect(calls.filter(c=>c[0]==='stop')).toEqual([['stop','--time','0','a'.repeat(64)]]);
+    expect(calls.filter(c=>c[0]==='stop')).toEqual([['stop','--time','3','a'.repeat(64)]]);
     expect(calls.join(' ')).not.toMatch(/down|-v|pkill|open|Docker.app/);
     calls.length=0;running=true;
     const preexisting=createManagedRedis(config,command,async()=>{});await preexisting.ready;await preexisting.stop(new AbortController().signal);
@@ -528,4 +529,159 @@ it('arms the first-stop watchdog before dispatching startup cancellation observe
   const timers=vi.spyOn(globalThis,'setTimeout');let armedAtAbort=false;
   const h=await harness({blockPrerequisites:true,onStartupAbort(){armedAtAbort=timers.mock.calls.some(call=>typeof call[1]==='number'&&call[1]>100&&call[1]<=150);}});
   h.controller.abort();await expect(h.run).rejects.toThrow(/forced/i);expect(armedAtAbort).toBe(true);
+});
+
+describe('Task9 review regressions',()=>{
+  for(const failure of ['error','forced','lost-ack'])it('never calls '+failure+' worker shutdown orderly',async()=>{
+    const h=await harness();const worker=h.services[1];
+    worker.send=message=>{worker.sent.push(message);if(message.type==='worker-stop'){
+      if(failure!=='lost-ack')worker.emit('message',{protocol:1,type:'worker-stopped'});
+      worker.completionResult.resolve({admitted:true,code:failure==='error'?1:0,signaled:failure==='forced',spawnError:false});worker.stop();
+    }};
+    h.controller.abort();await expect(h.run).rejects.toThrow(/worker|shutdown/i);
+  });
+  it('requires the acknowledged zero-code nonsignal worker completion',async()=>{
+    const h=await harness();h.controller.abort();await h.run;expect(h.services[1].sent.some(m=>m.type==='worker-stop')).toBe(true);
+  });
+  it('joins an unadmitted worker after stop before its first guard-ready event',async()=>{
+    const cwd=await supervisorProject();await fs.symlink(path.resolve('node_modules/tsx'),path.join(cwd,'node_modules/tsx'));
+    await fs.writeFile(path.join(cwd,'scripts/worker.ts'),"require('node:fs').writeFileSync('worker-admitted','bad');setInterval(()=>{},1000);");
+    const service=startLocalService(resolveLocalConfig(cwd,{...process.env,OUTPUTS_DIR:'public/outputs',DB_PATH:'db',JOBS_DATA_DIR:'jobs'}),'worker');service.on('error',()=>{});
+    try{service.send({protocol:1,type:'worker-stop',budgetMs:500});
+      expect(await Promise.race([service.closed.then(()=>true),new Promise<boolean>(r=>setTimeout(()=>r(false),700))])).toBe(true);
+      await expect(fs.access(path.join(cwd,'worker-admitted'))).rejects.toThrow();
+    }finally{await service.force();}
+  });
+  it('gives exact owned Redis stop a live reserved budget when application barriers stall',async()=>{
+    const calls:Array<{aborted:boolean;budget:number|undefined}>=[],dockerCalls:string[][]=[];let running=false;const id='c'.repeat(64);
+    const managed=createManagedRedis(resolveLocalConfig(await project(),{NODE_ENV:'test'}),async(_command,args,signal)=>{
+      dockerCalls.push([...args]);if(signal)expect(signal.aborted).toBe(false);
+      if(args.includes('ps'))return id;if(args[0]==='inspect')return JSON.stringify([{Id:id,State:{Running:running}}]);
+      if(args[0]==='start')running=true;if(args[0]==='stop')running=false;return '';
+    },async()=>{});await managed.ready;
+    const h=await harness({neverClose:true,shutdownMs:180,redisStop:async(signal,budget)=>{calls.push({aborted:signal.aborted,budget});await managed.stop(signal,budget);}});
+    h.controller.abort();await expect(h.run).rejects.toThrow(/forced/i);
+    expect(calls).toHaveLength(1);expect(calls[0].aborted).toBe(false);expect(calls[0].budget).toBeGreaterThan(0);expect(h.stopped).toEqual(['owned']);expect(dockerCalls.filter(args=>args[0]==='stop').map(args=>args.at(-1))).toEqual([id]);expect(dockerCalls.at(-1)).toEqual(['inspect',id]);expect(running).toBe(false);
+  });
+  it('bounds a pending nonce lock release inside the original shutdown lifetime',async()=>{
+    const h=await harness({shutdownMs:70,release:()=>new Promise<void>(()=>{})});h.controller.abort();
+    expect(await Promise.race([h.run.then(()=> 'normal',()=> 'forced'),new Promise<string>(r=>setTimeout(()=>r('unbounded'),250))])).toBe('forced');
+  });
+  it('releases a late lock acquisition after its forced result without admitting services',async()=>{
+    const acquisition=deferred<{release():Promise<void>}>(),release=vi.fn(async()=>{});
+    const h=await harness({shutdownMs:60,locks:()=>acquisition.promise});h.controller.abort();await expect(h.run).rejects.toThrow(/forced/i);
+    acquisition.resolve({release});await until(async()=>release.mock.calls.length===1);expect(h.services).toHaveLength(0);
+  });
+  it('allows a healthy response slower than two seconds within the shared startup window',async()=>{
+    const cwd=await project(),config=resolveLocalConfig(cwd,{NODE_ENV:'test',LECTURE_TIMEOUT_STARTUP_MS:'4000'});let completed=0;
+    vi.stubGlobal('fetch',vi.fn((_url:string,options:{signal:AbortSignal})=>new Promise<Response>((resolve,reject)=>{
+      const abort=()=>{clearTimeout(timer);reject(new Error('Cancelled.'));};
+      const timer=setTimeout(()=>{options.signal.removeEventListener('abort',abort);completed++;resolve(new Response(JSON.stringify({status:'healthy',services:{database:true,ffmpeg:true,poppler:true,edgeTts:true,gemini:true}})));},2100);
+      options.signal.addEventListener('abort',abort,{once:true});
+    })));
+    try{expect(await createNativeDependencies().health(config,new AbortController().signal,3500)).toBe(true);expect(completed).toBe(1);}finally{vi.unstubAllGlobals();}
+  });
+  it('does not overlap probes and waits between completed unready responses',async()=>{
+    const starts:number[]=[],budgets:number[]=[];let active=0,maximum=0;
+    const h=await harness({startupMs:1500,healthProbe:async(_config,_signal,budget)=>{starts.push(performance.now());budgets.push(budget!);maximum=Math.max(maximum,++active);await new Promise(r=>setTimeout(r,10));active--;return starts.length>=2;}});
+    h.services[1].emit('message',{protocol:1,type:'worker-ready'});await until(async()=>h.output.some(s=>s.startsWith('http')));
+    h.controller.abort();await h.run;expect(maximum).toBe(1);expect(starts[1]-starts[0]).toBeGreaterThanOrEqual(150);expect(budgets[1]).toBeLessThan(budgets[0]);
+  });
+});
+
+import * as commandHosts from '../lib/processing/command-host';
+describe('Task9 reviewed CLI and native fatal ownership',()=>{
+  for(const scenario of ['invalid-port','invalid-outputs','missing-google-key','launcher-lock','port-unavailable','startup-timeout'])it('reports actionable '+scenario+' at the actual CLI without private values',async()=>{
+    const cwd=await project();await fs.symlink(path.resolve('node_modules'),path.join(cwd,'node_modules'));
+    const env:NodeJS.ProcessEnv={...process.env,NODE_ENV:'test',DB_PATH:path.join(cwd,'db.sqlite'),JOBS_DATA_DIR:path.join(cwd,'jobs'),OUTPUTS_DIR:'public/outputs',GOOGLE_API_KEY:'LOCAL_PRIVATE_CANARY',PORT:'53989'};
+    let locks:Awaited<ReturnType<typeof acquireLauncherLocks>>|undefined,server:net.Server|undefined;
+    if(scenario==='invalid-port')env.PORT='not-a-number';
+    if(scenario==='invalid-outputs')env.OUTPUTS_DIR='LOCAL_PRIVATE_CANARY';
+    if(scenario==='missing-google-key')env.GOOGLE_API_KEY=' ';
+    if(scenario==='launcher-lock')locks=await acquireLauncherLocks(resolveLocalConfig(cwd,env));
+    if(scenario==='port-unavailable'){
+      server=net.createServer();await new Promise<void>((resolve,reject)=>{server!.once('error',reject);server!.listen(0,'127.0.0.1',resolve);});env.PORT=String((server.address() as net.AddressInfo).port);
+    }
+    if(scenario==='startup-timeout'){
+      await fs.symlink(path.resolve('scripts'),path.join(cwd,'scripts'));
+      const unused=net.createServer();await new Promise<void>(resolve=>unused.listen(0,'127.0.0.1',resolve));const redisPort=(unused.address() as net.AddressInfo).port;await new Promise<void>(resolve=>unused.close(()=>resolve()));
+      env.REDIS_URL='redis://127.0.0.1:'+redisPort+'/0';env.LECTURE_TIMEOUT_STARTUP_MS='1500';env.LECTURE_TIMEOUT_SHUTDOWN_MS='3000';
+    }
+    const child=spawn(process.execPath,['--import','tsx',path.resolve('scripts/local.ts')],{cwd,env,stdio:['ignore','pipe','pipe']});
+    let output='';for(const stream of [child.stdout!,child.stderr!])stream.on('data',chunk=>{if(output.length<65536)output+=chunk.toString();});
+    const timer=setTimeout(()=>child.kill('SIGKILL'),6000);
+    try{const code=await new Promise<number|null>(resolve=>child.once('close',resolve));expect(code).not.toBe(0);
+      expect(output).toContain('"code":"'+scenario+'"');expect(output).not.toContain('LOCAL_PRIVATE_CANARY');
+    }finally{clearTimeout(timer);await locks?.release();if(server)await new Promise<void>(resolve=>server!.close(()=>resolve()));}
+  });
+  for(const origin of ['prerequisite','cleanup'])it('native '+origin+' uncertainty starts one fatal shutdown window immediately',async()=>{
+    const callbacks:Array<()=>void>=[];
+    vi.spyOn(commandHosts,'createCommandHost').mockImplementation(options=>{
+      const notify=()=>options?.onCleanupUncertain?.({guardId:'fixture',pid:42,pgid:42,processStartToken:'1'});callbacks.push(notify);
+      return {run:async()=>{notify();notify();return new Promise<never>(()=>{});},drain:()=>new Promise<void>(()=>{}),forceStop:async()=>{}};
+    });
+    const output=vi.spyOn(console,'error').mockImplementation(()=>{}),cwd=await project();
+    const config=resolveLocalConfig(cwd,{NODE_ENV:'test',GOOGLE_API_KEY:'present',LECTURE_TIMEOUT_STARTUP_MS:'2000',LECTURE_TIMEOUT_SHUTDOWN_MS:'80'});
+    const deps=createNativeDependencies();deps.bind=async()=>{};
+    if(origin==='cleanup')deps.prerequisites=async()=>{callbacks[1]();callbacks[1]();await new Promise<void>(()=>{});};
+    const controller=new AbortController(),launcher=createLocalLauncher(deps),run=launcher.run(config,controller.signal);void run.catch(()=>{});
+    try{expect(await Promise.race([run.then(()=> 'normal',()=> 'forced'),new Promise<string>(resolve=>setTimeout(()=>resolve('unbounded'),400))])).toBe('forced');
+      expect(output.mock.calls.filter(call=>String(call[0]).includes('cleanup-uncertain'))).toHaveLength(1);
+    }finally{controller.abort();launcher.force();await run.catch(()=>{});}
+  });
+});
+
+describe('reviewed actual worker completion protocol',()=>{
+  for(const outcome of ['clean','error','forced','lost-ack'])it('preserves '+outcome+' through the real supervisor and native handle',async()=>{
+    const cwd=await supervisorProject();await fs.symlink(path.resolve('node_modules/tsx'),path.join(cwd,'node_modules/tsx'));
+    const stop=outcome==='forced'?"process.kill(process.pid,'SIGKILL')":outcome==='error'?"process.exit(1)":"process.disconnect()";
+    const complete=outcome==='lost-ack'?stop:"process.send({protocol:1,type:'worker-stopped'},()=>{"+stop+";})";
+    await fs.writeFile(path.join(cwd,'scripts/worker.ts'),"process.on('message',m=>{if(m.type==='worker-stop'){"+complete+";}});process.send({protocol:1,type:'worker-ready'});");
+    const service=startLocalService(resolveLocalConfig(cwd,{...process.env,OUTPUTS_DIR:'public/outputs',DB_PATH:'db',JOBS_DATA_DIR:'jobs'}),'worker');service.on('error',()=>{});
+    const messages:string[]=[];service.on('message',raw=>messages.push((raw as {type:string}).type));
+    try{await until(async()=>messages.includes('worker-ready'));service.send({protocol:1,type:'worker-stop',budgetMs:1000});await service.closed;
+      expect(await service.completion).toEqual({admitted:true,code:outcome==='forced'?null:outcome==='error'?1:0,signaled:outcome==='forced',spawnError:false});
+      expect(messages.includes('worker-stopped')).toBe(outcome!=='lost-ack');
+    }finally{await service.force();}
+  });
+});
+
+it('does not accept a healthy response after the shared startup clock expired before its timer callback',async()=>{
+  let calls=0;const h=await harness({startupMs:100,healthProbe:async()=>{if(++calls===1)return false;const until=performance.now()+120;while(performance.now()<until){/* delayed event loop fixture */}return true;}});
+  h.services[1].emit('message',{protocol:1,type:'worker-ready'});
+  try{await new Promise(resolve=>setTimeout(resolve,180));expect(h.output.some(line=>line.startsWith('http'))).toBe(false);}
+  finally{h.controller.abort();await h.run.catch(()=>{});}
+});
+
+import * as processGroups from '../lib/processing/process-group';
+it('joins a pending birth inspection when a stop seals worker admission',async()=>{
+  const birth=deferred<string>();vi.spyOn(processGroups,'guardBirth').mockImplementation(()=>birth.promise);
+  const cwd=await supervisorProject();await fs.symlink(path.resolve('node_modules/tsx'),path.join(cwd,'node_modules/tsx'));
+  await fs.writeFile(path.join(cwd,'scripts/worker.ts'),"require('node:fs').writeFileSync('worker-admitted','bad');setInterval(()=>{},1000);");
+  const service=startLocalService(resolveLocalConfig(cwd,{...process.env,OUTPUTS_DIR:'public/outputs',DB_PATH:'db',JOBS_DATA_DIR:'jobs'}),'worker');service.on('error',()=>{});
+  try{await until(async()=>vi.mocked(processGroups.guardBirth).mock.calls.length>0);service.send({protocol:1,type:'worker-stop',budgetMs:1000});
+    let closed=false;void service.closed.then(()=>{closed=true;});await new Promise(resolve=>setTimeout(resolve,70));expect(closed).toBe(false);
+    birth.resolve('1');await service.closed;expect((await service.completion).admitted).toBe(false);await expect(fs.access(path.join(cwd,'worker-admitted'))).rejects.toThrow();
+  }finally{birth.resolve('1');await service.force();}
+});
+
+it('reports a nonce-directory release failure as unresolved instead of normal cleanup',async()=>{
+  const cwd=await project(),config=resolveLocalConfig(cwd,{NODE_ENV:'test'}),rmdir=fs.rmdir.bind(fs);
+  vi.spyOn(fs,'rmdir').mockImplementation(async directory=>{if(String(directory)===config.dbPath+'.local.lock')throw Object.assign(new Error('Private filesystem detail.'),{code:'EACCES'});return rmdir(directory);});
+  const h=await harness({shutdownMs:80,locks:()=>acquireLauncherLocks(config)});h.controller.abort();
+  await expect(h.run).rejects.toThrow(/forced/i);expect(h.output).toContain('local:cleanup-uncertain');expect(h.output.join(' ')).not.toContain('Private filesystem detail.');
+});
+
+it('allows a known lock release to finish inside the original budget after the Redis reserve point',async()=>{
+  const h=await harness({shutdownMs:600,release:()=>new Promise<void>(resolve=>setTimeout(resolve,480))});h.controller.abort();await expect(h.run).resolves.toBeUndefined();
+});
+it('allows a delayed lock acquisition to be released inside the original budget without admitting work',async()=>{
+  const acquisition=deferred<{release():Promise<void>}>(),release=vi.fn(async()=>{}),h=await harness({shutdownMs:600,locks:()=>acquisition.promise});
+  h.controller.abort();const timer=setTimeout(()=>acquisition.resolve({release}),480);
+  try{await expect(h.run).resolves.toBeUndefined();expect(release).toHaveBeenCalledOnce();expect(h.services).toHaveLength(0);}finally{clearTimeout(timer);acquisition.resolve({release});}
+});
+
+it('rejects cleanup that passes the shutdown clock before its watchdog callback can run',async()=>{
+  const h=await harness({shutdownMs:60,release:async()=>{const deadline=performance.now()+100;while(performance.now()<deadline){/* delayed filesystem callback fixture */}}});
+  h.controller.abort();await expect(h.run).rejects.toThrow(/forced/i);
 });

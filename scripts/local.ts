@@ -45,8 +45,8 @@ async function supervise() {
     const child=spawn(process.execPath,args,{cwd:process.cwd(),env,detached:false,
       stdio:role==='worker'?['ignore','inherit','inherit','ipc']:['ignore','inherit','inherit']});
     control=(message={})=>{if(child.connected)child.send(message,()=>{});};
-    child.once('error',()=>send({type:'application-exit'}));
-    child.once('exit',()=>send({type:'application-exit'}));
+    child.once('error',()=>send({type:'application-exit',code:null,signaled:false,spawnError:true}));
+    child.once('exit',(code,signal)=>send({type:'application-exit',code,signaled:signal!==null,spawnError:false}));
     if(role==='worker')child.on('message',raw=>{
       if(!raw||typeof raw!=='object')return;
       const event=Object.assign({protocol:0,type:'',guardId:'',identity:{},evidence:{}},raw);
@@ -76,13 +76,13 @@ async function launchCLI() {
   loadEnvConfig(process.cwd(),true);
   const {resolveLocalConfig}=await import('../lib/local/config');
   const {createLocalLauncher}=await import('../lib/local/launcher');
-  const {safeDiagnostic,writeDiagnostic}=await import('../lib/processing/diagnostics');
+  const {writeLocalFailure}=await import('../lib/local/failures');
   const controller=new AbortController(),launcher=createLocalLauncher();
   let stopping=false;
   const onSignal=()=>{if(stopping)launcher.force();else{stopping=true;controller.abort();}};
   process.on('SIGINT',onSignal);process.on('SIGTERM',onSignal);
   try {await launcher.run(resolveLocalConfig(process.cwd(),process.env),controller.signal);}
-  catch(error){writeDiagnostic('local',safeDiagnostic(error));process.exitCode=1;}
+  catch(error){writeLocalFailure(error);process.exitCode=1;}
   finally {process.off('SIGINT',onSignal);process.off('SIGTERM',onSignal);}
   // A hard bound can leave an intentionally unresolved verification barrier.
   // Exit nonzero rather than allowing its handles to keep this CLI alive.

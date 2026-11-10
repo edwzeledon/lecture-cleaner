@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { LocalLauncherError } from './failures';
 import path from 'node:path';
 import { ConfigurationError } from '../processing/errors';
 import { readLimits, type OperationLimits } from '../processing/operation-limits';
@@ -22,7 +23,7 @@ export function resolveLocalConfig(cwd: string, env: NodeJS.ProcessEnv): LocalCo
   cwd = canonical(path.resolve(cwd));
   const portText = env.PORT ?? '3000', port = Number(portText);
   if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new ConfigurationError('PORT must be an integer from 1 to 65535.');
+    throw new LocalLauncherError('invalid-port');
   }
   const host = env.HOST ?? '127.0.0.1';
   if (!['127.0.0.1','localhost','::1'].includes(host)) throw new ConfigurationError('HOST must be a local loopback address.');
@@ -37,7 +38,7 @@ export function resolveLocalConfig(cwd: string, env: NodeJS.ProcessEnv): LocalCo
     Number(redis.port || 6379) === 6379 && Number(redis.pathname.slice(1)) === 0 && !redis.username && !redis.password;
   const resolve = (value: string) => canonical(path.resolve(cwd,value));
   const outputsDir = resolve(env.OUTPUTS_DIR ?? 'public/outputs');
-  if (outputsDir !== resolve('public/outputs')) throw new ConfigurationError('Local OUTPUTS_DIR must equal the canonical project public/outputs root.');
+  if (outputsDir !== resolve('public/outputs')) throw new LocalLauncherError('invalid-outputs');
   const dbPath = resolve(env.DB_PATH ?? 'data/lecture-cleaner.db');
   const jobsDir = resolve(env.JOBS_DATA_DIR ?? 'data/jobs');
   const redisUrl = managedRedis ? 'redis://127.0.0.1:6379/0' : redis.toString();
