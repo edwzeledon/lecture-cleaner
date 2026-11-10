@@ -8,17 +8,37 @@ import { setTimeout as delay } from 'node:timers/promises';
 const file = name => path.join(process.env.RECOVERY_TEST_ROOT, name);
 const mode = readFileSync(file('broker-fault'), 'utf8');
 const { Queue, Worker } = bull;
+const timedStartup = mode === 'startup-within' || mode === 'startup-late';
+let failedAt;
+const times = {};
+const elapsed = () => Math.round(performance.now() - failedAt);
+if (timedStartup) {
+  const closeWorker = Worker.prototype.close;
+  Worker.prototype.close = async function (force) {
+    await delay(650);
+    await closeWorker.call(this, force);
+    times.workerClosed = elapsed();
+  };
+  process.on('exit', () => {
+    writeFileSync(file('teardown-times'), JSON.stringify({...times, exit:elapsed()}));
+  });
+}
 const originalClose = Queue.prototype.close;
 Queue.prototype.close = async function () {
   writeFileSync(file('producer-closing'), '');
   if (mode === 'init') {
     while (!existsSync(file('release-close'))) await delay(10);
   }
+  if (timedStartup) await delay(mode === 'startup-within' ? 800 : 1400);
   await originalClose.call(this);
+  if (timedStartup) times.producerClosed = elapsed();
   writeFileSync(file('producer-closed'), '');
 };
-if (mode === 'init') {
-  Queue.prototype.waitUntilReady = async function () { throw Error('private-init-failure'); };
+if (mode === 'init' || timedStartup) {
+  Queue.prototype.waitUntilReady = async function () {
+    failedAt = performance.now();
+    throw Error('private-init-failure');
+  };
 } else if (mode === 'run') {
   const closeDb = Database.prototype.close;
   Database.prototype.close = function () {

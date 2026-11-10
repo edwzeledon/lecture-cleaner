@@ -90,6 +90,22 @@ describe('worker runtime', () => {
     expect(observed).toHaveBeenCalledOnce();
     expect(workerClosed).toBe(true);
   });
+  it('keeps the runtime watchdog when its deadline observer fails', async () => {
+    const onStopDeadline = vi.fn(() => { throw new Error('private-owner-error'); });
+    const handle = await start(async () => {}, { autoStart: false, onStopDeadline });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    allowClose = () => gate;
+    const deadline = performance.now() + 1000;
+    const stopping = handle.stop(undefined, 1000);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(handle.stop()).toBe(stopping);
+      expect(onStopDeadline).toHaveBeenCalledExactlyOnceWith(deadline);
+      expect(vi.getTimerCount()).toBe(1);
+    } finally { release(); await stopping; }
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it('gates intake on readiness and an idempotent explicit start', async () => {
     let connected!: () => void;
     connectionReady = () => new Promise(resolve => { connected = resolve; });

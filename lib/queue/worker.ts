@@ -46,6 +46,8 @@ export interface WorkerDependencies {
   onError?: (error: unknown) => void;
   /** The intake loop itself terminated. Its service owner must also close the producer and DB. */
   onFatal?: () => void;
+  /** Share the first stop deadline with the service owner in this process (performance.now clock). */
+  onStopDeadline?: (deadlineMs: number) => void;
   workerFactory?: (name: string, processor: (job: WorkerJob, bullLockToken?: string) => Promise<void>, options: WorkerOptions) => WorkerHandle;
 }
 const abandoned = new Promise<never>(() => {});
@@ -54,7 +56,7 @@ const reportError = (error: unknown) => writeDiagnostic('worker', safeDiagnostic
 /** SQLite leases fence one job. Global concurrency serializes jobs sharing the Redis DB, prefix and queue.
  * Separate Redis configurations sharing a SQLite store are unsupported. The launcher lock fences duplicate launchers. */
 export async function createLectureWorker({ queue, processor, commandHost, clock = Date.now, redisUrl,
-  autoStart = true, startupContext, onFatal, onError = reportError,
+  autoStart = true, startupContext, onFatal, onStopDeadline, onError = reportError,
   workerFactory = (name, process, options) => new Worker<Dispatch>(name, process, options),
 }: WorkerDependencies): Promise<WorkerRuntime> {
   const lifetime = new AbortController();
@@ -191,10 +193,13 @@ export async function createLectureWorker({ queue, processor, commandHost, clock
   function stop(reason = new ShutdownError(), budgetMs = startup.limits.shutdown): Promise<void> {
     if (closing) return closing;
     const remaining = Math.max(0, Math.min(budgetMs, startup.limits.shutdown));
+    const deadline = performance.now() + remaining;
     watchdog = setTimeout(() => {
       void forceClose().catch(onError);
       process.exit(1);
     }, remaining);
+    // The fallback remains armed regardless of whether the owner observes this handoff.
+    void Promise.resolve().then(() => onStopDeadline?.(deadline)).catch(reportError);
     closing = (async () => {
       pausing = worker.pause(true);
       const reconciled = reconciliation?.stop();

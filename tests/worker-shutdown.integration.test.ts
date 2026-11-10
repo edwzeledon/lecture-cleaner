@@ -360,3 +360,22 @@ it('closes the service after a rejected intake loop and survives a transient err
   expect(existsSync(file('database-closed'))).toBe(true);
   expect(log).not.toMatch(/private-intake-failure|private-transient-event/);
 });
+
+it.each(['within', 'late'])('shares the first startup teardown deadline across both closes (%s)', async timing => {
+  await fs.writeFile(file('broker-fault'), 'startup-' + timing);
+  launch({LECTURE_TIMEOUT_SHUTDOWN_MS:'1000'});
+  await poll(() => child!.exitCode, 4000).toBe(1);
+  const times = JSON.parse(await fs.readFile(file('teardown-times'), 'utf8'));
+  console.info('Startup teardown timings (ms)', timing, times);
+  expect(times.workerClosed).toBeGreaterThanOrEqual(640);
+  expect(messages).not.toContain('worker-ready');
+  expect(messages.includes('worker-stopped')).toBe(timing === 'within');
+  if (timing === 'late') {
+    expect(times.producerClosed).toBeUndefined();
+    expect(times.exit).toBeGreaterThanOrEqual(980);
+    expect(times.exit).toBeLessThan(1250); // scheduling tolerance is below the 1400-ms producer release
+  } else {
+    expect(times.producerClosed).toBeGreaterThanOrEqual(790);
+    expect(times.exit).toBeLessThan(1000);
+  }
+});

@@ -42,10 +42,15 @@ async function main(): Promise<void> {
     // watchdog and guard parent-loss behavior remain independent of these promises.
     process.exit(1);
   }
+  function armWatchdog(until: number) {
+    if (until >= deadline) return;
+    deadline = until;
+    clearTimeout(watchdog);
+    watchdog = setTimeout(force, Math.max(0, Math.ceil(deadline - performance.now())));
+  }
   function shutdown(budgetMs = limit) {
     if (closing) return closing;
-    deadline = performance.now() + Math.max(0, Math.min(limit, budgetMs));
-    watchdog = setTimeout(force, Math.max(0, Math.ceil(deadline - performance.now())));
+    armWatchdog(performance.now() + Math.max(0, Math.min(limit, budgetMs)));
     const reason = new ShutdownError('Worker stopping.');
     startupStop.abort(reason);
     ready = false;
@@ -55,6 +60,7 @@ async function main(): Promise<void> {
       await commandHost.drain();
       await queue?.close();
       closeDatabase();
+      if (performance.now() >= deadline) force();
       await notify('worker-stopped');
       clearTimeout(watchdog);
       if (process.connected) process.disconnect();
@@ -85,6 +91,7 @@ async function main(): Promise<void> {
     const orchestrator = new ProcessingOrchestrator({ ...deps, commandHost });
     queue = createLectureQueue();
     creating = createLectureWorker({ queue, commandHost, autoStart: false, startupContext: context,
+      onStopDeadline: armWatchdog,
       onFatal() { process.exitCode = 1; void shutdown(); },
       processor: run => orchestrator.processRun(run) });
     runtime = await creating;
