@@ -1,0 +1,531 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { resolveLocalConfig, type LocalConfig } from '../lib/local/config';
+import { acquireLauncherLocks } from '../lib/local/resources';
+
+const roots: string[] = [];
+async function project() {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'launcher-test-')));
+  roots.push(root);
+  await fs.mkdir(path.join(root, 'public/outputs'), {recursive:true});
+  return root;
+}
+afterEach(async () => { vi.restoreAllMocks(); await Promise.all(roots.splice(0).map(root => fs.rm(root,{recursive:true,force:true}))); });
+describe('local configuration', () => {
+  it('resolves absolute shared paths and exactly default managed Redis', async () => {
+    const cwd = await project();
+    const config = resolveLocalConfig(cwd, {NODE_ENV:'test',REDIS_URL:'redis://localhost:6379/0', DB_PATH:'state/jobs.db'});
+    expect(config.dbPath).toBe(path.join(cwd,'state/jobs.db'));
+    expect(config.jobsDir).toBe(path.join(cwd,'data/jobs'));
+    expect(config.host).toBe('127.0.0.1'); expect(config.port).toBe(3000);
+    expect(config.managedRedis).toBe(true);
+    for (const url of ['redis://user:secret@localhost/0','redis://localhost/1','redis://localhost:6380','rediss://localhost','redis://remote']) {
+      expect(resolveLocalConfig(cwd,{NODE_ENV:'test',REDIS_URL:url}).managedRedis).toBe(false);
+    }
+  });
+  it('rejects invalid ports, Redis URLs and nested or external outputs', async () => {
+    const cwd = await project();
+    for (const port of ['', '0','65536','3.2','abc']) expect(() => resolveLocalConfig(cwd,{NODE_ENV:'test',PORT:port})).toThrow();
+    for (const url of ['https://localhost','redis://localhost/no','redis://localhost/0?foo=x']) expect(() => resolveLocalConfig(cwd,{NODE_ENV:'test',REDIS_URL:url})).toThrow();
+    for (const output of ['public/outputs/nested','elsewhere']) expect(() => resolveLocalConfig(cwd,{NODE_ENV:'test',OUTPUTS_DIR:output})).toThrow(/public\/outputs/);
+  });
+  it('canonicalizes symlink ancestors before comparing output roots', async () => {
+    const cwd = await project();
+    await fs.symlink(path.join(cwd,'public'),path.join(cwd,'alias'));
+    expect(resolveLocalConfig(cwd,{NODE_ENV:'test',OUTPUTS_DIR:'alias/outputs'}).outputsDir).toBe(path.join(cwd,'public/outputs'));
+    await fs.symlink(cwd,path.join(cwd,'public/outputs/escape'));
+    expect(() => resolveLocalConfig(cwd,{NODE_ENV:'test',OUTPUTS_DIR:'public/outputs/escape/public/outputs/nested'})).toThrow();
+  });
+});
+describe('launcher locks', () => {
+  it('refuses duplicate project and shared database owners and releases partial acquisition', async () => {
+    const cwd = await project(), other = await project();
+    const config = resolveLocalConfig(cwd,{NODE_ENV:'test',});
+    const locks = await acquireLauncherLocks(config);
+    await expect(acquireLauncherLocks(config)).rejects.toThrow(/lock/i);
+    await expect(acquireLauncherLocks(resolveLocalConfig(other,{NODE_ENV:'test',DB_PATH:config.dbPath}))).rejects.toThrow(/lock/i);
+    await locks.release();
+    const acquired = await acquireLauncherLocks(resolveLocalConfig(other,{NODE_ENV:'test',DB_PATH:config.dbPath}));
+    await acquired.release();
+  });
+  it('reclaims demonstrably dead PID metadata but refuses incomplete and uncertain owners', async () => {
+    const cwd = await project(), config = resolveLocalConfig(cwd,{NODE_ENV:'test',});
+    const lock = path.join(cwd,'.lecture-cleaner-local.lock');
+    await fs.mkdir(lock);
+    await expect(acquireLauncherLocks(config)).rejects.toThrow(/lock/i);
+    await fs.writeFile(path.join(lock,'owner-stale.json'),JSON.stringify({pid:2147483647,nonce:'stale'}));
+    const acquired = await acquireLauncherLocks(config); await acquired.release();
+    await fs.mkdir(lock);
+    await fs.writeFile(path.join(lock,'owner-live.json'),JSON.stringify({pid:process.pid,nonce:'live'}));
+    const kill = vi.spyOn(process,'kill').mockImplementation(() => {throw Object.assign(new Error(),{code:'EPERM'});});
+    await expect(acquireLauncherLocks(config)).rejects.toThrow(/lock/i);
+    kill.mockRestore();
+  });
+  it('simultaneous stale claimants never remove a new live nonce', async () => {
+    const cwd = await project(), config = resolveLocalConfig(cwd,{NODE_ENV:'test',});
+    const lock = path.join(cwd,'.lecture-cleaner-local.lock'); await fs.mkdir(lock);
+    await fs.writeFile(path.join(lock,'owner-stale.json'),JSON.stringify({pid:2147483647,nonce:'stale'}));
+    const results = await Promise.allSettled(Array.from({length:12},() => acquireLauncherLocks(config)));
+    const owners = results.filter((item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof acquireLauncherLocks>>> => item.status === 'fulfilled');
+    expect(owners).toHaveLength(1);
+    await expect(acquireLauncherLocks(config)).rejects.toThrow();
+    await owners[0].value.release();
+  });
+});
+
+import { EventEmitter } from 'node:events';
+import { createLocalLauncher, type LauncherDependencies, type LocalService } from '../lib/local/launcher';
+function deferred<T=void>() { let resolve!: (value:T)=>void; const promise = new Promise<T>(r=>{resolve=r;}); return {promise,resolve}; }
+class FakeService extends EventEmitter implements LocalService {
+  sent: Record<string,unknown>[] = []; stopped = false; forced = false;
+  done = deferred(); closed = this.done.promise;
+  send(message: Record<string,unknown>) {this.sent.push(message); if(message.type==='worker-stop') this.stop();}
+  stop() {this.stopped=true; this.done.resolve();}
+  async force() {this.forced=true;this.done.resolve();}
+}
+async function harness(options: {health?:boolean; preexisting?:boolean; neverClose?:boolean;blockPrerequisites?:boolean;spawnFailure?:boolean;startupMs?:number;shutdownMs?:number;webBridgeFactory?:LauncherDependencies['webBridge'];onStartupAbort?:()=>void}={}) {
+  const cwd = await project();
+  const config = resolveLocalConfig(cwd,{NODE_ENV:'test',GOOGLE_API_KEY:'private-key',LECTURE_TIMEOUT_STARTUP_MS:String(options.startupMs??100),LECTURE_TIMEOUT_SHUTDOWN_MS:String(options.shutdownMs??150)});
+  const spawned:Array<{kind:'web'|'worker';env:NodeJS.ProcessEnv}>=[];
+  const services: FakeService[] = [], output:string[] = [], started:string[]=[],stopped:string[]=[];
+  const release=vi.fn(async()=>{}), prerequisites=vi.fn(async(_config:LocalConfig,signal:AbortSignal)=>{if(options.onStartupAbort)signal.addEventListener('abort',options.onStartupAbort,{once:true});if(options.blockPrerequisites)await new Promise<void>(()=>{});}), init=vi.fn(async()=>{});
+  let healthy = options.health ?? true;
+  const deps: LauncherDependencies = {
+    webBridge:options.webBridgeFactory,
+    locks:async()=>({release}), prerequisites, bind:async()=>{}, initialize:init,
+    redis:async()=>({stop:async()=>{if(!options.preexisting)stopped.push('owned');}}),
+    start(_config,kind) {spawned.push({kind,env:_config.env});if(options.spawnFailure&&kind==='worker')throw new Error('Worker launch failed.');const child=new FakeService(); services.push(child); if(kind==='web')started.push('web');
+      if(options.neverClose) {child.stop=()=>{}; child.force=async()=>{child.forced=true;};}
+      return child;},
+    health:async()=>healthy,
+    diagnostic:(service,code)=>output.push(service+':'+code), url:url=>output.push(url),
+    recover:async()=>{}, commands:{drain:async()=>{},forceStop:async()=>{}},
+  };
+  const controller = new AbortController(); const launcher = createLocalLauncher(deps);
+  const run = launcher.run(config,controller.signal);
+  // Attach before externally inducing failures.
+  void run.catch(()=>{});
+  for(let tries=0;tries<30 && services.length<2;tries++) await new Promise(resolve=>setTimeout(resolve,1));
+  return {config,services,spawned,output,started,stopped,release,prerequisites,init,deps,launcher,controller,run,setHealthy:(value:boolean)=>{healthy=value;}};
+}
+describe('foreground launcher lifecycle',()=>{
+  it('gates URL and worker start on BOTH IPC and healthy HTTP',async()=>{
+    const h=await harness({health:false}); const worker=h.services[1];
+    worker.emit('message',{protocol:1,type:'worker-ready'});
+    await new Promise(resolve=>setTimeout(resolve,10));
+    const urlPrintedBeforeBothReady=h.output.some(line=>line.startsWith('http'));
+    expect(urlPrintedBeforeBothReady).toBe(false); expect(worker.sent).toEqual([]);
+    h.setHealthy(true);
+    for(let tries=0;tries<50&&!worker.sent.length;tries++) await new Promise(resolve=>setTimeout(resolve,2));
+    expect(worker.sent[0]).toMatchObject({protocol:1,type:'worker-start'});
+    expect(h.output.some(line=>line.startsWith('http'))).toBe(true);
+    h.controller.abort(); await h.run;
+    const stoppedContainerIds=h.stopped,ownedStartedContainerIds=['owned'];
+    expect(stoppedContainerIds).toEqual(ownedStartedContainerIds);expect(h.release).toHaveBeenCalledOnce();
+  });
+  it('does not infer readiness from output and rolls back at one startup deadline',async()=>{
+    const h=await harness(); h.services[1].emit('data',Buffer.from('ready; concurrency=1'));
+    await expect(h.run).rejects.toThrow(/startup/i);
+    expect(h.services.every(s=>s.stopped)).toBe(true); expect(h.output.some(x=>x.startsWith('http'))).toBe(false);
+  });
+  it('stops during startup without starting intake and preserves preexisting Redis',async()=>{
+    const h=await harness({preexisting:true});h.controller.abort();await h.run;
+    expect(h.services[1].sent.some(x=>x.type==='worker-start')).toBe(false);expect(h.stopped).toEqual([]);
+  });
+  it('treats unexpected child exit as failure and cleans the other child',async()=>{
+    const h=await harness();h.services[0].emit('exit',0);
+    let unexpectedExitCode=0;
+    try{await h.run;}catch{unexpectedExitCode=1;}
+    expect(unexpectedExitCode).not.toBe(0);expect(h.services[1].stopped).toBe(true);
+  });
+  it('bounds second-signal forced cleanup even when verification remains unknown',async()=>{
+    const h=await harness({neverClose:true});h.controller.abort();h.launcher.force();
+    await expect(h.run).rejects.toThrow(/forced|cleanup/i);
+    expect(h.services.every(s=>s.forced)).toBe(true);
+    expect(h.output).toContain('local:cleanup-uncertain');
+  });
+  it('rolls back a partially launched application',async()=>{
+    const h=await harness({spawnFailure:true});await expect(h.run).rejects.toThrow(/launch/i);
+    expect(h.services).toHaveLength(1);expect(h.services[0].stopped).toBe(true);expect(h.release).toHaveBeenCalledOnce();
+  });
+  it('arms the shutdown watchdog before waiting for a blocked startup acquisition',async()=>{
+    const h=await harness({blockPrerequisites:true});h.controller.abort();
+    const result=await Promise.race([h.run.then(()=> 'normal',()=> 'forced'),new Promise<string>(r=>setTimeout(()=>r('unbounded'),400))]);
+    expect(result).toBe('forced');expect(h.release).toHaveBeenCalledOnce();
+  });
+  it('suppresses unknown and split-secret service chunks, forwarding trusted codes only',async()=>{
+    const h=await harness();
+    for(const text of ['PRIVATE_CAN','ARY:credentials\n','{"code":"timeout","message":"PRIVATE_CANARY"}\n','x'.repeat(100000)])h.services[0].emit('data',Buffer.from(text));
+    h.controller.abort();await h.run;
+    expect(h.output.join(' ')).not.toMatch(/PRIVATE|credentials|CANARY/);
+    expect(h.output).toContain('web:timeout');expect(h.output.some(s=>s.includes('output-suppressed'))).toBe(true);
+  });
+});
+
+import { createNativeDependencies, createManagedRedis, checkLocalPrerequisites, healthReady, bindLocalPort } from '../lib/local/resources';
+import net from 'node:net';
+describe('native resource boundaries',()=>{
+  it('rejects missing Gemini configuration before running any executable',async()=>{
+    const cwd=await project(), config=resolveLocalConfig(cwd,{NODE_ENV:'test',}), command=vi.fn();
+    await expect(checkLocalPrerequisites(config,new AbortController().signal,command)).rejects.toThrow(/GOOGLE_API_KEY/);
+    expect(command).not.toHaveBeenCalled();
+  });
+  it('requires all local media prerequisites without a paid call',async()=>{
+    const cwd=await project(), config=resolveLocalConfig(cwd,{NODE_ENV:'test',GOOGLE_API_KEY:'present',PYTHON:'/configured/python'});
+    const calls:string[][]=[];
+    await checkLocalPrerequisites(config,new AbortController().signal,async(command,args)=>{calls.push([command,...args]);return '';});
+    expect(calls.map(c=>c[0])).toEqual(['ffmpeg','ffprobe','pdftoppm','pdfinfo','/configured/python']);
+    expect(calls[4].join(' ')).toContain('edge_tts');expect(calls[4].join(' ')).toContain('PIL');
+    expect(calls.join(' ')).not.toMatch(/libreoffice|http/);
+  });
+  it('treats degraded or missing service flags as unready',()=>{
+    const services={database:true,ffmpeg:true,poppler:true,edgeTts:true,gemini:true};
+    expect(healthReady({status:'healthy',services})).toBe(true);
+    expect(healthReady({status:'degraded',services})).toBe(false);
+    expect(healthReady({status:'healthy',services:{...services,gemini:false}})).toBe(false);
+  });
+  it('fails an occupied port without incrementing it',async()=>{
+    const server=net.createServer();await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+    const port=(server.address() as net.AddressInfo).port,cwd=await project();
+    try{await expect(bindLocalPort(resolveLocalConfig(cwd,{NODE_ENV:'test',PORT:String(port)}))).rejects.toThrow(/port|address/i);}
+    finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  });
+  it('starts and stops only its exact recorded Redis ID, preserving existing or replaced containers',async()=>{
+    const cwd=await project(), config=resolveLocalConfig(cwd,{NODE_ENV:'test',});
+    const calls:string[][]=[];let running=false,current='a'.repeat(64);
+    const command=async(_command:string,args:readonly string[])=>{
+      calls.push([...args]);
+      if(args.includes('ps'))return current+'\n';
+      if(args[0]==='inspect')return JSON.stringify([{Id:current,State:{Running:running}}]);
+      if(args[0]==='start')running=true;if(args[0]==='stop')running=false;return '';
+    };
+    const resource=createManagedRedis(config,command,async()=>{});
+    await resource.ready;await resource.stop(new AbortController().signal);
+    expect(calls.filter(c=>c[0]==='stop')).toEqual([['stop','--time','0','a'.repeat(64)]]);
+    expect(calls.join(' ')).not.toMatch(/down|-v|pkill|open|Docker.app/);
+    calls.length=0;running=true;
+    const preexisting=createManagedRedis(config,command,async()=>{});await preexisting.ready;await preexisting.stop(new AbortController().signal);
+    expect(calls.some(c=>c[0]==='start'||c[0]==='stop')).toBe(false);
+    calls.length=0;running=false;
+    const replaced=createManagedRedis(config,command,async()=>{});await replaced.ready;current='b'.repeat(64);
+    await expect(replaced.stop(new AbortController().signal)).rejects.toThrow(/identity/i);
+    expect(calls.some(c=>c[0]==='stop')).toBe(false);
+  });
+  it('waits for an actual Redis PING through transient startup failures',async()=>{
+    const cwd=await project(),config=resolveLocalConfig(cwd,{NODE_ENV:'test',REDIS_URL:'redis://remote/1'});let attempts=0;
+    const resource=createManagedRedis(config,async()=>'',async()=>{if(++attempts<3)throw new Error('Not ready.');});
+    await resource.ready;expect(attempts).toBe(3);await resource.stop(new AbortController().signal);
+  });
+  it('does not invoke Compose for external Redis',async()=>{
+    const cwd=await project(),config=resolveLocalConfig(cwd,{NODE_ENV:'test',REDIS_URL:'redis://remote/1'}),command=vi.fn(async()=>''),ping=vi.fn(async()=>{});
+    const resource=createManagedRedis(config,command,ping);await resource.ready;await resource.stop(new AbortController().signal);
+    expect(command).not.toHaveBeenCalled();expect(ping).toHaveBeenCalledOnce();
+  });
+});
+
+import { execFileSync, fork, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { guardBirth, recoverGuard } from '../lib/processing/process-group';
+import { startLocalService } from '../lib/local/resources';
+async function supervisorProject(){
+  const cwd=await project();await fs.mkdir(path.join(cwd,'scripts'));
+  await fs.symlink(path.resolve('scripts/local.ts'),path.join(cwd,'scripts/local.ts'));
+  await fs.mkdir(path.join(cwd,'node_modules/next/dist/bin'),{recursive:true});
+  const payload="const fs=require('node:fs');fs.writeFileSync('admitted',String(process.pid));setInterval(()=>{},1000);";
+  await fs.writeFile(path.join(cwd,'node_modules/next/dist/bin/next'),payload);
+  return cwd;
+}
+async function until(test:()=>Promise<boolean>,timeout=7000){const deadline=performance.now()+timeout;while(!await test()){if(performance.now()>deadline)throw new Error('Fixture observation timed out.');await new Promise(r=>setTimeout(r,20));}}
+describe('actual application supervisor safety',()=>{
+  it('runs plain Node bootstrap with no payload before admission and exits on unacknowledged parent loss',async()=>{
+    const cwd=await supervisorProject(),guardId=randomUUID();
+    const child=fork(path.join(cwd,'scripts/local.ts'),['--local-supervisor','web',guardId],{cwd,detached:true,execArgv:[],stdio:['ignore','ignore','ignore','ipc'],env:{...process.env,NODE_OPTIONS:'',LECTURE_GUARD_LAUNCH:guardId}});
+    const closed=new Promise<void>(resolve=>child.once('exit',()=>resolve()));
+    try{
+      await new Promise<void>((resolve,reject)=>{child.on('message',raw=>{if((raw as {type:string}).type==='guard-ready')resolve();});child.on('exit',()=>reject(new Error('Bootstrap exited before ready.')));});
+      await guardBirth(child.pid!,guardId);
+      const rows=execFileSync('/bin/ps',['-axo','pid=,ppid='],{encoding:'utf8'}).trim().split('\n').map(row=>row.trim().split(/\s+/).map(Number));
+      expect(rows.some(row=>row[1]===child.pid)).toBe(false); // no tsx/esbuild helper before admission
+      await expect(fs.access(path.join(cwd,'admitted'))).rejects.toThrow();
+      child.disconnect();await closed;
+      await expect(fs.access(path.join(cwd,'admitted'))).rejects.toThrow();
+    }finally{if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await closed;}}
+  });
+  it('authenticates inherited workload ownership after leader death and preserves unrelated processes',async()=>{
+    const cwd=await supervisorProject(),guardId=randomUUID();
+    const child=fork(path.join(cwd,'scripts/local.ts'),['--local-supervisor','web',guardId],{cwd,detached:true,execArgv:[],stdio:['ignore','ignore','ignore','ipc'],env:{...process.env,NODE_OPTIONS:'',LECTURE_GUARD_LAUNCH:guardId,PORT:'3000',HOST:'127.0.0.1'}});
+    const closed=new Promise<void>(resolve=>child.once('exit',()=>resolve()));
+    const unrelated=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
+    const unrelatedClosed=new Promise<void>(resolve=>unrelated.once('close',()=>resolve()));
+    let registered:Parameters<typeof recoverGuard>[0]|undefined;
+    try{
+      await new Promise<void>((resolve,reject)=>{child.on('message',raw=>{if((raw as {type:string}).type==='guard-ready')resolve();});child.on('exit',()=>reject(new Error('Bootstrap exited.')));});
+      const birth=await guardBirth(child.pid!,guardId);registered={guardId,pid:child.pid!,pgid:child.pid!,processStartToken:birth};
+      child.send({protocol:1,guardId,type:'guard-start',birth});
+      await until(async()=>fs.access(path.join(cwd,'admitted')).then(()=>true,()=>false));
+      child.kill('SIGKILL');await closed;
+      await recoverGuard(registered,{termGraceMs:0,onCleanupUncertain(){throw new Error('Fixture cleanup uncertain.');}});
+      let unrelatedProcessAlive=true;try{process.kill(unrelated.pid!,0);}catch{unrelatedProcessAlive=false;}
+      expect(unrelatedProcessAlive).toBe(true);
+    }finally{
+      if(registered)await recoverGuard(registered,{termGraceMs:0,onCleanupUncertain(){}});
+      else child.kill('SIGKILL');
+      await closed;unrelated.kill('SIGKILL');await unrelatedClosed;
+    }
+  });
+  it('native handle verifies and reaps forced application groups',async()=>{
+    const cwd=await supervisorProject(),config=resolveLocalConfig(cwd,{...process.env,NODE_ENV:'test',OUTPUTS_DIR:'public/outputs',DB_PATH:'state/test.db',JOBS_DATA_DIR:'data/jobs'});
+    const service=startLocalService(config,'web');service.on('error',()=>{});
+    try{await until(async()=>fs.access(path.join(cwd,'admitted')).then(()=>true,()=>false));await service.force();await service.closed;}
+    finally{await service.force();}
+  });
+});
+
+describe('launcher registered workload takeover',()=>{
+  for(const loss of ['worker','worker-and-guard','lost-notification'])it('retains registration and independently verifies '+loss,async()=>{
+    const h=await harness({startupMs:5000,shutdownMs:4000});
+    const marker=path.join(h.config.cwd,'payload'),guardId=randomUUID();
+    const guard=fork(path.resolve('scripts/process-guard.ts'),[guardId],{cwd:process.cwd(),detached:true,execArgv:[],stdio:['ignore','ignore','ignore','ipc'],env:{...process.env,NODE_OPTIONS:'',LECTURE_GUARD_LAUNCH:guardId}});
+    const reaped=new Promise<void>(resolve=>guard.once('exit',()=>resolve()));
+    let registered:Parameters<typeof recoverGuard>[0]|undefined;
+    const sizes:number[]=[];
+    h.deps.recover=async(registry,onCleanupUncertain)=>{sizes.push(registry.size);await registry.recoverAll({termGraceMs:0,onCleanupUncertain});expect(registry.size).toBe(0);};
+    try{
+      await new Promise<void>((resolve,reject)=>{guard.on('message',raw=>{if((raw as {type:string}).type==='guard-ready')resolve();});guard.on('exit',()=>reject(new Error('Guard bootstrap failed.')));});
+      const birth=await guardBirth(guard.pid!,guardId);registered={guardId,pid:guard.pid!,pgid:guard.pid!,processStartToken:birth};
+      h.services[1].emit('message',{protocol:1,type:'guard-register',guardId,identity:registered});
+      expect(h.services[1].sent.some(m=>m.type==='guard-registered'&&m.guardId===guardId)).toBe(true);
+      guard.send({protocol:1,type:'guard-start',guardId,birth,command:process.execPath,args:['-e',"require('node:fs').writeFileSync(process.argv[1],String(process.pid));process.on('SIGTERM',()=>{});setInterval(()=>{},1000);",marker],cwd:process.cwd(),env:process.env});
+      await until(async()=>fs.access(marker).then(()=>true,()=>false));
+      if(loss==='worker-and-guard'){guard.kill('SIGKILL');await reaped;}
+      else if(loss==='lost-notification'){await recoverGuard(registered,{termGraceMs:0,onCleanupUncertain(){throw new Error('Fixture recovery uncertain.');}});await reaped;}
+      else guard.disconnect();
+      h.services[1].emit('exit',1);
+      await expect(h.run).rejects.toThrow(/unexpected/i);
+      expect(sizes[0]).toBe(1);
+      expect(h.output).not.toContain('local:cleanup-uncertain');
+    }finally{
+      h.controller.abort();
+      if(registered)await recoverGuard(registered,{termGraceMs:0,onCleanupUncertain(){}});
+      else guard.kill('SIGKILL');
+      await reaped;
+    }
+  });
+});
+
+describe('actual worker supervisor IPC',()=>{
+  it('relays only constructed ready/start/registration/cleanup/stop fields',async()=>{
+    const cwd=await supervisorProject();
+    await fs.symlink(path.resolve('node_modules/tsx'),path.join(cwd,'node_modules/tsx'));
+    await fs.writeFile(path.join(cwd,'scripts/worker.ts'),[
+      "process.send({protocol:1,type:'worker-ready',secret:'PRIVATE_CANARY'});",
+      "process.on('message',m=>{if(m.type==='worker-start')process.send({protocol:1,type:'guard-register',guardId:'fixture',identity:{guardId:'fixture',pid:process.pid,pgid:process.pid,processStartToken:'1',secret:'PRIVATE_CANARY'}});",
+      "if(m.type==='guard-registered'){process.send({protocol:1,type:'workload-cleaned',guardId:'fixture',evidence:{guardId:'fixture',guard:'reaped',workload:'terminated',secret:'PRIVATE_CANARY'}});}",
+      "if(m.type==='worker-stop'){process.send({protocol:1,type:'worker-stopped'});process.disconnect();}});",
+    ].join('\n'));
+    const config=resolveLocalConfig(cwd,{...process.env,OUTPUTS_DIR:'public/outputs',DB_PATH:'test.db',JOBS_DATA_DIR:'jobs'});
+    const service=startLocalService(config,'worker'),messages:Record<string,unknown>[]=[];service.on('error',()=>{});
+    service.on('message',raw=>{const msg=raw as Record<string,unknown>;messages.push(msg);
+      if(msg.type==='worker-ready')service.send({protocol:1,type:'worker-start'});
+      if(msg.type==='guard-register')service.send({protocol:1,type:'guard-registered',guardId:'fixture'});
+      if(msg.type==='workload-cleaned')service.send({protocol:1,type:'worker-stop',budgetMs:2000});
+    });
+    try{
+      await until(async()=>messages.some(m=>m.type==='worker-stopped'));
+      await service.closed;
+      expect(messages.map(m=>m.type)).toEqual(['worker-ready','guard-register','workload-cleaned','worker-stopped']);
+      expect(JSON.stringify(messages)).not.toContain('PRIVATE_CANARY');
+    }finally{await service.force();}
+  });
+});
+
+describe('health request resource cleanup',()=>{
+  it('cancels an unhealthy response body and clears its deadline timer',async()=>{
+    const cwd=await project(),config=resolveLocalConfig(cwd,{NODE_ENV:'test'});
+    const cancel=vi.fn(async()=>{});
+    vi.stubGlobal('fetch',vi.fn(async()=>({ok:false,body:{cancel}})));
+    vi.useFakeTimers();
+    try{
+      expect(await createNativeDependencies().health(config,new AbortController().signal)).toBe(false);
+      expect(cancel).toHaveBeenCalledOnce();expect(vi.getTimerCount()).toBe(0);
+    }finally{vi.useRealTimers();vi.unstubAllGlobals();}
+  });
+});
+
+describe('launcher lifetime and nonce retirement',()=>{
+  it('has no total service lifetime deadline after readiness',async()=>{
+    const h=await harness({startupMs:100,shutdownMs:150});h.services[1].emit('message',{protocol:1,type:'worker-ready'});
+    await until(async()=>h.output.some(line=>line.startsWith('http')));
+    let ended=false;void h.run.then(()=>{ended=true;},()=>{ended=true;});
+    await new Promise(resolve=>setTimeout(resolve,140));expect(ended).toBe(false);
+    h.controller.abort();await h.run;
+  });
+  it('an old release racing new acquisitions never removes the new live nonce',async()=>{
+    const cwd=await project(),config=resolveLocalConfig(cwd,{NODE_ENV:'test'});
+    const first=await acquireLauncherLocks(config);await first.release();
+    const next=await acquireLauncherLocks(config);
+    const results=await Promise.allSettled([first.release(),...Array.from({length:6},()=>acquireLauncherLocks(config))]);
+    expect(results.filter(x=>x.status==='fulfilled')).toHaveLength(1);
+    await expect(acquireLauncherLocks(config)).rejects.toThrow(/lock/i);await next.release();
+  });
+});
+
+describe('forced shutdown diagnostics',()=>{
+  it('distinguishes verified forced takeover from unknown cleanup without claiming graceful recovery',async()=>{
+    const h=await harness();h.controller.abort();h.launcher.force();h.launcher.force();
+    await expect(h.run).rejects.toThrow(/forced/i);
+    expect(h.output.filter(line=>line==='local:forced-stop')).toHaveLength(1);
+    expect(h.output).not.toContain('local:cleanup-uncertain');
+  });
+  it('formats the forced diagnostic from static allowlisted fields',()=>{
+    const output=vi.spyOn(console,'error').mockImplementation(()=>{});
+    createNativeDependencies().diagnostic('local','forced-stop');
+    expect(JSON.parse(output.mock.calls[0][0] as string)).toEqual({service:'local',code:'forced-stop',message:'Forced shutdown; stalled recovery may be required.'});
+  });
+});
+
+import { createWebGuardBridge } from '../lib/local/web-bridge';
+import { createWebCommandTransport } from '../lib/local/web-transport';
+import { createLauncherCommandHost } from '../lib/processing/command-host';
+import { createOperationContext } from '../lib/processing/operation';
+import { runCommand } from '../lib/processing/subprocess';
+describe('ephemeral web guard ownership bridge',()=>{
+  it('authenticates registrations, acknowledges before admission and joins owned socket cleanup',async()=>{
+    const bridge=await createWebGuardBridge({onCleanupUncertain(){throw new Error('Unexpected uncertainty.');}});
+    const transport=createWebCommandTransport(bridge.descriptor),host=createLauncherCommandHost({transport});
+    const ctx=createOperationContext({commandHost:host,emit(){}});
+    try{
+      const result=await runCommand(process.execPath,['-e',"process.stdout.write('ok')"],ctx);
+      expect(result.stdout).toBe('ok');await until(async()=>bridge.size===0);
+      await host.drain();bridge.seal();await bridge.recover();await bridge.close();
+      await expect(fs.access(bridge.descriptor.socketPath)).rejects.toThrow();
+    }finally{await host.forceStop();await ctx.scope.close();bridge.seal();await bridge.recover();await bridge.close();}
+  });
+  it('fails closed on wrong authentication and never admits its payload',async()=>{
+    const cwd=await project(),marker=path.join(cwd,'must-not-start');
+    const bridge=await createWebGuardBridge({onCleanupUncertain(){}});
+    const transport=createWebCommandTransport({...bridge.descriptor,nonce:randomUUID()}),host=createLauncherCommandHost({transport});
+    const ctx=createOperationContext({commandHost:host,emit(){}});
+    try{
+      await expect(runCommand(process.execPath,['-e',"require('node:fs').writeFileSync(process.argv[1],'bad')",marker],ctx)).rejects.toThrow();
+      await expect(fs.access(marker)).rejects.toThrow();expect(bridge.size).toBe(0);
+    }finally{await host.forceStop();await ctx.scope.close();bridge.seal();await bridge.recover();await bridge.close();}
+  });
+  it('retains a lost cleaned notification until authenticated channel-loss takeover verifies absence',async()=>{
+    const bridge=await createWebGuardBridge({onCleanupUncertain(){throw new Error('Unexpected uncertainty.');}});
+    const transport=createWebCommandTransport(bridge.descriptor),send=transport.send.bind(transport);
+    transport.send=(message,callback)=>{if(message.type==='workload-cleaned'){callback(null);return;}send(message,callback);};
+    const host=createLauncherCommandHost({transport}),ctx=createOperationContext({commandHost:host,emit(){}});
+    try{
+      await runCommand(process.execPath,['-e','process.exit(0)'],ctx);
+      expect(bridge.size).toBe(1);await transport.close();await until(async()=>bridge.size===0);
+    }finally{await host.forceStop();await ctx.scope.close();bridge.seal();await bridge.recover();await bridge.close();}
+  });
+});
+
+import { WEB_BRIDGE_ENV, readWebBridgeDescriptor } from '../lib/local/web-transport';
+async function webOwnerFixture(descriptor:ReturnType<typeof readWebBridgeDescriptor>){
+  const root=await project(),fixture=path.join(root,'owner.ts');
+  const code=[
+    "import {channel} from 'node:diagnostics_channel';import fs from 'node:fs';",
+    "import {runCommand} from '"+path.resolve('lib/processing/subprocess')+"';",
+    "import {createOperationContext} from '"+path.resolve('lib/processing/operation')+"';",
+    "let guard;channel('child_process').subscribe(e=>{const c=e.process;c.once('spawn',()=>{if(c.spawnargs.some(a=>a.endsWith('/scripts/process-guard.ts'))){guard=c;fs.writeFileSync(process.argv[2]+'/guard',JSON.stringify({pid:c.pid,guardId:c.spawnargs.at(-1)}));}});});",
+    "process.on('message',m=>{if(m.type==='kill-guard')guard.kill('SIGKILL');});",
+    "const ctx=createOperationContext({emit(){}});",
+    "void runCommand(process.execPath,['-e',\"require('node:fs').writeFileSync(process.argv[1],String(process.pid));process.on('SIGTERM',()=>{});setInterval(()=>{},1000)\",process.argv[2]+'/payload'],ctx).catch(e=>fs.writeFileSync(process.argv[2]+'/settled',e.constructor.name+':'+e.message)).finally(()=>ctx.scope.close());",
+  ].join('\n');
+  await fs.writeFile(fixture,code);
+  const owner=fork(fixture,[root],{cwd:process.cwd(),execArgv:['--import','tsx'],stdio:['ignore','ignore','pipe','ipc'],env:{...process.env,[WEB_BRIDGE_ENV]:JSON.stringify(descriptor)}});
+  const reaped=new Promise<void>(resolve=>owner.once('exit',()=>resolve()));
+  let stderr='';owner.stderr!.on('data',chunk=>{if(stderr.length<4096)stderr+=chunk.toString();});
+  try{await until(async()=>{
+    if(owner.exitCode!==null||owner.signalCode!==null)throw new Error('Fixture early exit: '+(['SyntaxError','Cannot find module','TypeError'].find(category=>stderr.includes(category))??'unknown'));
+    if(await fs.access(path.join(root,'settled')).then(()=>true,()=>false))throw new Error('Fixture rejected: '+await fs.readFile(path.join(root,'settled'),'utf8'));
+    return fs.access(path.join(root,'payload')).then(()=>true,()=>false);
+  });}catch(error){owner.kill('SIGKILL');await reaped;throw error;}
+  const raw=JSON.parse(await fs.readFile(path.join(root,'guard'),'utf8')) as {pid:number;guardId:string};
+  const identity={...raw,pgid:raw.pid,processStartToken:await guardBirth(raw.pid,raw.guardId)};
+  return {root,owner,reaped,identity};
+}
+describe('web default-host process interruption',()=>{
+  for(const loss of ['owner','guard','bridge'])it('verifies real default-host workload cleanup after '+loss+' loss',async()=>{
+    const bridge=await createWebGuardBridge({onCleanupUncertain(){throw new Error('Unexpected web cleanup uncertainty.');}});
+    let fixture:Awaited<ReturnType<typeof webOwnerFixture>>|undefined;
+    try{
+      fixture=await webOwnerFixture(bridge.descriptor);
+      expect(bridge.size).toBe(1);
+      if(loss==='owner'){fixture.owner.kill('SIGKILL');await fixture.reaped;}
+      else if(loss==='guard')fixture.owner.send({type:'kill-guard'});
+      else{bridge.seal();await bridge.recover();}
+      await until(async()=>bridge.size===0);
+      if(loss!=='owner')await until(async()=>fs.access(path.join(fixture!.root,'settled')).then(()=>true,()=>false));
+      await recoverGuard(fixture.identity,{termGraceMs:0,onCleanupUncertain(){throw new Error('Unexpected independent uncertainty.');}});
+    }finally{
+      if(fixture){fixture.owner.kill('SIGKILL');await fixture.reaped;}bridge.seal();await bridge.recover();await bridge.close();
+      if(fixture)await recoverGuard(fixture.identity,{termGraceMs:0,onCleanupUncertain(){}});
+    }
+  });
+  it('rejects explicit invalid/unreachable descriptors without admitting a workload',async()=>{
+    expect(()=>readWebBridgeDescriptor('invalid')).toThrow(/descriptor/i);
+    const cwd=await project(),marker=path.join(cwd,'forbidden');
+    const transport=createWebCommandTransport({socketPath:path.join(cwd,'absent.sock'),nonce:randomUUID(),sessionId:randomUUID()});
+    const host=createLauncherCommandHost({transport}),ctx=createOperationContext({commandHost:host,emit(){}});
+    try{await expect(runCommand(process.execPath,['-e',"require('node:fs').writeFileSync(process.argv[1],'bad')",marker],ctx)).rejects.toThrow();await expect(fs.access(marker)).rejects.toThrow();}
+    finally{await host.forceStop();await ctx.scope.close();}
+    expect(resolveLocalConfig(cwd,{NODE_ENV:'test',[WEB_BRIDGE_ENV]:'inherited'}).env[WEB_BRIDGE_ENV]).toBeUndefined();
+  });
+});
+
+describe('launcher web bridge resource lifecycle',()=>{
+  it('passes its private descriptor only to web and closes the owned bridge on normal stop',async()=>{
+    let bridge:Awaited<ReturnType<typeof createWebGuardBridge>>|undefined;
+    const h=await harness({webBridgeFactory:async(_config,onCleanupUncertain)=>{bridge=await createWebGuardBridge({onCleanupUncertain});return bridge;}});
+    expect(h.spawned[0].env[WEB_BRIDGE_ENV]).toBe(JSON.stringify(bridge!.descriptor));
+    expect(h.spawned[1].env[WEB_BRIDGE_ENV]).toBeUndefined();
+    h.controller.abort();await h.run;await expect(fs.access(bridge!.descriptor.socketPath)).rejects.toThrow();
+  });
+  it('rolls back its bridge when application startup is only partial',async()=>{
+    let bridge:Awaited<ReturnType<typeof createWebGuardBridge>>|undefined;
+    const h=await harness({spawnFailure:true,webBridgeFactory:async(_config,onCleanupUncertain)=>{bridge=await createWebGuardBridge({onCleanupUncertain});return bridge;}});
+    await expect(h.run).rejects.toThrow(/launch/i);await expect(fs.access(bridge!.descriptor.socketPath)).rejects.toThrow();
+  });
+  it('keeps the original watchdog armed when web recovery rejects without evidence',async()=>{
+    const recover=vi.fn(async()=>{throw new Error('Observer failed.');}),close=vi.fn(async()=>{});
+    const h=await harness({webBridgeFactory:async()=>({descriptor:{socketPath:'/private/tmp/fake.sock',sessionId:'session',nonce:'nonce'},seal(){},recover,close})});
+    const at=performance.now();h.controller.abort();
+    await expect(h.run).rejects.toThrow(/forced/i);
+    expect(performance.now()-at).toBeGreaterThanOrEqual(100);
+    expect(h.output).toContain('local:cleanup-uncertain');expect(close).toHaveBeenCalled();
+  });
+});
+
+import { guardFrame } from '../lib/local/web-transport';
+describe('web bridge control framing privacy',()=>{
+  it('constructs only trusted identity fields and rejects oversized split frames without echo',async()=>{
+    const frame=guardFrame({protocol:1,type:'guard-register',guardId:'safe',identity:{guardId:'safe',pid:42,pgid:42,processStartToken:'1',secret:'PRIVATE_CANARY'},secret:'PRIVATE_CANARY'});
+    expect(JSON.stringify(frame)).not.toContain('PRIVATE_CANARY');
+    const output=vi.spyOn(console,'error').mockImplementation(()=>{}),bridge=await createWebGuardBridge({onCleanupUncertain(){}});
+    const socket=net.createConnection(bridge.descriptor.socketPath),closed=new Promise<void>(resolve=>socket.once('close',()=>resolve()));
+    const connected=new Promise<void>((resolve,reject)=>{socket.once('connect',resolve);socket.once('error',reject);});void connected.catch(()=>{});
+    socket.on('error',()=>{});socket.once('end',()=>socket.destroy());
+    try{
+      const directory=await fs.stat(path.dirname(bridge.descriptor.socketPath)),entry=await fs.stat(bridge.descriptor.socketPath);
+      expect(directory.mode&0o777).toBe(0o700);expect(entry.mode&0o777).toBe(0o600);
+      await connected;
+      const authenticated=new Promise<void>(resolve=>socket.once('data',()=>resolve()));
+      socket.write(JSON.stringify({protocol:1,type:'web-auth',nonce:bridge.descriptor.nonce,sessionId:bridge.descriptor.sessionId})+'\n');
+      await authenticated;
+      socket.write('PRIVATE_CAN');socket.write('ARY'+ 'x'.repeat(20000));await closed;
+      expect(bridge.size).toBe(0);expect(JSON.stringify(output.mock.calls)).not.toContain('PRIVATE_CANARY');
+    }finally{socket.destroy();await closed;bridge.seal();await bridge.recover();await bridge.close();}
+  });
+});
+
+it('arms the first-stop watchdog before dispatching startup cancellation observers',async()=>{
+  const timers=vi.spyOn(globalThis,'setTimeout');let armedAtAbort=false;
+  const h=await harness({blockPrerequisites:true,onStartupAbort(){armedAtAbort=timers.mock.calls.some(call=>typeof call[1]==='number'&&call[1]>100&&call[1]<=150);}});
+  h.controller.abort();await expect(h.run).rejects.toThrow(/forced/i);expect(armedAtAbort).toBe(true);
+});

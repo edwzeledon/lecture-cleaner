@@ -215,25 +215,43 @@ export function createGuardRegistry() {
 }
 
 
+/** Internal control transport. The default owns no process-wide IPC lifetime. */
+export interface LauncherCommandTransport {
+  readonly connected: boolean;
+  send(message: Record<string, unknown>, callback: (error: Error | null) => void): void;
+  on(event: 'message' | 'disconnect', callback: (raw: unknown) => void): void;
+  off(event: 'message' | 'disconnect', callback: (raw: unknown) => void): void;
+  close?(): Promise<void>;
+}
+
 /** Used only by launcher-controlled workers; standalone workers need no parent IPC. */
-export function createLauncherCommandHost(options: Pick<CommandHostOptions,'onCleanupUncertain'> = {}): CommandHost {
+export function createLauncherCommandHost(options: Pick<CommandHostOptions,'onCleanupUncertain'> & {transport?: LauncherCommandTransport} = {}): CommandHost {
+  const transport: LauncherCommandTransport = options.transport ?? {
+    get connected() { return !!process.connected && !!process.send; },
+    send(message, callback) {
+      if (!process.connected || !process.send) { callback(new GuardFailureError('Launcher disconnected.')); return; }
+      process.send(message, undefined, undefined, callback);
+    },
+    on(event, callback) { process.on(event, callback); },
+    off(event, callback) { process.off(event, callback); },
+  };
   const pending = new Map<string, { resolve: () => void; reject: () => void }>();
   const { host, disconnect } = managedHost({
     ...options,
     registerGuard(identity) {
       return new Promise<void>((resolve, reject) => {
-        if (!process.connected || !process.send) { reject(new GuardFailureError('Launcher disconnected.')); return; }
+        if (!transport.connected) { reject(new GuardFailureError('Launcher disconnected.')); return; }
         const fail = () => reject(new GuardFailureError('Guard registration lost.'));
         pending.set(identity.guardId, {resolve, reject:fail});
-        process.send({protocol:1, type:'guard-register', guardId:identity.guardId, identity}, undefined, undefined,
+        transport.send({protocol:1, type:'guard-register', guardId:identity.guardId, identity},
           error => { if (error) fail(); });
       });
     },
     onWorkloadCleaned(identity, evidence) {
       pending.get(identity.guardId)?.reject();
       pending.delete(identity.guardId);
-      if (process.connected && process.send) {
-        process.send({protocol:1, type:'workload-cleaned', guardId:identity.guardId, evidence}, undefined, undefined, () => {});
+      if (transport.connected) {
+        transport.send({protocol:1, type:'workload-cleaned', guardId:identity.guardId, evidence}, () => {});
       }
     },
   });
@@ -242,20 +260,21 @@ export function createLauncherCommandHost(options: Pick<CommandHostOptions,'onCl
     if (msg?.protocol !== 1 || msg.type !== 'guard-registered' || typeof msg.guardId !== 'string') return;
     pending.get(msg.guardId)?.resolve(); pending.delete(msg.guardId);
   }
-  function detach() {
-    process.off('message', acknowledge);
-    process.off('disconnect', disconnected);
+  async function detach() {
+    transport.off('message', acknowledge);
+    transport.off('disconnect', disconnected);
+    await transport.close?.();
   }
   function disconnected() {
     for (const entry of pending.values()) entry.reject();
     pending.clear(); void disconnect().then(detach);
   }
-  process.on('message', acknowledge);
-  process.once('disconnect', disconnected);
-  if (!process.connected) disconnected();
+  transport.on('message', acknowledge);
+  transport.on('disconnect', disconnected);
+  if (!transport.connected) disconnected();
   return {
     run: host.run,
-    async drain() { await host.drain(); detach(); },
-    async forceStop() { await host.forceStop(); detach(); },
+    async drain() { await host.drain(); await detach(); },
+    async forceStop() { await host.forceStop(); await detach(); },
   };
 }

@@ -10,6 +10,8 @@ import { createLectureWorker, type WorkerRuntime } from '../lib/queue/worker';
 
 async function main(): Promise<void> {
   loadEnvConfig(process.cwd(), true);
+  // A worker owns its original process IPC registration channel, never a web descriptor.
+  delete process.env.LECTURE_LOCAL_WEB_BRIDGE;
   const controlled = process.env.LECTURE_WORKER_START_PAUSED === '1';
   const adapter = process.env.LECTURE_TEST_ADAPTER;
   if (adapter !== undefined && (process.env.NODE_ENV !== 'test' || adapter !== 'frozen')) {

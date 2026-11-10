@@ -46,9 +46,9 @@ The app ships in light and dark modes (preview [dark mode](docs/screenshots/uplo
 
 ## Prerequisites
 
-- **Node.js 18+**
-- **ffmpeg** — video/audio composition
-- **poppler** (`pdftoppm`) — slide PDF rendering
+- **Node.js 22** (tested with 22.13.1)
+- **ffmpeg and ffprobe** — video/audio composition and validation
+- **Poppler** (`pdftoppm` and `pdfinfo`) — slide PDF rendering and inspection
 - **python3** with `pip3 install edge-tts pillow` — narration synthesis and
   generated-slide rendering
 - A **`GOOGLE_API_KEY`** (Gemini) in `.env.local` — required for script
@@ -64,12 +64,82 @@ troubleshooting.
 
 ```bash
 npm install
-npm run dev
+cp .env.example .env.local
+# Set GOOGLE_API_KEY in .env.local.
+npm run local
 ```
 
 Open [http://localhost:3000](http://localhost:3000), upload a slide deck
 (transcript and notes optional), and watch the job progress through the
 pipeline stages to a finished video.
+
+## Foreground local services
+
+`npm run local` loads development environment settings, checks local prerequisites,
+initializes SQLite, and starts Next dev plus a worker in this terminal. It prints
+its URL only after the paused worker reports ready and `/api/health` reports every
+required service healthy. A missing Gemini key fails locally without a paid API
+request. LibreOffice is needed only for PPTX inputs; PDF users do not need it.
+
+The launcher defaults to `HOST=127.0.0.1` and `PORT=3000`. `HOST` supports loopback
+addresses only; `PORT` must be an integer from 1 to 65535. An occupied port fails
+startup; it never selects another port. `DB_PATH` and `JOBS_DATA_DIR` may override
+storage paths. Both children receive the same absolute resolved paths. Local
+static serving requires `OUTPUTS_DIR` to equal this project's canonical
+`public/outputs` root, including through symlink parents; nested and external
+output overrides are rejected. The separate worker command still supports its
+existing configurable output root.
+
+Default unauthenticated `redis://127.0.0.1:6379/0` (also `localhost`) uses only the
+project's Compose Redis service. Install Docker with Compose and start its daemon
+before invoking the launcher; the launcher never starts Docker or installs
+software. It preserves a running preexisting container. For a container it starts,
+it records the ID before starting and stops only that same ID on exit. Containers
+and Redis volumes are never removed. Every other Redis host, port, database,
+credential or TLS configuration is external: the launcher checks an actual Redis
+PING and preserves the service. A port conflict requires operator action.
+
+Startup has one 120-second budget. The first Ctrl-C or SIGTERM stops worker intake,
+requests bounded worker cleanup, and shuts down Next and any owned Redis within
+one shared 30-second budget. The second signal or hard bound forces owned
+application groups and registered worker and web subprocess groups and exits nonzero.
+Unknown process ownership is never grounds to signal an unrelated process or to
+claim successful cleanup. These budgets can be changed with
+`LECTURE_TIMEOUT_STARTUP_MS` and `LECTURE_TIMEOUT_SHUTDOWN_MS`; operation overrides
+use `LECTURE_TIMEOUT_<OPERATION>_MS` with hyphens replaced by underscores. There is
+no total service or lecture lifetime deadline. Duplicate launchers for one
+project or SQLite path are refused using PID/nonce locks. Incomplete or uncertain
+lock owners require inspection rather than automatic removal.
+
+Normal stop preserves generation, selections, retry count and queue attempts,
+with `Stopped; waiting for restart`. Restart resumes interrupted work; terminal
+failures still need manual retry in the app. Stop affects this invocation, so
+another worker may resume it immediately. A supported deployment processes one
+lecture at a time with sequential scenes. All workers must share the same SQLite,
+storage, Redis database, queue prefix and `lectures` queue. Different Redis
+configurations sharing SQLite are unsupported. Queue attempts remain three and
+stalled recovery retains its existing two-stall budget. Forced cleanup or
+indeterminate SQLite shutdown may require stalled recovery and consume that
+budget; they do not carry the normal-stop no-attempt guarantee.
+
+The launcher also records guarded work started by web health checks and upload
+preparation through an authenticated private local socket. It closes admission on
+stop and independently verifies these groups before an orderly result. The socket
+exists only for this invocation.
+
+Service output is suppressed unless it contains an allowlisted diagnostic code;
+only safe reconstructed fields and a bounded suppression count are printed.
+Readiness never relies on logs. Separate `npm run dev`, `npm run worker`, and
+`docker compose up -d redis` remain available for manual service management.
+
+Phase 1 recovers process interruption when files survive. Sudden power loss is
+best-effort, with no fsync durability guarantee. Process-group inspection assumes
+supported foreground tools do not escape their session or strip ownership
+witnesses. If all supervisors disappear, or cleanup cannot be verified at the
+hard bound, recovery is forced/unverified. The stalled policy is a delivery
+fallback, not proof that old OS workloads stopped or that a later launch cannot
+overlap them. There is no durable process registry, installation-wide pause,
+automatic restart loop or Phase 2 durability implementation.
 
 ## Learn more
 

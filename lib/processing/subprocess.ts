@@ -1,12 +1,15 @@
 import { StringDecoder } from 'node:string_decoder';
-import { createCommandHost } from './command-host';
+import { createCommandHost, createLauncherCommandHost } from './command-host';
+import { createWebCommandTransport, readWebBridgeDescriptor, WEB_BRIDGE_ENV } from '../local/web-transport';
 import type { CommandHost, CommandOptions, CommandResult } from './command-types';
 import { OutputLimitError } from './errors';
 import type { OperationContext } from './operation';
 
 let defaultHost: CommandHost | undefined;
 export function runCommand(command: string, args: readonly string[], ctx: OperationContext, options?: CommandOptions) {
-  return (ctx.commandHost ?? (defaultHost ??= createCommandHost())).run(command, args, ctx, options);
+  return (ctx.commandHost ?? (defaultHost ??= process.env[WEB_BRIDGE_ENV] !== undefined
+    ? createLauncherCommandHost({transport:createWebCommandTransport(readWebBridgeDescriptor(process.env[WEB_BRIDGE_ENV]!))})
+    : createCommandHost())).run(command, args, ctx, options);
 }
 
 function limit(value: number) {
