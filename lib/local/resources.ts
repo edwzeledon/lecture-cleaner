@@ -115,7 +115,7 @@ export function createManagedRedis(config:LocalConfig,command:Command,ping:()=>P
     }
   })();
   void ready.catch(()=>{});
-  return {ready,async stop(signal:AbortSignal,budgetMs=5000){
+  return {get ownsContainer(){return owned!==undefined;},ready,async stop(signal:AbortSignal,budgetMs=5000){
     const stopAt=performance.now()+Math.max(0,budgetMs);
     await ready.catch(()=>{});
     if(!owned)return;
@@ -227,7 +227,7 @@ export function createNativeDependencies():LauncherDependencies {
       try{const db=initializeDatabase();db.close();}finally{if(previous===undefined)delete process.env.DB_PATH;else process.env.DB_PATH=previous;}},
     async redis(value,signal){
       const resource=createManagedRedis(value,(exe,args,other)=>execute(exe,args,other??signal,other?cleanupHost:host),()=>ping(signal),signal);
-      return {ready:resource.ready,async stop(stopSignal:AbortSignal,budgetMs?:number){try{await resource.stop(stopSignal,budgetMs);}finally{await cleanupHost.drain();}}};
+      return {get ownsContainer(){return resource.ownsContainer;},ready:resource.ready,async stop(stopSignal:AbortSignal,budgetMs?:number){try{await resource.stop(stopSignal,budgetMs);}finally{await cleanupHost.drain();}}};
     },
     start:startLocalService,
     async health(value,signal,budgetMs=value.limits.startup){

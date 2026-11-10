@@ -101,8 +101,9 @@ PING and preserves the service. A port conflict requires operator action.
 
 Startup has one 120-second budget. The first Ctrl-C or SIGTERM stops worker intake,
 requests bounded worker cleanup, and shuts down Next and any owned Redis within
-one shared 30-second budget. Up to five seconds of that budget are reserved for
-owned Redis identity checks, bounded graceful stop and verification. The second signal or hard bound forces owned
+one shared 30-second budget. When this invocation owns a Redis container, up to
+five seconds of that budget are reserved for its identity checks, bounded graceful
+stop and verification. The second signal or hard bound forces owned
 application groups and registered worker and web subprocess groups and exits nonzero.
 Unknown process ownership is never grounds to signal an unrelated process or to
 claim successful cleanup. These budgets can be changed with

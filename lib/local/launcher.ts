@@ -18,7 +18,7 @@ export interface LauncherDependencies {
   locks(config:LocalConfig):Promise<{release():Promise<void>}>;
   prerequisites(config:LocalConfig,signal:AbortSignal):Promise<void>;
   bind(config:LocalConfig):Promise<void>;initialize(config:LocalConfig):Promise<void>;
-  redis(config:LocalConfig,signal:AbortSignal):Promise<{ready?:Promise<void>;stop(signal:AbortSignal,budgetMs?:number):Promise<void>}>;
+  redis(config:LocalConfig,signal:AbortSignal):Promise<{readonly ownsContainer:boolean;ready?:Promise<void>;stop(signal:AbortSignal,budgetMs?:number):Promise<void>}>;
   start(config:LocalConfig,kind:'web'|'worker'):LocalService;
   health(config:LocalConfig,signal:AbortSignal,budgetMs?:number):Promise<boolean>;
   diagnostic(service:'web'|'worker'|'local',code:string):void;url(url:string):void;
@@ -43,7 +43,8 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
     const deps=injected??createNativeDependencies(),registry=createGuardRegistry(),records=new Map<string,GuardIdentity>();
     const startupStop=new AbortController(),hardStop=new AbortController();
     const startupAt=performance.now()+config.limits.startup;
-    const reserveMs=Math.min(5000,Math.max(1,Math.floor(config.limits.shutdown/4)));
+    const ownedRedisReserveMs=Math.min(5000,Math.max(1,Math.floor(config.limits.shutdown/4)));
+    let reserveMs=0;
     const services:Array<{kind:'web'|'worker';child:LocalService}>=[];
     let shutting=false,finished=false,forced=false,failed:Error|undefined,shutdownAt=Infinity;
     let workerReady=false,workerAcknowledged=false,suppressed=0,uncertaintyReported=false;
@@ -75,9 +76,10 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
         forceApplications();hardStop.abort();void webBridge?.close().catch(uncertain);uncertain();
         hardReject(new LocalLauncherError('forced-stop'));
       },Math.max(0,Math.ceil(shutdownAt-performance.now())));
-      // Reserve part of this same deadline for container identity, graceful stop,
-      // verification and locks, even if application termination stays unknown.
-      reserveTimer=setTimeout(()=>{void stopRedis().catch(uncertain);},Math.max(0,Math.ceil(shutdownAt-reserveMs-performance.now())));
+      // Only an actually owned container needs a Redis cleanup reservation.
+      // Managed configuration alone also includes preserved preexisting Redis.
+      reserveMs=redis?.ownsContainer?ownedRedisReserveMs:0;
+      if(reserveMs>0)reserveTimer=setTimeout(()=>{void stopRedis().catch(uncertain);},Math.max(0,Math.ceil(shutdownAt-reserveMs-performance.now())));
       clearTimeout(startupTimer);startupStop.abort(new Error('Local shutdown requested.'));stopResolve();webBridge?.seal();
       for(const {kind,child} of services){
         if(kind==='worker')child.send({protocol:1,type:'worker-stop',budgetMs:Math.max(0,remaining()-reserveMs)});else child.stop();

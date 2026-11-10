@@ -86,9 +86,9 @@ class FakeService extends EventEmitter implements LocalService {
   stop() {this.stopped=true; this.done.resolve();}
   async force() {this.forced=true;this.done.resolve();}
 }
-async function harness(options: {health?:boolean; preexisting?:boolean; neverClose?:boolean;blockPrerequisites?:boolean;spawnFailure?:boolean;startupMs?:number;shutdownMs?:number;webBridgeFactory?:LauncherDependencies['webBridge'];onStartupAbort?:()=>void;release?:()=>Promise<void>;locks?:LauncherDependencies['locks'];redisStop?:(signal:AbortSignal,budgetMs?:number)=>Promise<void>;healthProbe?:LauncherDependencies['health']}={}) {
+async function harness(options: {health?:boolean; preexisting?:boolean; neverClose?:boolean;blockPrerequisites?:boolean;spawnFailure?:boolean;startupMs?:number;shutdownMs?:number;webBridgeFactory?:LauncherDependencies['webBridge'];onStartupAbort?:()=>void;release?:()=>Promise<void>;locks?:LauncherDependencies['locks'];redisStop?:(signal:AbortSignal,budgetMs?:number)=>Promise<void>;healthProbe?:LauncherDependencies['health'];redisUrl?:string}={}) {
   const cwd = await project();
-  const config = resolveLocalConfig(cwd,{NODE_ENV:'test',GOOGLE_API_KEY:'private-key',LECTURE_TIMEOUT_STARTUP_MS:String(options.startupMs??100),LECTURE_TIMEOUT_SHUTDOWN_MS:String(options.shutdownMs??150)});
+  const config = resolveLocalConfig(cwd,{NODE_ENV:'test',GOOGLE_API_KEY:'private-key',...(options.redisUrl?{REDIS_URL:options.redisUrl}:{}),LECTURE_TIMEOUT_STARTUP_MS:String(options.startupMs??100),LECTURE_TIMEOUT_SHUTDOWN_MS:String(options.shutdownMs??150)});
   const spawned:Array<{kind:'web'|'worker';env:NodeJS.ProcessEnv}>=[];
   const services: FakeService[] = [], output:string[] = [], started:string[]=[],stopped:string[]=[];
   const release=vi.fn(options.release??(async()=>{})), prerequisites=vi.fn(async(_config:LocalConfig,signal:AbortSignal)=>{if(options.onStartupAbort)signal.addEventListener('abort',options.onStartupAbort,{once:true});if(options.blockPrerequisites)await new Promise<void>(()=>{});}), init=vi.fn(async()=>{});
@@ -96,7 +96,7 @@ async function harness(options: {health?:boolean; preexisting?:boolean; neverClo
   const deps: LauncherDependencies = {
     webBridge:options.webBridgeFactory,
     locks:options.locks??(async()=>({release})), prerequisites, bind:async()=>{}, initialize:init,
-    redis:async()=>({stop:async(signal,budgetMs)=>{await options.redisStop?.(signal,budgetMs);if(!options.preexisting)stopped.push('owned');}}),
+    redis:async(value)=>({ownsContainer:value.managedRedis&&!options.preexisting,stop:async(signal,budgetMs)=>{await options.redisStop?.(signal,budgetMs);if(value.managedRedis&&!options.preexisting)stopped.push('owned');}}),
     start(_config,kind) {spawned.push({kind,env:_config.env});if(options.spawnFailure&&kind==='worker')throw new Error('Worker launch failed.');const child=new FakeService(); services.push(child); if(kind==='web')started.push('web');
       if(options.neverClose) {child.stop=()=>{}; child.force=async()=>{child.forced=true;};}
       return child;},
@@ -676,7 +676,7 @@ it('allows a known lock release to finish inside the original budget after the R
   const h=await harness({shutdownMs:600,release:()=>new Promise<void>(resolve=>setTimeout(resolve,480))});h.controller.abort();await expect(h.run).resolves.toBeUndefined();
 });
 it('allows a delayed lock acquisition to be released inside the original budget without admitting work',async()=>{
-  const acquisition=deferred<{release():Promise<void>}>(),release=vi.fn(async()=>{}),h=await harness({shutdownMs:600,locks:()=>acquisition.promise});
+  const acquisition=deferred<{release():Promise<void>}>(),release=vi.fn(async()=>{}),h=await harness({startupMs:1000,shutdownMs:600,locks:()=>acquisition.promise});
   h.controller.abort();const timer=setTimeout(()=>acquisition.resolve({release}),480);
   try{await expect(h.run).resolves.toBeUndefined();expect(release).toHaveBeenCalledOnce();expect(h.services).toHaveLength(0);}finally{clearTimeout(timer);acquisition.resolve({release});}
 });
@@ -684,4 +684,35 @@ it('allows a delayed lock acquisition to be released inside the original budget 
 it('rejects cleanup that passes the shutdown clock before its watchdog callback can run',async()=>{
   const h=await harness({shutdownMs:60,release:async()=>{const deadline=performance.now()+100;while(performance.now()<deadline){/* delayed filesystem callback fixture */}}});
   h.controller.abort();await expect(h.run).rejects.toThrow(/forced/i);
+});
+
+import Redis from 'ioredis';
+describe('Task9 fix round 2 Redis ownership budget',()=>{
+  for(const mode of ['external','preexisting'])it('preserves the full worker drain budget for '+mode+' Redis',async()=>{
+    const h=await harness({shutdownMs:400,startupMs:1000,preexisting:mode==='preexisting',redisUrl:mode==='external'?'redis://127.0.0.1:6380/0':undefined});
+    expect(h.config.managedRedis).toBe(mode==='preexisting');
+    const worker=h.services[1],budgets:number[]=[];let watchdog:ReturnType<typeof setTimeout>|undefined,draining:ReturnType<typeof setTimeout>|undefined;
+    worker.send=message=>{
+      worker.sent.push(message);if(message.type!=='worker-stop'||budgets.length)return;
+      const budget=Number(message.budgetMs);budgets.push(budget);
+      const finish=(clean:boolean)=>{clearTimeout(watchdog);clearTimeout(draining);if(clean)worker.emit('message',{protocol:1,type:'worker-stopped'});worker.completionResult.resolve({admitted:true,code:clean?0:1,signaled:false,spawnError:false});worker.stop();};
+      watchdog=setTimeout(()=>finish(false),budget);draining=setTimeout(()=>finish(true),345);
+    };
+    try{h.controller.abort();await expect(h.run).resolves.toBeUndefined();expect(budgets[0]).toBeGreaterThan(345);expect(budgets[0]).toBeLessThanOrEqual(400);expect(h.stopped).toEqual([]);}
+    finally{clearTimeout(watchdog);clearTimeout(draining);h.controller.abort();}
+  });
+  it('forwards live native ownership rather than snapshotting managed configuration',async()=>{
+    const id='d'.repeat(64);let running=false;
+    vi.spyOn(commandHosts,'createCommandHost').mockImplementation(()=>({
+      async run(_command,args){let stdout='';if(args.includes('ps'))stdout=id;else if(args[0]==='inspect')stdout=JSON.stringify([{Id:id,State:{Running:running}}]);else if(args[0]==='start')running=true;else if(args[0]==='stop')running=false;return {stdout,stderr:'',stderrTruncated:false};},
+      drain:async()=>{},forceStop:async()=>{},
+    }));
+    vi.spyOn(Redis.prototype,'connect').mockResolvedValue(undefined);vi.spyOn(Redis.prototype,'ping').mockImplementation(async()=> 'PONG');vi.spyOn(Redis.prototype,'disconnect').mockImplementation(()=>{});
+    const config=resolveLocalConfig(await project(),{NODE_ENV:'test'}),deps=createNativeDependencies(),locks=await deps.locks(config),signal=new AbortController().signal;
+    try{
+      const owned=await deps.redis(config,signal);expect(owned.ownsContainer).toBe(false);await owned.ready;expect(owned.ownsContainer).toBe(true);
+      await owned.stop(signal,5000);expect(owned.ownsContainer).toBe(false);
+      running=true;const preexisting=await deps.redis(config,signal);await preexisting.ready;expect(preexisting.ownsContainer).toBe(false);await preexisting.stop(signal,5000);expect(running).toBe(true);
+    }finally{await locks.release();}
+  });
 });
