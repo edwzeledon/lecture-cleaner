@@ -10,6 +10,7 @@ import { createLectureQueue } from '../lib/queue/queue';
 import { enqueueDispatch, queueJobId } from '../lib/queue/dispatch';
 import { ProcessingOrchestrator } from '../lib/processing/orchestrator';
 import { claimRun, safeRun, closeDatabase, getJob, markInputsReady, type Dispatch } from '../lib/db';
+import { cleanupWorkerFixture } from './helpers/worker-fixture-cleanup';
 import type { GuardIdentity, WorkloadCleanupEvidence } from '../lib/processing/command-types';
 
 const container = 'lc-stop-' + randomUUID();
@@ -54,27 +55,9 @@ exec "$FIXTURE_PYTHON" "$@"
 `, { mode: 0o755 });
 });
 afterEach(async () => {
-  const failures:unknown[]=[];
-  const attempt=async(fn:()=>unknown|Promise<unknown>)=>{try{await fn();}catch(error){failures.push(error);}};
-  await attempt(()=>fs.rm(file('hold-scan'), { force: true }));
-  await attempt(async()=>{
-    if (child && child.exitCode === null && child.signalCode === null) {
-      const exit = new Promise(resolve => child!.once('exit', resolve));child.kill('SIGKILL');await exit;
-    }
-  });
-  const unresolved:GuardIdentity[]=[];
-  for (const identity of guards.values()) {
-    try {
-      execFileSync(process.execPath,['--import','tsx','tests/fixtures/recover-test-guard.ts',JSON.stringify(identity)],
-        {cwd:process.cwd(),env:{...process.env,PYTHON:python},encoding:'utf8',timeout:9000});
-    } catch(error){unresolved.push(identity);failures.push(error);}
-  }
-  if(unresolved.length)await attempt(()=>fs.writeFile(file('unresolved-guards.json'),JSON.stringify(unresolved)));
-  guards.clear();child=undefined;
-  await attempt(()=>queue.close());
-  await attempt(()=>closeDatabase());vi.unstubAllEnvs();
-  if(!failures.length)await attempt(()=>fs.rm(root,{recursive:true,force:true}));
-  if(failures.length)throw new AggregateError(failures,'Worker fixture teardown incomplete; retained '+root);
+  try {await cleanupWorkerFixture({root,python,guards,child,closeQueue:()=>queue.close(),closeDatabase,restoreEnvironment:()=>vi.unstubAllEnvs()});}
+  finally {child=undefined;}
+
 });
 
 function launch(extra: Record<string, string> = {}) {

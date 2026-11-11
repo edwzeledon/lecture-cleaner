@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { snapshotSelectedBytes } from './helpers/selected-bytes';
 import type { GuardIdentity } from '../lib/processing/command-types';
 import { startLocalApp, waitFor, delay, type LocalTestApp } from './helpers/local-app';
 
@@ -63,20 +64,21 @@ async function checkPackage(id:string){
 it('HTTP interrupt/resume retains one dispatch through deck, synthesis, scene, package and completion commit stops',async()=>{
   app=await startLocalApp();await app.checkpoint.set('deck_bundle');await app.ready();
   const id=await app.submit(true);
-  const initial=await delivery(id);let previous:ReturnType<typeof selections>=[];
+  const initial=await delivery(id);let previous:ReturnType<typeof selections>=[];let retainedBytes:Awaited<ReturnType<typeof snapshotSelectedBytes>>={};
   for(const [cycle,key] of ['deck_bundle','synthesis','clip/0','final_package'].entries()){
     const reached=await app.checkpoint.reached();expect(reached.key).toBe(key);
     const before=record(id);expect(before.queue_generation).toBe(1);expect(before.retry_count).toBe(0);
     const beforeSelected=selections(id);
     for(const row of previous)expect(beforeSelected).toContainEqual(row);
+    const currentBytes=await snapshotSelectedBytes(beforeSelected);for(const [file,bytes] of Object.entries(retainedBytes))expect(currentBytes[file]).toEqual(bytes);
     const partial=await app.job(id);expect(partial.outputUrl).toBeNull();expect([partial.scenesUrl,partial.quizUrl,partial.qaDigestUrl]).toEqual([null,null,null]);
     const activeDelete=await fetch(app.baseUrl+'/api/jobs/'+id,{method:'DELETE'});expect(activeDelete.status).toBe(409);
     expect((await app.stop()).code).toBe(0);
     expect(await delivery(id)).toMatchObject({id:initial.id,state:'waiting',attemptsMade:0});
     expect(record(id)).toMatchObject({queue_generation:1,retry_count:0,status:'QUEUED',run_token:null,current_step:'Stopped; waiting for restart'});
     expect(selections(id)).toEqual(beforeSelected);
-    for(const row of beforeSelected)expect(sha256(await fs.readFile(row.file_path))).toBe(row.sha256);
-    previous=beforeSelected;
+    expect(await snapshotSelectedBytes(beforeSelected)).toEqual(currentBytes);
+    previous=beforeSelected;retainedBytes=currentBytes;
     if(cycle<3)await app.checkpoint.set(['synthesis','clip/0','final_package'][cycle]);else await app.checkpoint.release();
     const launched=app.launch();
     if(cycle===3)await fs.writeFile(file('stop-at-commit'),String(launched.child.pid));
@@ -88,6 +90,8 @@ it('HTTP interrupt/resume retains one dispatch through deck, synthesis, scene, p
   await waitFor(()=>app!.child!.exitCode,code=>code!==null,35000);expect(app.child!.exitCode).toBe(0);
   expect(record(id)).toMatchObject({status:'COMPLETED',queue_generation:1,retry_count:0});
   expect(await delivery(id)).toMatchObject({state:'completed',attemptsMade:1});
+  for(const row of previous)expect(selections(id)).toContainEqual(row);
+  const completedBytes=await snapshotSelectedBytes(selections(id));for(const [file,bytes] of Object.entries(retainedBytes))expect(completedBytes[file]).toEqual(bytes);
   await fs.rm(file('stop-at-commit'));app.launch();await app.ready();await checkPackage(id);
   // Preserve legacy /outputs URLs with an actual completed row and real bytes.
   const done=await app.job(id);const legacy='/outputs/'+id+'/legacy.mp4';
@@ -108,8 +112,10 @@ it.each([false,true])('Ctrl-C during actual startup rolls back resources (manage
   expect(await fs.access(app.dbPath+'.local.lock').then(()=>true,()=>false)).toBe(false);
 });
 it.each(['dependency','redis'] as const)('unavailable %s rolls back the actual launcher without intake',async mode=>{
-  app=await startLocalApp({noRedis:true,env:{...(mode==='dependency'?{PYTHON:'/missing-PRIVATE_CANARY-python'}:{}),LECTURE_TIMEOUT_STARTUP_MS:'6000'}});
+  app=await startLocalApp({noRedis:mode==='redis',env:{...(mode==='dependency'?{PYTHON:'/missing-PRIVATE_CANARY-python'}:{}),LECTURE_TIMEOUT_STARTUP_MS:'6000'}});
   await waitFor(()=>app!.child!.exitCode,code=>code!==null,15000);expect(app.child!.exitCode).toBe(1);
+  if(mode==='dependency'){expect(await (await app.queue.client as unknown as import('ioredis').Redis).ping()).toBe('PONG');expect(app.logs).not.toContain('startup-timeout');expect(app.logs).toContain('processing-error');}
+  else expect(app.logs).toContain('startup-timeout');
   expect(app.logs).not.toContain('PRIVATE_CANARY');expect(app.logs).not.toContain('[local] '+app.baseUrl);
   expect(await fs.access(app.dbPath+'.local.lock').then(()=>true,()=>false)).toBe(false);
 });
@@ -131,12 +137,26 @@ it.each(['public/outputs/nested','/private/tmp/lc-task10-EXTERNAL-OUTPUTS'])('ac
   app=await startLocalApp({noRedis:true,env:{OUTPUTS_DIR:outputs}});
   await waitFor(()=>app!.child!.exitCode,code=>code!==null);expect(app.child!.exitCode).toBe(1);expect(app.logs).toContain('invalid-outputs');
 });
-it.each(['worker','web'] as const)('unexpected actual %s exit is nonzero and preserves external Redis',async role=>{
-  app=await startLocalApp();await app.ready();
-  const rows=execFileSync('/bin/ps',['-ax','-o','pid=,ppid=,command='],{encoding:'utf8'}).split('\n').map(line=>line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/)).filter(Boolean);
-  const row=rows.find(row=>Number(row![2])===app!.child!.pid&&row![3].includes('--local-supervisor '+role));expect(row).toBeTruthy();
-  app.signal(Number(row![1]),'SIGKILL');await waitFor(()=>app!.child!.exitCode,code=>code!==null,35000);expect(app.child!.exitCode).toBe(1);expect(app.logs).toContain('service-exit');
-  expect(JSON.parse(execFileSync('docker',['inspect',app.container()!],{encoding:'utf8'}))[0].State.Running).toBe(true);
+function processRows(){return execFileSync('/bin/ps',['-ax','-o','pid=,ppid=,command='],{encoding:'utf8'}).split('\n').flatMap(line=>{const row=line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);return row?[{pid:Number(row[1]),ppid:Number(row[2]),command:row[3]}]:[];});}
+async function service(role:'web'|'worker'){
+  const rows=processRows(),supervisor=rows.find(row=>row.ppid===app!.child!.pid&&row.command.includes('--local-supervisor '+role));expect(supervisor).toBeTruthy();
+  const guardId=supervisor!.command.split('--local-supervisor '+role+' ')[1].split(' ')[0];
+  const processStartToken=JSON.parse(execFileSync(app!.env.FIXTURE_PYTHON||app!.env.PYTHON!,['-I','-S',path.join(app!.source,'scripts/inspect-process-group.py'),'birth',String(supervisor!.pid),guardId],{encoding:'utf8'}));
+  const identity={guardId,pid:supervisor!.pid,pgid:supervisor!.pid,processStartToken};
+  const payload=rows.find(row=>row.ppid===supervisor!.pid&&row.command.includes(role==='web'?'next/dist/bin/next':'scripts/worker.ts'));expect(payload).toBeTruthy();
+  expect((await app!.observe(identity)).some(row=>row[0]===payload!.pid&&row[2]===true)).toBe(true);
+  return {identity,payload:payload!.pid};
+}
+it.each(['worker','web'] as const)('unexpected actual %s application exit under a live supervisor is nonzero and preserves external Redis',async role=>{
+  app=await startLocalApp();await app.ready();const failed=await service(role),sibling=await service(role==='web'?'worker':'web');
+  // Stop only the supervisor's scheduling so it is provably alive when its
+  // authenticated application dies. Resume it to deliver application-exit.
+  app.signal(failed.identity.pid,'SIGSTOP');
+  try{app.signal(failed.payload,'SIGKILL');await waitFor(()=>app!.observe(failed.identity),rows=>!rows.some(row=>row[0]===failed.payload),5000);expect(processRows().some(row=>row.pid===failed.identity.pid)).toBe(true);expect(app.child!.exitCode).toBeNull();}
+  finally{app.signal(failed.identity.pid,'SIGCONT');}
+  await waitFor(()=>app!.child!.exitCode,code=>code!==null,35000);expect(app.child!.exitCode).toBe(1);expect(app.logs).toContain('service-exit');
+  expect(await app.observe(failed.identity)).toEqual([]);expect(await app.observe(sibling.identity)).toEqual([]);
+  expect(await (await app.queue.client as unknown as import('ioredis').Redis).ping()).toBe('PONG');
 });
 
 async function seed(){
@@ -191,26 +211,40 @@ it.each(['launcher','standalone'] as const)('hung provider through %s uses exact
 });
 
 it('actual launcher and independent worker serialize different lectures and invocation-local stop preserves the independent worker',async()=>{
-  app=await startLocalApp();await app.ready();await fs.writeFile(file('model-control'),'hold');
+  app=await startLocalApp({env:{LECTURE_TEST_OBSERVE_INTAKE:'1'}});await app.ready();await fs.writeFile(file('model-control'),'gate');
   const first=await app.submit();const reached=await modelReached();
   const standalone=app.standalone();await waitFor(()=>standalone.logs.includes('[worker] ready'),Boolean);
-  const second=await app.submit(true);await delay(250);expect(record(first).run_token).toBeTruthy();expect(record(second).run_token).toBeNull();
-  expect((await app.queue.getActive()).length).toBe(1);
-  expect((await app.stop()).code).toBe(0);expect(standalone.child.exitCode).toBeNull();expect(standalone.child.signalCode).toBeNull();
-  await waitFor(()=>fs.readFile(file('model-reached'),'utf8').then(JSON.parse),row=>row.pid!==reached.pid,15000);
-  expect((await delivery(first)).attemptsMade).toBe(0);expect(record(first)).toMatchObject({queue_generation:1,retry_count:0});
-  await fs.rm(file('model-control'));standalone.child.kill('SIGINT');expect((await standalone.exit).code).toBe(0);
-  // The dispatch is free to resume on a surviving independent worker; stopping
-  // this launcher never globally pauses the shared queue.
-  const replacement=app.standalone();await waitFor(()=>replacement.logs.includes('[worker] ready'),Boolean);
-  const peak={value:0};await waitFor(async()=>{peak.value=Math.max(peak.value,(await app!.queue.getActive()).length);return [record(first).status,record(second).status];},states=>states.every(status=>status==='COMPLETED'),180000);
-  expect(peak.value).toBe(1);expect(replacement.child.exitCode).toBeNull();replacement.child.kill('SIGINT');expect((await replacement.exit).code).toBe(0);
+  const second=await app.submit(true),submittedAt=Date.now();
+  const samples:Array<{at:number;active:number;claims:Array<string|null>}>=[];
+  let sampling=true;
+  const sample=(async()=>{while(sampling){samples.push({at:Date.now(),active:(await app!.queue.getActive()).length,claims:[record(first).run_token,record(second).run_token]});await delay(20);}})();
+  try{
+    // Actual completed moveToActive calls AFTER submission prove the other live
+    // process tried intake while the first process still holds the model gate.
+    const opportunity=await waitFor(async()=>{const rows=await jsonLines('intake-observations.jsonl');return {attempts:rows.filter(e=>e.pid===standalone.child.pid&&e.method==='moveToActive'&&e.phase==='end'&&e.at>=submittedAt),premature:rows.filter(e=>e.method==='processJob'&&e.phase==='start'&&e.jobId===second)};},rows=>rows.attempts.length>=2||rows.premature.length>0,20000);
+    expect(opportunity.premature).toEqual([]);expect(opportunity.attempts.length).toBeGreaterThanOrEqual(2);
+    expect(standalone.child.exitCode).toBeNull();expect(app.child!.exitCode).toBeNull();expect(record(first).run_token).toBeTruthy();expect(record(second).run_token).toBeNull();
+    const contested=await jsonLines('intake-observations.jsonl');expect(contested.some(e=>e.method==='processJob'&&e.phase==='start'&&e.jobId===second)).toBe(false);
+    expect((await app.stop()).code).toBe(0);expect(standalone.child.exitCode).toBeNull();expect(standalone.child.signalCode).toBeNull();
+    await waitFor(()=>fs.readFile(file('model-reached'),'utf8').then(JSON.parse),row=>row.pid!==reached.pid,15000);
+    expect((await delivery(first)).attemptsMade).toBe(0);expect(record(first)).toMatchObject({queue_generation:1,retry_count:0});
+    await fs.rm(file('model-control'));
+    expect((await terminal(first)).status).toBe('COMPLETED');expect((await terminal(second)).status).toBe('COMPLETED');
+    expect(standalone.child.exitCode).toBeNull();standalone.child.kill('SIGINT');expect((await standalone.exit).code).toBe(0);
+  }finally{sampling=false;await sample;await fs.writeFile(file('concurrency-samples.json'),JSON.stringify(samples));}
+  expect(Math.max(...samples.map(row=>row.active))).toBe(1);expect(samples.every(row=>row.claims.filter(Boolean).length<=1)).toBe(true);
+  const active=new Set<string>();let peak=0;
+  const events=(await jsonLines('intake-observations.jsonl')).filter(e=>e.method==='processJob');
+  for(const e of events){const key=e.pid+'/'+e.id;if(e.phase==='start')active.add(key);else active.delete(key);peak=Math.max(peak,active.size);}
+  expect(peak).toBe(1);expect(active.size).toBe(0);
+  expect(new Set(events.filter(e=>e.phase==='start').map(e=>e.pid))).toEqual(new Set([reached.pid,standalone.child.pid]));
+  expect(new Set(events.filter(e=>e.phase==='start').map(e=>e.jobId))).toEqual(new Set([first,second]));
 });
 
 async function installObservationGate(){
   const python=app!.env.PYTHON!;
   await fs.writeFile(file('inspect-python'),`#!/bin/sh
-if [ "$4" = scan ] && [ -f "$RECOVERY_TEST_ROOT/hold-scan" ] && [ "$7" = "$(cat "$RECOVERY_TEST_ROOT/hold-scan")" ]; then
+if [ "$4" = scan ] && [ -f "$RECOVERY_TEST_ROOT/hold-scan" ] && [ "$7" = "$(cat "$RECOVERY_TEST_ROOT/hold-scan")" ] && { [ ! -f "$RECOVERY_TEST_ROOT/launcher-only-scan" ] || [ "\${LECTURE_WORKER_START_PAUSED:-}" != 1 ]; }; then
   result=$("$FIXTURE_PYTHON" "$@") || exit $?
   if [ "$result" = '\"absent\"' ]; then
     touch "$RECOVERY_TEST_ROOT/scanning"
@@ -270,16 +304,21 @@ it.each(['launcher','standalone'] as const)('self-group escalation through %s ne
   worker.child.kill('SIGINT');await waitFor(()=>fs.access(file('scanning')).then(()=>true,()=>false),Boolean,12000);
   await noPayload(guard);expect(await delivery(id)).toMatchObject({state:'active',attemptsMade:0});expect(record(id).run_token).toBe(before.run_token);expect(record(next).run_token).toBeNull();
   expect(worker.child.exitCode).toBeNull();
+  expect((await jsonLines('operation-events.jsonl')).filter(e=>e.jobId===id&&e.operation==='model'&&e.phase==='end')).toEqual([]);
+  expect((await jsonLines('worker-ipc.jsonl')).some(e=>e.message.type==='workload-cleaned'&&e.message.guardId===guard.guardId)).toBe(false);
   await fs.rm(file('hold-scan'));expect((await worker.exit).code).toBe(0);
+  expect((await jsonLines('operation-events.jsonl')).some(e=>e.jobId===id&&e.operation==='model'&&e.phase==='end')).toBe(true);
+  if(mode==='launcher')expect((await jsonLines('worker-ipc.jsonl')).some(e=>e.message.type==='workload-cleaned'&&e.message.guardId===guard.guardId)).toBe(true);
   expect(await delivery(id)).toMatchObject({state:'waiting',attemptsMade:0});expect(record(id).status).toBe('QUEUED');
   expect(record(next).run_token).toBeNull();
 });
 
 it.each(['launcher','standalone'] as const)('worker death during guard cleanup through %s leaves autonomous cleanup observable before harness teardown',async mode=>{
-  app=await startLocalApp({start:false});await fs.writeFile(file('model-control'),'guard');
+  app=await startLocalApp({start:false});if(mode==='launcher')await installObservationGate();await fs.writeFile(file('model-control'),'guard');
   const worker=mode==='standalone'?app.standalone():app.launch();if(mode==='launcher')await app.ready();else await waitFor(()=>worker.logs.includes('[worker] ready'),Boolean);
   const id=await seed(),next=await seed(),guard=await guardReady(id);
   expect((await app.observe(guard)).length).toBeGreaterThan(0);
+  if(mode==='launcher'){await fs.writeFile(file('launcher-only-scan'),'');await fs.writeFile(file('hold-scan'),guard.guardId);}
   app.signal(guard.workerPid,'SIGTERM');await waitFor(()=>fs.access(file('leader-term')).then(()=>true,()=>false),Boolean);
   app.signal(guard.workerPid,'SIGKILL');
   // Neither fixture signaling nor the observer kills the payload. The surviving
@@ -287,7 +326,12 @@ it.each(['launcher','standalone'] as const)('worker death during guard cleanup t
   await waitFor(()=>app!.observe(guard),rows=>rows.length===0,15000);
   expect((await delivery(id)).attemptsMade).toBe(0);expect(record(next).run_token).toBeNull();
   expect((await jsonLines('operation-events.jsonl')).some(e=>e.jobId===id&&e.operation==='model'&&e.phase==='end')).toBe(false);
-  if(mode==='launcher'){await waitFor(()=>worker.child.exitCode,code=>code!==null,35000);expect(worker.child.exitCode).toBe(1);}
+  if(mode==='launcher'){
+    await waitFor(()=>fs.access(file('scanning')).then(()=>true,()=>false),Boolean,20000);
+    expect(worker.child.exitCode).toBeNull();expect(record(next).run_token).toBeNull();
+    expect((await jsonLines('worker-ipc.jsonl')).some(e=>e.message.type==='workload-cleaned'&&e.message.guardId===guard.guardId)).toBe(false);
+    await fs.rm(file('hold-scan'));await waitFor(()=>worker.child.exitCode,code=>code!==null,35000);expect(worker.child.exitCode).toBe(1);
+  }
   else expect((await worker.exit).signal).toBe('SIGKILL');
 });
 
@@ -309,9 +353,9 @@ it('replacement owner fences old progress, selections and terminal status throug
   app=await startLocalApp();await app.checkpoint.set('synthesis');await app.ready();const id=await app.submit();await app.checkpoint.reached();
   const old=record(id),selected=selections(id);expect(old.run_token).toBeTruthy();
   app.write('UPDATE jobs SET run_token=?,lease_until_ms=?,progress=?,current_step=? WHERE id=?','replacement-task10',Date.now()+90000,43,'Replacement owner',id);
-  const replacement=record(id);await app.checkpoint.release();
-  await waitFor(async()=>(await delivery(id)).state,state=>state==='waiting'||state==='active',2000);
-  await delay(1000);
+  const replacement=record(id);
+  await waitFor(async()=>(await jsonLines('operation-events.jsonl')).find(e=>e.jobId===id&&e.operation==='tts'&&e.phase==='end'&&e.outcome==='ownership-lost'),Boolean,30000);
+  await app.checkpoint.release();
   const after=record(id);expect(after).toMatchObject({status:replacement.status,progress:43,current_step:'Replacement owner',run_token:'replacement-task10'});
   expect(selections(id)).toEqual(selected);expect(after.queue_generation).toBe(old.queue_generation);
   expect((await app.stop()).code).toBe(0);
@@ -330,12 +374,26 @@ it('Redis-disconnected launcher shutdown is bounded, nonterminal, and resumes vi
 
 it('second launcher signal forces blocked verification without false terminal write or graceful acknowledgement',async()=>{
   app=await startLocalApp({start:false});await installObservationGate();await fs.writeFile(file('model-control'),'guard');app.launch();await app.ready();
-  const id=await seed(),next=await seed(),guard=await guardReady(id),before=record(id);await app.observe(guard);await fs.writeFile(file('hold-scan'),guard.guardId);
+  const id=await seed(),next=await seed(),guard=await guardReady(id),before=record(id);const oldServices=[await service('web'),await service('worker')];await app.observe(guard);await fs.writeFile(file('hold-scan'),guard.guardId);
   app.child!.kill('SIGINT');await waitFor(()=>fs.access(file('scanning')).then(()=>true,()=>false),Boolean,12000);await noPayload(guard);
   const second=performance.now();app.child!.kill('SIGINT');await waitFor(()=>app!.child!.exitCode,code=>code!==null,5000);
   expect(app.child!.exitCode).toBe(1);expect(performance.now()-second).toBeLessThan(4500);
   expect(await delivery(id)).toMatchObject({state:'active',attemptsMade:0});expect(record(id)).toMatchObject({run_token:before.run_token,retry_count:0,queue_generation:1});expect(record(next).run_token).toBeNull();
   expect((await jsonLines('worker-ipc.jsonl')).some(e=>e.message.type==='worker-stopped')).toBe(false);
+  // Product recovery of THIS abandoned dispatch, with no lock deletion, lease
+  // aging or harness cleanup. Natural BullMQ expiry must make it deliver again.
+  await fs.rm(file('hold-scan'));await fs.rm(file('model-control'));await app.checkpoint.set('synthesis');
+  for(const old of oldServices)await waitFor(()=>app!.observe(old.identity),rows=>rows.length===0,10000);
+  app.launch();await app.ready();
+  await waitFor(()=>delivery(id),state=>state.stalledCounter===1,120000);
+  await app.checkpoint.reached();
+  expect(await delivery(id)).toMatchObject({attemptsMade:0,stalledCounter:1});
+  expect(record(id)).toMatchObject({queue_generation:1,retry_count:0});
+  await app.checkpoint.release();
+  expect((await terminal(id)).status).toBe('COMPLETED');expect((await terminal(next)).status).toBe('COMPLETED');
+  for(const job of [id,next]){expect(record(job)).toMatchObject({queue_generation:1,retry_count:0});expect(await delivery(job)).toMatchObject({state:'completed',attemptsMade:1});}
+  expect(await fs.readFile(path.join(app.evidence,'ownership.jsonl'),'utf8')).not.toContain('harness-finally-start');
+  expect((await app.stop()).code).toBe(0);
 });
 
 it('actual standalone stalled recovery preserves attempts until the third stall terminal policy and requires explicit retry',async()=>{

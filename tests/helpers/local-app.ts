@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import { copyTrackedSource } from './tracked-source';
 import { createLectureQueue } from '../../lib/queue/queue';
 import type { PublicJob } from '../../lib/db/jobs';
 import type { GuardIdentity } from '../../lib/processing/command-types';
@@ -79,13 +80,8 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
   const composePlugin=plugins.find((entry:{Name:string;Path:string})=>entry.Name==='compose')?.Path;
   if(composePlugin){await fs.mkdir(path.join(root,'.docker/cli-plugins'),{recursive:true});await fs.symlink(composePlugin,path.join(root,'.docker/cli-plugins/docker-compose'));}
   const redisUrl=options.externalRedisUrl??'redis://127.0.0.1:'+redisPort+'/0';
-  // Include new test files during RED; after staging these are all tracked files.
-  const files=process.env.LECTURE_TEST_SOURCE_FILES?JSON.parse(await fs.readFile(process.env.LECTURE_TEST_SOURCE_FILES,'utf8')) as string[]:
-    execFileSync('git',['ls-files','-z','--cached','--others','--exclude-standard'],{cwd:source}).toString().split('\0');
-  for(const file of new Set(files)){
-    if(!file||/^(\.git|\.superpowers|\.env|data\/|public\/(uploads|outputs)\/|\.test-artifacts\/|node_modules\/|\.venv\/|\.next\/)/.test(file))continue;
-    const target=path.join(root,file);await fs.mkdir(path.dirname(target),{recursive:true});await fs.copyFile(path.join(source,file),target);
-  }
+  const manifest=process.env.LECTURE_TEST_SOURCE_FILES?JSON.parse(await fs.readFile(process.env.LECTURE_TEST_SOURCE_FILES,'utf8')) as string[]:undefined;
+  await copyTrackedSource(source,root,manifest);
   await fs.symlink(path.join(source,'node_modules'),path.join(root,'node_modules'),'dir');
   // Turbopack requires linked dependencies to be inside its filesystem root.
   // Keep the actual app code/config, widening only the fixture's resolver root.
@@ -175,7 +171,7 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
       await attempt(async()=>{for(const line of (await fs.readFile(path.join(root,'guards.jsonl'),'utf8').catch(()=>'')).trim().split('\n').filter(Boolean)){
         const identity=JSON.parse(line) as GuardIdentity;guards.set(identity.guardId,identity);
       }});
-      for(const name of ['stalled-observations.jsonl','model-requests.jsonl','raw-canary-reached.jsonl','operation-events.jsonl','worker-ipc.jsonl','guards.jsonl','checkpoint-reached'])
+      for(const name of ['concurrency-samples.json','intake-observations.jsonl','stalled-observations.jsonl','model-requests.jsonl','raw-canary-reached.jsonl','operation-events.jsonl','worker-ipc.jsonl','guards.jsonl','checkpoint-reached'])
         await attempt(async()=>{if(existsSync(path.join(root,name)))await fs.copyFile(path.join(root,name),path.join(evidence,name));});
       await attempt(()=>{if(existsSync(env.DB_PATH!)){const db=new Database(env.DB_PATH!,{readonly:true});try{journal({event:'final-sqlite-observation',jobs:db.prepare('SELECT id,status,queue_generation,retry_count,run_token,current_step FROM jobs').all()});}finally{db.close();}}});
       await attempt(async()=>{await fs.rm(path.join(root,'hold-scan'),{force:true});await app.checkpoint.release();});

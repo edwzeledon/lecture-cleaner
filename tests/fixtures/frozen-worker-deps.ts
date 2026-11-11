@@ -1,12 +1,26 @@
 import fs from 'node:fs/promises';
 import { existsSync,appendFileSync,readFileSync } from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'bullmq';
 import type { OrchestratorDeps } from '../../lib/processing/orchestrator';
 import { abortableDelay } from '../../lib/processing/operation';
 import { launcherCheckpoint } from './launcher-checkpoint';
 import { runCommand } from '../../lib/processing/subprocess';
 
 const root = process.env.RECOVERY_TEST_ROOT!;
+// Read-only observations around the installed BullMQ methods. The original
+// methods, arguments, return values and errors remain the actual intake path.
+if(process.env.LECTURE_TEST_OBSERVE_INTAKE==='1'){
+  const prototype=Worker.prototype as unknown as Record<string,(...args:unknown[])=>Promise<unknown>>;
+  for(const method of ['moveToActive','processJob']){
+    const original=prototype[method];
+    prototype[method]=async function(this:unknown,...args:unknown[]){
+      const job=args[0] as {id?:string;data?:{jobId?:string}};
+      const emit=(phase:string,result?:unknown)=>appendFileSync(path.join(root,'intake-observations.jsonl'),JSON.stringify({at:Date.now(),pid:process.pid,method,phase,...(method==='processJob'?{id:job.id,jobId:job.data?.jobId}:{id:(result as {id?:string}|undefined)?.id})})+'\n');
+      emit('start');try{const result=await original.apply(this,args);emit('end',result);return result;}catch(error){emit('error');throw error;}
+    };
+  }
+}
 // Observe the real worker IPC protocol without acting as a supervisor.
 if (process.send) {
   const original = process.send;
@@ -36,7 +50,10 @@ export const frozenWorkerDeps: OrchestratorDeps = {
         appendFileSync(path.join(root,'raw-canary-reached.jsonl'),JSON.stringify({pid:process.pid,...ctx.identity})+'\n');
         throw new Error('PRIVATE_PROVIDER_CANARY https://user:PRIVATE_CREDENTIAL_CANARY@private.invalid/raw PRIVATE_LECTURE_CANARY');
       }
-      if (action === 'hold') {
+      if (action === 'gate') {
+        await fs.writeFile(path.join(root,'model-reached'),JSON.stringify({pid:process.pid,...ctx.identity}));
+        while(await fs.readFile(path.join(root,'model-control'),'utf8').catch(()=> '')==='gate')await abortableDelay(25,ctx);
+      } else if (action === 'hold') {
         await fs.writeFile(path.join(root, 'model-reached'), JSON.stringify({pid:process.pid,...ctx.identity}));
         await abortableDelay(120_000, ctx);
       } else if (action === 'guard') {

@@ -1,0 +1,27 @@
+import { afterEach, expect, it } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { copyTrackedSource } from './helpers/tracked-source';
+let root:string;
+afterEach(async()=>{if(root)await fs.rm(root,{recursive:true,force:true});});
+async function fixture(){root=await fs.mkdtemp(path.join(os.tmpdir(),'lc-source-copy-'));const source=path.join(root,'source'),dest=path.join(root,'dest');await fs.mkdir(source);await fs.mkdir(dest);return {source,dest};}
+it('copies current tracked bytes while excluding unrelated untracked files',async()=>{
+  const {source,dest}=await fixture();execFileSync('git',['init','--quiet'],{cwd:source});await fs.writeFile(path.join(source,'tracked'),'index');execFileSync('git',['add','tracked'],{cwd:source});
+  await fs.writeFile(path.join(source,'tracked'),'working tree');await fs.writeFile(path.join(source,'private-untracked'),'secret');
+  await copyTrackedSource(source,dest);expect(await fs.readFile(path.join(dest,'tracked'),'utf8')).toBe('working tree');expect(await fs.readdir(dest)).toEqual(['tracked']);
+});
+it.each(['../outside','x/../../outside','/absolute','x//file','./file','x/../file','x\\file'])('rejects manifest %s before any copy or outside write',async entry=>{
+  const {source,dest}=await fixture();await fs.writeFile(path.join(source,'good'),'ok');await fs.writeFile(path.join(root,'outside'),'retain');
+  await expect(copyTrackedSource(source,dest,['good',entry])).rejects.toThrow();expect(await fs.readdir(dest)).toEqual([]);expect(await fs.readFile(path.join(root,'outside'),'utf8')).toBe('retain');
+});
+it.each(['source','destination'])('rejects a %s symlink before copying or writing outside',async side=>{
+  const {source,dest}=await fixture();await fs.mkdir(path.join(source,'nested'));await fs.writeFile(path.join(source,'nested/file'),'new');await fs.writeFile(path.join(root,'outside'),'retain');
+  if(side==='source'){
+    await fs.symlink(path.join(root,'outside'),path.join(source,'link'));await expect(copyTrackedSource(source,dest,['link'])).rejects.toThrow();expect(await fs.readdir(dest)).toEqual([]);
+  }else{
+    await fs.symlink(root,path.join(dest,'nested'));await expect(copyTrackedSource(source,dest,['nested/file'])).rejects.toThrow();expect(await fs.access(path.join(root,'file')).then(()=>true,()=>false)).toBe(false);
+  }
+  expect(await fs.readFile(path.join(root,'outside'),'utf8')).toBe('retain');
+});

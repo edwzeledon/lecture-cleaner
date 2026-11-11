@@ -1,0 +1,20 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execFileSync, type ChildProcess } from 'node:child_process';
+import type { GuardIdentity } from '../../lib/processing/command-types';
+/** This is the actual worker-shutdown afterEach implementation. Unknown guard
+ * recovery cannot kill the runner, discard identity, or skip independent closes. */
+export async function cleanupWorkerFixture(options:{root:string;python:string;guards:Map<string,GuardIdentity>;child?:ChildProcess;closeQueue:()=>unknown;closeDatabase:()=>unknown;restoreEnvironment:()=>void}) {
+  const {root,python,guards,child}=options,failures:unknown[]=[],unresolved:GuardIdentity[]=[];
+  const attempt=async(fn:()=>unknown|Promise<unknown>)=>{try{await fn();}catch(error){failures.push(error);}};
+  await attempt(()=>fs.rm(path.join(root,'hold-scan'),{force:true}));
+  await attempt(async()=>{if(child&&child.exitCode===null&&child.signalCode===null){const exited=new Promise(resolve=>child.once('exit',resolve));child.kill('SIGKILL');await exited;}});
+  for(const identity of guards.values()){
+    try{execFileSync(process.execPath,['--import','tsx','tests/fixtures/recover-test-guard.ts',JSON.stringify(identity)],{cwd:process.cwd(),env:{...process.env,PYTHON:python},encoding:'utf8',timeout:9000});guards.delete(identity.guardId);}
+    catch(error){unresolved.push(identity);failures.push(error);}
+  }
+  if(unresolved.length)await attempt(()=>fs.writeFile(path.join(root,'unresolved-guards.json'),JSON.stringify(unresolved)));
+  await attempt(options.closeQueue);await attempt(options.closeDatabase);await attempt(options.restoreEnvironment);
+  if(!failures.length)await attempt(()=>fs.rm(root,{recursive:true,force:true}));
+  if(failures.length)throw new AggregateError(failures,'Worker fixture teardown incomplete; retained '+root);
+}
