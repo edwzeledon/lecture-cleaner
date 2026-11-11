@@ -40,7 +40,14 @@ describe('declared totals and decoded evidence', () => {
   });
   it('normalizes a positive start with AAC edits and reports the container duration', async () => {
     const delayed = av(dir, 'offset.mp4', 2, 2, '-output_ts_offset', '1');
-    expect((await validateVideo(delayed)).duration).toBeCloseTo(2.024, 3);
+    const probed = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries',
+      'format=duration:stream=start_time', '-of', 'json', delayed], { encoding: 'utf8' }));
+    // FFmpeg 5.1 includes the offset in format.duration; 8.0 excludes it.
+    expect(probed.streams.every((stream: { start_time: string }) => Number(stream.start_time) > 0)).toBe(true);
+    expect((await validateVideo(delayed)).duration).toBe(Number(probed.format.duration));
+    const { context } = omitInteriorRecord(1);
+    try { await expect(validateVideo(delayed, undefined, { context })).rejects.toThrow(/incomplete/i); }
+    finally { await context.scope.close(); }
   });
   it('accepts a consistent shorter remux without an external length claim', async () => {
     const source = av(dir, 'source.mp4', 4, 4);
@@ -224,6 +231,33 @@ it('normalizes a delayed Matroska audio tag on its own clock and checks its tail
 });
 
 describe('Opus in Matroska', () => {
+  it.each([2.5, 20, 120])('uses codec-header pre-skip when FFprobe omits initial_padding for %ims packets', async period => {
+    const { createCommandHost } = await import('@/lib/processing/command-host');
+    const { createOperationContext } = await import('@/lib/processing/operation');
+    const host = createCommandHost();
+    let omitHeader = false;
+    const context = createOperationContext({ emit() {}, commandHost: { ...host, async run(command, args, ctx, options) {
+      const result = await host.run(command, args, ctx, options);
+      if (command === 'ffprobe' && options?.stdout?.mode === 'complete') {
+        const metadata = JSON.parse(result.stdout);
+        for (const stream of metadata.streams) {
+          delete stream.initial_padding;
+          if (omitHeader) delete stream.extradata;
+        }
+        return { ...result, stdout: JSON.stringify(metadata) };
+      }
+      return result;
+    } } });
+    const original = encode(dir, 'header-opus-' + period + '.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=3',
+      '-c:a', 'libopus', '-frame_duration', String(period));
+    const remux = encode(dir, 'header-copy-' + period + '.mka', '-v', 'fatal', '-i', original, '-c', 'copy');
+    try {
+      await expect(validateAudio(original, { context })).resolves.toMatchObject({ duration: expect.any(Number) });
+      await expect(validateAudio(remux, { context })).resolves.toMatchObject({ duration: expect.any(Number) });
+      omitHeader = true;
+      await expect(validateAudio(original, { context })).rejects.toThrow('Invalid Opus codec delay.');
+    } finally { await context.scope.close(); }
+  });
   it.each([2.5, 20, 120])('accepts a complete %ims packet stream before and after remux', async period => {
     const file = encode(dir, 'opus-' + period + '.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=3',
       '-c:a', 'libopus', '-frame_duration', String(period));

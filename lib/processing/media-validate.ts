@@ -43,7 +43,16 @@ function aacFrameSamples(stream: Stream) {
 async function opusAudibleEnd(input: string, ctx: OperationContext, stream: Stream, expected: StreamExpectation) {
   const tick = expected.timeBase.num / expected.timeBase.den;
   const rate = expected.sampleRate!;
-  const delay = stream.initial_padding ?? 0;
+  let delay = stream.initial_padding;
+  if (delay === undefined) {
+    // Older FFprobe omits initial_padding. OpusHead pre-skip is an unsigned
+    // little-endian 48kHz sample count (RFC7845 section 5.1), never zero by default.
+    const prefix = stream.extradata?.match(/00000000: ((?:[0-9a-f]{4} ){7}[0-9a-f]{4})/i)?.[1];
+    const header = Buffer.from(prefix?.replace(/ /g, '') ?? '', 'hex');
+    if (header.length !== 16 || header.toString('ascii', 0, 8) !== 'OpusHead' ||
+        header[8] >= 16 || !header[9]) throw Error('Invalid Opus codec delay.');
+    delay = header.readUInt16LE(10) * rate / 48000;
+  }
   if (!Number.isSafeInteger(delay) || delay < 0) throw Error('Invalid Opus codec delay.');
   const tagEnd = expected.durationSeconds + (stream.start_pts ?? 0) * tick;
   const requiredCodedEnd = tagEnd - delay / rate;
