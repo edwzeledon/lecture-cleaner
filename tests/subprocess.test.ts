@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { beforeEach, afterEach, expect, test, vi } from 'vitest';
 import { spawn, execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,13 +31,27 @@ const waitFile = (dir: string, name: string) => until(() => existsSync(path.join
 async function pidFile(dir: string, name: string) { const pid = Number(await waitFile(dir, name)); owned.add(pid); return pid; }
 function status(pid: number) {
   if (process.platform === 'linux') {
-    try { return readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ').at(-1)![0]; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return ''; throw error; }
+    try { return fs.readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ').at(-1)![0]; }
+    catch (error) { if (['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return ''; throw error; }
   }
   try { return execFileSync('/bin/ps', ['-o', 'state=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim()[0] ?? ''; }
   catch (error) { if ((error as { status?: number }).status === 1) return ''; throw error; }
 }
 const live = (pid: number) => !['', 'Z', 'X'].includes(status(pid));
+
+test.skipIf(process.platform !== 'linux')('procfs observer treats ESRCH as exited and preserves inspection failures', () => {
+  const read = vi.spyOn(fs, 'readFileSync');
+  for (const code of ['ESRCH', 'ENOENT']) {
+    read.mockImplementationOnce(() => { throw Object.assign(new Error('exited'), { code }); });
+    expect(live(123)).toBe(false);
+  }
+  for (const code of ['EPERM', 'EIO']) {
+    const error = Object.assign(new Error('inspection failed'), { code });
+    read.mockImplementationOnce(() => { throw error; });
+    expect(() => live(123)).toThrow(error);
+  }
+});
+
 const realPython = process.env.PYTHON || 'python3';
 beforeEach(() => { vi.stubEnv('LC_FOUNDATION_FIXTURE', randomUUID()); });
 function kill(pid: number, signal = 'SIGKILL') {
