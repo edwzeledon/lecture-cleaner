@@ -25,3 +25,17 @@ it.each(['source','destination'])('rejects a %s symlink before copying or writin
   }
   expect(await fs.readFile(path.join(root,'outside'),'utf8')).toBe('retain');
 });
+it('rejects a dangling destination ancestor before an earlier copy can activate its escape',async()=>{
+  const {source,dest}=await fixture();const outside=path.join(root,'outside');await fs.mkdir(outside);await fs.writeFile(path.join(outside,'sentinel'),'retain');
+  await fs.mkdir(path.join(source,'new'));await fs.mkdir(path.join(source,'alias'));await fs.writeFile(path.join(source,'new/one'),'one');await fs.writeFile(path.join(source,'alias/sentinel'),'replacement');
+  // Keep the literal absent new/ component: normalizing this symlink target
+  // would conceal the activation sequence reproduced by the review.
+  await fs.symlink(dest+'/new/../../outside',path.join(dest,'alias'));
+  await expect(copyTrackedSource(source,dest,['new/one','alias/sentinel'])).rejects.toThrow();
+  expect(await fs.readFile(path.join(outside,'sentinel'),'utf8')).toBe('retain');expect(await fs.access(path.join(dest,'new')).then(()=>true,()=>false)).toBe(false);
+});
+it('rejects an existing destination hardlink without writing its outside inode',async()=>{
+  const {source,dest}=await fixture();const outside=path.join(root,'outside');await fs.writeFile(outside,'retain');await fs.link(outside,path.join(dest,'file'));await fs.writeFile(path.join(source,'file'),'replacement');
+  await expect(copyTrackedSource(source,dest,['file'])).rejects.toThrow();expect(await fs.readFile(outside,'utf8')).toBe('retain');expect(await fs.readFile(path.join(dest,'file'),'utf8')).toBe('retain');
+  expect((await fs.stat(outside)).ino).toBe((await fs.stat(path.join(dest,'file'))).ino);
+});

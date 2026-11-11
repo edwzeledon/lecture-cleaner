@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -15,11 +16,15 @@ export async function copyTrackedSource(source:string,destination:string,manifes
     if(excluded(file))continue;
     const from=path.resolve(src,file),to=path.resolve(dst,file);
     if(!confined(src,from)||!confined(dst,to)||!confined(src,await fs.realpath(from))||!(await fs.lstat(from)).isFile())throw Error('Unconfined tracked snapshot path');
-    // Existing destination ancestors may not redirect a confined lexical path.
+    // lstat sees dangling symlinks even when realpath cannot resolve them.
     let ancestor=path.dirname(to);
-    while(ancestor!==dst){try{if(await fs.realpath(ancestor)!==ancestor)throw Error('Unconfined destination ancestor');break;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;ancestor=path.dirname(ancestor);}}
-    try{if((await fs.lstat(to)).isSymbolicLink())throw Error('Unconfined destination file');}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    while(ancestor!==dst){
+      try{const stat=await fs.lstat(ancestor);if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('Unconfined destination ancestor');}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+      ancestor=path.dirname(ancestor);
+    }
+    try{await fs.lstat(to);throw Error('Destination entry already exists');}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
     entries.push({from,to});
   }
-  for(const {from,to} of entries){await fs.mkdir(path.dirname(to),{recursive:true});await fs.copyFile(from,to);}
+  for(const {from,to} of entries){await fs.mkdir(path.dirname(to),{recursive:true});await fs.copyFile(from,to,constants.COPYFILE_EXCL);}
 }

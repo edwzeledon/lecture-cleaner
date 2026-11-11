@@ -10,16 +10,15 @@ import { createLectureQueue } from '../lib/queue/queue';
 import { enqueueDispatch, queueJobId } from '../lib/queue/dispatch';
 import { ProcessingOrchestrator } from '../lib/processing/orchestrator';
 import { claimRun, safeRun, closeDatabase, getJob, markInputsReady, type Dispatch } from '../lib/db';
-import { cleanupWorkerFixture } from './helpers/worker-fixture-cleanup';
-import type { GuardIdentity, WorkloadCleanupEvidence } from '../lib/processing/command-types';
+import { cleanupWorkerFixture, createWorkerFixture } from './helpers/worker-fixture-cleanup';
 
 const container = 'lc-stop-' + randomUUID();
 const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
 let port: string, root: string, index = 0, owned = false;
 let queue: ReturnType<typeof createLectureQueue>;
 let child: ChildProcess | undefined;
-let log = '', messages: string[] = [];
-const guards = new Map<string, GuardIdentity>();
+let output = {text:''}, messages: string[] = [];
+let fixture:ReturnType<typeof createWorkerFixture>;
 const python = process.env.PYTHON || path.resolve('.venv/bin/python3');
 const file = (name: string) => path.join(root, name);
 const poll = (fn: () => unknown, timeout = 15000) => expect.poll(fn, { timeout, interval: 30 });
@@ -30,6 +29,7 @@ beforeAll(() => {
 afterAll(() => { if (owned) docker('stop', '-t', '0', container); });
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'lc-worker-stop-'));
+  fixture=createWorkerFixture(root);
   vi.stubEnv('JOBS_DATA_DIR', file('jobs'));
   vi.stubEnv('OUTPUTS_DIR', file('outputs'));
   vi.stubEnv('DB_PATH', file('db.sqlite'));
@@ -55,34 +55,26 @@ exec "$FIXTURE_PYTHON" "$@"
 `, { mode: 0o755 });
 });
 afterEach(async () => {
-  try {await cleanupWorkerFixture({root,python,guards,child,closeQueue:()=>queue.close(),closeDatabase,restoreEnvironment:()=>vi.unstubAllEnvs()});}
+  const owner=fixture,ownedQueue=queue;
+  try {await cleanupWorkerFixture({root:owner.root,python,guards:owner.guards,child,closeQueue:()=>ownedQueue.close(),closeDatabase,restoreEnvironment:()=>vi.unstubAllEnvs()});}
   finally {child=undefined;}
-
 });
 
 function launch(extra: Record<string, string> = {}) {
-  log = ''; messages = [];
+  output = {text:''}; messages = [];const capture=output;
   child = fork('scripts/worker.ts', [], { execArgv: ['--import', 'tsx', ...(existsSync(file('broker-fault')) ? ['--import', './tests/fixtures/worker-broker-faults.mjs'] : [])], silent: true, env: {
     PATH: process.env.PATH, HOME: root, NODE_ENV: 'test', DB_PATH: file('db.sqlite'), REDIS_URL: process.env.REDIS_URL,
     JOBS_DATA_DIR: file('jobs'), OUTPUTS_DIR: file('outputs'), RECOVERY_TEST_ROOT: root,
     LC_FOUNDATION_FIXTURE: path.basename(root), FIXTURE_PYTHON: python, PYTHON: file('python'), LECTURE_TEST_ADAPTER: 'frozen', LECTURE_WORKER_START_PAUSED: '1',
     ...extra,
   }});
-  child.stdout!.on('data', chunk => { log += chunk; });
-  child.stderr!.on('data', chunk => { log += chunk; });
-  child.on('message', raw => {
-    const msg = raw as { protocol: number; type: string; guardId: string; identity: GuardIdentity; evidence?: WorkloadCleanupEvidence };
-    if (msg.protocol !== 1) return;
-    messages.push(msg.type);
-    if (msg.type === 'guard-register') {
-      guards.set(msg.guardId, msg.identity);
-      send('guard-registered', { guardId: msg.guardId });
-    }
-    if (msg.type === 'workload-cleaned' && msg.evidence?.guardId === msg.guardId &&
-        msg.evidence.guard === 'reaped' && ['terminated','never-started'].includes(msg.evidence.workload)) {
-      guards.delete(msg.guardId);
-    }
-  });
+  child.stdout!.on('data', chunk => { capture.text += chunk; });
+  child.stderr!.on('data', chunk => { capture.text += chunk; });
+  const owner=fixture,worker=child,mailbox=messages;
+  worker.on('message',owner.listen(guardId=>{
+    if(worker.connected)worker.send({protocol:1,type:'guard-registered',guardId});
+  },type=>mailbox.push(type)));
+
 }
 function send(type: string, fields = {}) { child!.send({protocol: 1, type, ...fields}); }
 async function ready(extra?: Record<string, string>) {
@@ -146,7 +138,7 @@ it.each(['guard-death', 'shutdown-guard-death', 'self-escalation', 'unknown'] as
     await fs.writeFile(file('model-control'), 'guard');
     const d = await dispatch(), next = await dispatch(); send('worker-start');
     await poll(() => existsSync(file('descendant'))).toBe(true);
-    const [id] = guards.values();
+    const [id] = fixture.guards.values();
     expect(id).toBeDefined();
     const before = await snapshot(d);
     await fs.writeFile(file('hold-scan'), id.guardId);
@@ -163,12 +155,12 @@ it.each(['guard-death', 'shutdown-guard-death', 'self-escalation', 'unknown'] as
     expect(before.token).toBeTruthy();
     expect(getJob(next.jobId)?.runToken).toBeUndefined();
     expect(messages).not.toContain('worker-stopped');
-    expect(guards.has(id.guardId)).toBe(true);
+    expect(fixture.guards.has(id.guardId)).toBe(true);
     if (mode === 'unknown') {
       await poll(() => child!.exitCode, 6000).toBe(1);
       expect(await snapshot(d)).toMatchObject({state:'active', attemptsMade:0, token:before.token});
-      expect(messages).not.toContain('worker-stopped'); expect(guards.has(id.guardId)).toBe(true);
-      expect(log).toContain('"service":"worker","code":"cleanup-uncertain"');
+      expect(messages).not.toContain('worker-stopped'); expect(fixture.guards.has(id.guardId)).toBe(true);
+      expect(output.text).toContain('"service":"worker","code":"cleanup-uncertain"');
       return;
     }
     await fs.rm(file('hold-scan'));
@@ -180,12 +172,12 @@ it.each(['guard-death', 'shutdown-guard-death', 'self-escalation', 'unknown'] as
       await poll(() => getJob(next.jobId)?.runToken).toBeTruthy();
       send('worker-stop', {budgetMs: 14000}); await stopped();
     }
-    expect(guards.has(id.guardId)).toBe(false);
+    expect(fixture.guards.has(id.guardId)).toBe(false);
   });
 it.each([{NODE_ENV:'production', LECTURE_TEST_ADAPTER:'frozen'}, {NODE_ENV:'test', LECTURE_TEST_ADAPTER:'./private-DO-NOT-LOG'}])(
   'rejects an unauthorized adapter before readiness', async overrides => {
     launch(overrides); await poll(() => child!.exitCode, 4000).toBe(1);
-    expect(messages).not.toContain('worker-ready'); expect(log).not.toContain('private-DO-NOT-LOG');
+    expect(messages).not.toContain('worker-ready'); expect(output.text).not.toContain('private-DO-NOT-LOG');
   });
 it('preserves the nonterminal dispatch when Redis stops answering during shutdown', async () => {
   await ready(); await fs.writeFile(file('model-control'), 'hold');
@@ -214,7 +206,7 @@ it('can be stopped during a Redis readiness wait', async () => {
   docker('pause', container);
   try {
     launch();
-    await poll(() => log.includes('"operation":"startup"')).toBe(true);
+    await poll(() => output.text.includes('"operation":"startup"')).toBe(true);
     send('worker-stop', {budgetMs: 4000});
     await stopped();
     expect(messages).not.toContain('worker-ready');
@@ -235,7 +227,7 @@ it('keeps a replacement SQLite claim untouched when the stale delivery returns t
 it('starts standalone intake after readiness and drains on SIGINT', async () => {
   await fs.writeFile(file('model-control'), 'hold');
   launch({LECTURE_WORKER_START_PAUSED: '0'});
-  await poll(() => log.includes('[worker] ready')).toBe(true);
+  await poll(() => output.text.includes('[worker] ready')).toBe(true);
   const d = await dispatch();
   await poll(() => existsSync(file('model-reached'))).toBe(true);
   child!.kill('SIGINT');
@@ -247,14 +239,14 @@ it('forces a blocked drain on a second signal without acknowledging the delivery
   await ready(); await fs.writeFile(file('model-control'), 'guard');
   const d = await dispatch(); send('worker-start');
   await poll(() => existsSync(file('descendant'))).toBe(true);
-  const [identity] = guards.values();
+  const [identity] = fixture.guards.values();
   await fs.writeFile(file('hold-scan'), identity.guardId);
   const before = await snapshot(d);
   child!.kill('SIGTERM'); await poll(() => existsSync(file('scanning'))).toBe(true);
   child!.kill('SIGINT'); await poll(() => child!.exitCode, 1500).toBe(1);
   expect(await snapshot(d)).toMatchObject({state:'active', attemptsMade:0, token:before.token});
   expect(messages).not.toContain('worker-stopped');
-  expect(guards.has(identity.guardId)).toBe(true);
+  expect(fixture.guards.has(identity.guardId)).toBe(true);
 });
 
 it('counts a model timeout already in guard cleanup when shutdown arrives', async () => {
@@ -309,7 +301,7 @@ it.each([0, 2])('preserves %i previous attempts when a competing SQLite writer b
     expect(await snapshot(d)).toMatchObject({state:'active', token:before.runToken, status:before.status});
     expect(getJob(d.jobId)).toEqual(before);
     expect(getJob(next.jobId)?.runToken).toBeUndefined();
-    expect(log).not.toMatch(/SQLITE_BUSY|SqliteError|Database error:|database is locked/);
+    expect(output.text).not.toMatch(/SQLITE_BUSY|SqliteError|Database error:|database is locked/);
   } finally { if (writer.inTransaction) writer.exec('ROLLBACK'); writer.close(); }
 });
 it('preserves the dispatch on an indeterminate SQLite completion recheck', async () => {
@@ -324,7 +316,7 @@ it('preserves the dispatch on an indeterminate SQLite completion recheck', async
   expect(await snapshot(d)).toMatchObject({state:'active', token:before!.runToken, attemptsMade:0});
   expect(child!.exitCode).toBe(1);
   expect(messages).not.toContain('worker-stopped');
-  expect(log).not.toContain('private-settlement-read');
+  expect(output.text).not.toContain('private-settlement-read');
 });
 it.each(['release','withhold'])('joins a retired producer close on startup failure (%s)', async mode => {
   await fs.writeFile(file('broker-fault'), 'init');
@@ -337,7 +329,7 @@ it.each(['release','withhold'])('joins a retired producer close on startup failu
   await poll(() => child!.exitCode, 3000).toBe(1);
   expect(existsSync(file('producer-closed'))).toBe(mode === 'release');
   expect(messages.includes('worker-stopped')).toBe(mode === 'release');
-  expect(log).not.toContain('private-init-failure');
+  expect(output.text).not.toContain('private-init-failure');
 });
 it('closes the service after a rejected intake loop and survives a transient error event', async () => {
   await fs.writeFile(file('broker-fault'), 'run');
@@ -350,7 +342,7 @@ it('closes the service after a rejected intake loop and survives a transient err
   await poll(() => child!.exitCode, 2500).toBe(1);
   expect(existsSync(file('producer-closed'))).toBe(true);
   expect(existsSync(file('database-closed'))).toBe(true);
-  expect(log).not.toMatch(/private-intake-failure|private-transient-event/);
+  expect(output.text).not.toMatch(/private-intake-failure|private-transient-event/);
 });
 
 it.each(['within', 'late'])('shares the first startup teardown deadline across both closes (%s)', async timing => {

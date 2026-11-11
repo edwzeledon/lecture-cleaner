@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFileSync, type ChildProcess } from 'node:child_process';
-import type { GuardIdentity } from '../../lib/processing/command-types';
+import type { GuardIdentity, WorkloadCleanupEvidence } from '../../lib/processing/command-types';
 /** This is the actual worker-shutdown afterEach implementation. Unknown guard
  * recovery cannot kill the runner, discard identity, or skip independent closes. */
 export async function cleanupWorkerFixture(options:{root:string;python:string;guards:Map<string,GuardIdentity>;child?:ChildProcess;closeQueue:()=>unknown;closeDatabase:()=>unknown;restoreEnvironment:()=>void}) {
@@ -17,4 +17,17 @@ export async function cleanupWorkerFixture(options:{root:string;python:string;gu
   await attempt(options.closeQueue);await attempt(options.closeDatabase);await attempt(options.restoreEnvironment);
   if(!failures.length)await attempt(()=>fs.rm(root,{recursive:true,force:true}));
   if(failures.length)throw new AggregateError(failures,'Worker fixture teardown incomplete; retained '+root);
+}
+
+/** Each root owns its retained records and every listener closes over that map. */
+export function createWorkerFixture(root:string){
+  const guards=new Map<string,GuardIdentity>();
+  return {root,guards,listen(acknowledge:(guardId:string)=>void,observe:(type:string)=>void=()=>{}){
+    return (raw:unknown)=>{
+      const msg=raw as {protocol:number;type:string;guardId:string;identity:GuardIdentity;evidence?:WorkloadCleanupEvidence};
+      if(msg.protocol!==1)return;observe(msg.type);
+      if(msg.type==='guard-register'){guards.set(msg.guardId,msg.identity);acknowledge(msg.guardId);}
+      if(msg.type==='workload-cleaned'&&msg.evidence?.guardId===msg.guardId&&msg.evidence.guard==='reaped'&&['terminated','never-started'].includes(msg.evidence.workload))guards.delete(msg.guardId);
+    };
+  }};
 }
