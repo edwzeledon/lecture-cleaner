@@ -135,7 +135,7 @@ async function main() {
     startedAt: new Date().toISOString(), baseline: git(roots.baseline, 'rev-parse', 'HEAD'), candidate: git(roots.candidate, 'rev-parse', 'HEAD'),
     candidateDiff: git(roots.candidate, 'diff', '--stat'), fixtureManifestSha256: await digest(path.join(dir, 'pipeline-manifest.json')),
     measuredSourceSha256: Object.fromEntries(await Promise.all(['lib/processing/orchestrator.ts', 'lib/processing/media-validate.ts', 'lib/processing/artifact-store.ts',
-      'lib/processing/command-host.ts', 'lib/processing/process-group.ts', 'lib/render/video.ts', 'scripts/benchmark-recovery.ts', 'scripts/benchmark-recovery-adapter.ts']
+      'lib/processing/command-host.ts', 'lib/processing/process-group.ts', 'lib/render/video.ts', 'scripts/benchmark-recovery.ts', 'scripts/benchmark-recovery-adapter.ts', 'scripts/benchmark-recovery-state.ts']
       .map(async file => [file, await digest(path.join(roots.candidate, file))]))),
     protocol: 'sequential AB/BA/AB; setup/provider freeze/checkpoint outside processing; equal replay copy inside fresh; real processRun and SQLite commit',
     filesystem: command('df', ['-h', out]), loadAtStart: os.loadavg(), pairs: Number(values.pairs) };

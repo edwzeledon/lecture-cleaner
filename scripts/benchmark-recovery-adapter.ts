@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { digest, type PipelineFixture } from './fixtures/recovery-media';
 import { summarizeSpans, type Mode, type Observation, type Span } from './benchmark-recovery';
+import { createArtifactAccounting, expectedSeedInventory, verifySeedInventory, verifySelectionIdentities } from './benchmark-recovery-state';
 
 export async function runSample(root: string, fixtureDir: string, name: string, mode: Mode): Promise<Observation> {
   if (process.env.OFFLINE !== '1') throw Error('OFFLINE=1 is required.');
@@ -41,7 +42,7 @@ export async function runSample(root: string, fixtureDir: string, name: string, 
   let seed = mode !== 'fresh' && phase === 'setup', recording = false, sequence = 0;
   const spans: Span[] = [], commands: any[] = [], events: any[] = [], selections: any[] = [];
   const parents = new AsyncLocalStorage<string>();
-  const reusedKeys = new Set<string>(), regeneratedKeys = new Set<string>();
+  let accounting = createArtifactAccounting([]), processingStarted = false;
   let renderStart = 0, finalizationStart = 0, committedAt = 0;
   const names: Record<string, string> = {
     renderScene: 'scene-render', concatScenes: 'stitch', addChapters: 'chapters', makeThumbnail: 'thumbnail',
@@ -103,8 +104,13 @@ export async function runSample(root: string, fixtureDir: string, name: string, 
         }
         if (recording && key === 'concatScenes') finalizationStart = performance.now();
         const observe = (value: any) => {
-          if (recording && key === 'getSelectedArtifact' && value) reusedKeys.add(args[1]);
-          if (recording && key === 'publishArtifact' && value?.outcome === 'available') regeneratedKeys.add(args[1]);
+          if (recording && (key === 'getSelectedArtifact' || key === 'publishArtifact')) accounting.observe(String(key), args[1], value);
+          if (recording && key === 'ensureDeckBundle' && value?.directory) {
+            const selected = db.readArtifactSelection(args[0].jobId, 'deck_bundle');
+            if (selected?.outcome === 'available' && selected.filePath === path.join(value.directory, 'manifest.json')) {
+              accounting.observe('getSelectedArtifact', 'deck_bundle', selected);
+            }
+          }
           if (recording && key === 'completeRun' && value === true) committedAt = performance.now();
           return value;
         };
@@ -237,8 +243,17 @@ export async function runSample(root: string, fixtureDir: string, name: string, 
     } else if (phase === 'setup' && !db.releaseRun(run)) {
       throw Error('Fresh setup claim release failed.');
     }
-    const selectedRows = () => db.getDatabase().prepare('SELECT logical_key AS key, file_path AS file, sha256, size FROM selected_artifacts WHERE job_id=? AND outcome=\'available\' ORDER BY logical_key').all(jobId) as any[];
-    const seeded = selectedRows();
+    const allSelectedRows = () => db.getDatabase().prepare(`SELECT job_id AS jobId, logical_key AS key, outcome,
+      file_path AS file, sha256, size, fingerprint, producer_token AS producerToken, generation, duration, warning
+      FROM selected_artifacts WHERE job_id=? ORDER BY logical_key`).all(jobId) as any[];
+    const selectedRows = () => allSelectedRows().filter(row => row.outcome === 'available');
+    const admission = allSelectedRows();
+    verifySeedInventory(expectedSeedInventory(fixture, mode, candidate, script.scenes), admission, mode !== 'fresh');
+    if (phase === 'process') {
+      if (!Array.isArray(saved.admissionSelections)) throw Error('Verified setup selected-identity snapshot is missing.');
+      verifySelectionIdentities(saved.admissionSelections, admission, true);
+    }
+    const seeded = admission.filter(row => row.outcome === 'available');
     function expectedSource(key: string): string | null {
       if (key === 'script') return fixture.script.sha256;
       if (/^audio\//.test(key)) return fixture.audio.sha256;
@@ -258,26 +273,30 @@ export async function runSample(root: string, fixtureDir: string, name: string, 
     const before = await footprint(work, seeded);
     const setupMs = saved?.setupMs ?? performance.now() - setupStart;
     if (phase === 'setup') {
-      await fsp.writeFile(path.join(work, 'setup.json'), JSON.stringify({ jobId, generation: dispatch.generation, setupMs, retryFootprints }));
+      await fsp.writeFile(path.join(work, 'setup.json'), JSON.stringify({ jobId, generation: dispatch.generation, setupMs, retryFootprints, admissionSelections: admission }));
       return { outcome: 'setup-ready', inputIdentity: fixture.identity };
     }
     const claimStart = performance.now(); run = claim();
     const claimMs = performance.now() - claimStart, restartToClaimMs = performance.now();
     seed = false;
+    accounting = createArtifactAccounting(admission);
     recording = true;
+    processingStarted = true;
     const start = performance.now();
     await orchestrator.processRun({ ...run, attempt: mode === 'fresh' ? 0 : 1 });
     const end = performance.now(); recording = false;
     const job = db.getJob(jobId);
     if (job.status !== 'COMPLETED' || !committedAt || !renderStart || !finalizationStart) throw Error('Pipeline did not commit a complete timed output.');
     const afterRows = selectedRows();
+    verifySelectionIdentities(admission, allSelectedRows());
     for (const artifact of afterRows) {
       if (await digest(artifact.file) !== artifact.sha256) throw Error('Completed artifact checksum mismatch.');
       const expected = expectedSource(artifact.key);
       if (expected && artifact.sha256 !== expected) throw Error('Completed selected input differs from frozen reference: ' + artifact.key);
     }
     for (const artifact of seeded) if (await digest(artifact.file) !== artifact.sha256) throw Error('Seeded immutable artifact changed.');
-    const reusedClips = [...reusedKeys].filter(key => key.startsWith('clip/')).length;
+    const counters = accounting.snapshot();
+    const reusedClips = counters.reusedClips;
     if (mode !== 'fresh' && reusedClips !== checkpointIndex + 1) throw Error('Expected selected clips were not reused.');
     for (const event of events) if (event.phase === 'end' && event.cleanupMs !== undefined) cleanup.push(event.cleanupMs);
     return { outcome: 'success', inputIdentity: fixture.identity, totalMs: committedAt - start, admissionToReturnMs: end - start,
@@ -285,7 +304,8 @@ export async function runSample(root: string, fixtureDir: string, name: string, 
       validationMs: spans.filter(s => s.name === 'validate-video' && s.start >= finalizationStart).reduce((n, s) => n + s.end - s.start, 0),
       setupMs, claimMs, restartToClaimMs, retryFootprints: saved.retryFootprints,
       restartLimit: 'Fresh processing process startup through direct SQLite claim of already-delivered dispatch; Redis/BullMQ reconciliation is not included.',
-      reusedCount: reusedKeys.size, reusedClips, regeneratedCount: regeneratedKeys.size, regeneratedClips: [...regeneratedKeys].filter(k => k.startsWith('clip/')).length,
+      ...counters, accountingSchema: 'admission-selected-identity-v1', admissionSnapshot: admission, processingStarted,
+      regeneratedMetric: 'Unique available logical keys successfully published through publishArtifact during processing; excludes deck-bundle selectPublishedArtifact, completeRun package selections, unavailable markers and unsuccessful generation attempts.',
       selectedBefore: selections, footprintBefore: before, footprintAfter: await footprint(work, afterRows),
       timings: summarizeSpans(spans), spans: spans.map(s => ({ ...s, start: s.start - start, end: s.end - start })),
       guardedStartup: { count: guardStarts.length, totalMs: guardStarts.reduce((a, b) => a + b, 0), samplesMs: guardStarts },
@@ -307,9 +327,8 @@ export async function runSample(root: string, fixtureDir: string, name: string, 
     }
     await inspect(work);
     return { outcome: 'correctness-failure', inputIdentity: fixture.identity, error: error instanceof Error ? error.message : String(error),
-      failedDuring: seed ? 'checkpoint-setup' : recording ? 'processing' : 'setup', mediaEvidence,
-      reusedCount: reusedKeys.size, reusedClips: [...reusedKeys].filter(key => key.startsWith('clip/')).length,
-      regeneratedCount: regeneratedKeys.size, regeneratedClips: [...regeneratedKeys].filter(key => key.startsWith('clip/')).length,
+      failedDuring: processingStarted ? 'processing' : phase === 'process' ? 'admission' : seed ? 'checkpoint-setup' : 'setup', mediaEvidence,
+      ...accounting.snapshot(), accountingSchema: 'admission-selected-identity-v1', processingStarted,
       selectedBefore: selections,
       ...(db && { footprintAfter: await footprint(work, db.getDatabase().prepare('SELECT logical_key AS key, file_path AS file FROM selected_artifacts WHERE outcome=\'available\'').all()) }),
       selectionEvidence: db?.getDatabase().prepare('SELECT logical_key, sha256, size FROM selected_artifacts ORDER BY logical_key').all(),
