@@ -85,7 +85,9 @@ export function healthReady(value:unknown):boolean {
 /** ID is recorded before docker start; create never starts the Redis workload. */
 export function createManagedRedis(config:LocalConfig,command:Command,ping:()=>Promise<void>,signal:AbortSignal=new AbortController().signal) {
   let owned:string|undefined;
-  const compose=['compose','--project-directory',config.cwd,'-f',path.join(config.cwd,'compose.yaml')];
+  const compose=['compose','--project-directory',config.cwd,
+    ...(config.testComposeProject ? ['-p',config.testComposeProject] : []),
+    '-f',path.join(config.cwd,config.testComposeProject ? 'compose.test.yaml' : 'compose.yaml')];
   const ids=async(signal?:AbortSignal)=>{
     const result=(await command('docker',[...compose,'ps','--all','--quiet','redis'],signal)).trim();
     if(result&&!/^[a-f0-9]{12,64}$/.test(result))throw new Error('Redis container identity unavailable.');

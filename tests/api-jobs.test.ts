@@ -79,6 +79,21 @@ describe('POST /api/jobs (v4: slides required, transcript optional)', () => {
     expect((await res.json()).error).toMatch(/transcript/i);
   });
 
+  it('keeps raw failing conversion stdout and stderr out of HTTP errors', async () => {
+    const bin=fs.mkdtempSync(path.resolve('.test-artifacts/conversion-canary-'));
+    const originalPath=process.env.PATH;
+    fs.writeFileSync(path.join(bin,'soffice'),'#!/bin/sh\necho PRIVATE_HTTP_STDOUT_CANARY\necho PRIVATE_HTTP_STDERR_CANARY >&2\nexit 1\n',{mode:0o755});
+    process.env.PATH=bin+path.delimiter+originalPath;
+    try {
+      const form=new FormData();form.set('slides',new File(['PRIVATE_HTTP_INPUT_CANARY'],'canary.pptx'));
+      const res=await POST(makeRequest(form));expect(res.status).toBe(500);
+      expect(await res.text()).not.toMatch(/PRIVATE_HTTP_(?:STDOUT|STDERR|INPUT)_CANARY/);
+      const row=db.getAllJobs().find(row=>row.originalFilename==='canary.pptx');
+      expect(row?.status).toBe('FAILED');expect(row?.queueGeneration).toBe(0);
+      expect(row?.errorMessage).not.toContain('PRIVATE_HTTP_');
+    } finally {process.env.PATH=originalPath;fs.rmSync(bin,{recursive:true,force:true});}
+  });
+
   it('creates a slides-only job (201) and stores the context', async () => {
     const form = new FormData();
     form.set('slides', pdfFile());

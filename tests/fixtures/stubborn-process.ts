@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [root, mode = 'stay', role = 'leader'] = process.argv.slice(2);
@@ -20,3 +20,9 @@ if (role === 'leader') {
   }
 }
 writeFileSync(join(root, role), String(process.pid));
+
+if (role === 'leader' && process.env.RECOVERY_TEST_ROOT && process.env.LECTURE_GUARD_WITNESS) {
+  const [guardId,processStartToken]=process.env.LECTURE_GUARD_WITNESS.split('/');
+  appendFileSync(join(root,'guards.jsonl'),JSON.stringify({guardId,processStartToken,pid:process.ppid,pgid:process.ppid,
+    payloadPid:process.pid,...JSON.parse(process.env.LC_TEST_RUN||'{}')})+'\n');
+}

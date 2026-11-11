@@ -199,13 +199,15 @@ async function decode(input: string, plan: Awaited<ReturnType<typeof expectation
     }
   }
   const maps = plan.streams.flatMap(s => ['-map', s.kind === 'audio' ? '0:a:0' : '0:V:0']);
-  const video = plan.streams.some(s => s.kind === 'video');
+  const video = plan.streams.find(s => s.kind === 'video');
   // Each mapped stream retains its own clock and records. Wrapped video frames
   // avoid a raw pixel copy; no mux-level timestamp is used as decode evidence.
+  // An explicit physical clock also works on FFmpeg versions predating the
+  // symbolic encoder time-base keyword, without rounding to the frame rate.
   try {
     await runCommand('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-copyts',
       ...plan.demuxOptions, '-i', input, ...maps, '-c:a', 'pcm_s16le',
-      ...(video ? ['-fps_mode:v', 'passthrough', '-enc_time_base:v', 'demux', '-c:v', 'wrapped_avframe'] : []),
+      ...(video ? ['-fps_mode:v', 'passthrough', '-enc_time_base:v', `${video.timeBase.num}/${video.timeBase.den}`, '-c:v', 'wrapped_avframe'] : []),
       '-f', 'framecrc', 'pipe:1'], ctx, { stdout: { mode: 'lines', maxLineBytes: 1024, onLine }, stderrTailBytes: 4096 });
   } catch (error) {
     if (error instanceof Error && error.message === 'Command execution failed.' && !('code' in error)) {

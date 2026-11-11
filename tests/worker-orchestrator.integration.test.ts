@@ -267,3 +267,45 @@ test('compatibility submissions await real BullMQ delivery behind an active work
     finally { await fs.rm(root, { recursive: true, force: true }); }
   }
 });
+
+test('actual standalone entrypoint preserves a renamed final package interruption and completes on restart',async()=>{
+  const {startLocalApp,waitFor}=await import('./helpers/local-app');
+  const {createHash}=await import('node:crypto');
+  const app=await startLocalApp({start:false});
+  try{
+    await app.checkpoint.set('final_package');let worker=app.standalone();
+    await waitFor(()=>worker.logs.includes('[worker] ready'),Boolean);
+    const id=execFileSync(process.execPath,['--import','tsx','tests/fixtures/launcher-checkpoint.ts','--seed'],{cwd:app.root,env:app.env,encoding:'utf8'}).trim();
+    const reached=await app.checkpoint.reached();expect(reached.key).toBe('final_package');
+    const before=app.read("SELECT logical_key,file_path,sha256 FROM selected_artifacts WHERE job_id=? AND outcome='available' ORDER BY logical_key",id);
+    expect(before.some(row=>row.logical_key==='final_video')).toBe(false);
+    worker.child.kill('SIGINT');expect((await worker.exit).code).toBe(0);
+    const dispatch=(await app.queue.getJob('lecture-'+id+'-g1'))!;
+    expect(await dispatch.getState()).toBe('waiting');expect(dispatch.attemptsMade).toBe(0);
+    expect(app.read('SELECT status,queue_generation,retry_count FROM jobs WHERE id=?',id)[0]).toEqual({status:'QUEUED',queue_generation:1,retry_count:0});
+    await app.checkpoint.release();worker=app.standalone();
+    await waitFor(()=>app.read('SELECT status FROM jobs WHERE id=?',id)[0]?.status,status=>status==='COMPLETED',180000);
+    const after=app.read("SELECT logical_key,file_path,sha256 FROM selected_artifacts WHERE job_id=? AND outcome='available' ORDER BY logical_key",id);
+    for(const selected of before){expect(after).toContainEqual(selected);expect(createHash('sha256').update(await fs.readFile(String(selected.file_path))).digest('hex')).toBe(selected.sha256);}
+    const video=String(after.find(row=>row.logical_key==='final_video')?.file_path);expect(video.startsWith(path.join(app.root,'public/outputs'))).toBe(true);
+    execFileSync('ffmpeg',['-v','error','-xerror','-i',video,'-map','0:v:0','-map','0:a:0','-f','null','-'],{stdio:'pipe'});
+    worker.child.kill('SIGINT');expect((await worker.exit).code).toBe(0);
+  }finally{await app.dispose();}
+});
+
+test('actual standalone entrypoint keeps captured subprocess output and raw provider errors private',async()=>{
+  const {startLocalApp,waitFor}=await import('./helpers/local-app');
+  const app=await startLocalApp({start:false});
+  try{
+    await fs.writeFile(path.join(app.root,'model-control'),'error-canary');const worker=app.standalone();
+    await waitFor(()=>worker.logs.includes('[worker] ready'),Boolean);
+    const id=execFileSync(process.execPath,['--import','tsx','tests/fixtures/launcher-checkpoint.ts','--seed'],{cwd:app.root,env:app.env,encoding:'utf8'}).trim();
+    await waitFor(()=>app.read('SELECT status FROM jobs WHERE id=?',id)[0]?.status,status=>status==='FAILED',90000);
+    const row=app.read('SELECT error_message,retry_count,queue_generation FROM jobs WHERE id=?',id)[0];
+    expect(row).toMatchObject({retry_count:1,queue_generation:1});
+    const reached=(await fs.readFile(path.join(app.root,'raw-canary-reached.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));expect(reached.map(row=>row.attempt)).toEqual([1,2,3]);
+    expect(String(row.error_message)+worker.logs).not.toMatch(/PRIVATE_(?:PROVIDER|CREDENTIAL|LECTURE|STDOUT|STDERR)_CANARY|private\.invalid/);
+    const dispatch=(await app.queue.getJob('lecture-'+id+'-g1'))!;expect(dispatch.attemptsMade).toBe(3);expect(await dispatch.getState()).toBe('failed');
+    worker.child.kill('SIGINT');expect((await worker.exit).code).toBe(0);
+  }finally{await app.dispose();}
+});

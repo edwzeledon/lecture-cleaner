@@ -8,7 +8,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
-    exclude: ['tests/worker-recovery.integration.test.ts', 'tests/worker-orchestrator.integration.test.ts', 'tests/worker-competing.integration.test.ts', 'tests/runtime-foundation.integration.test.ts', 'tests/worker-shutdown.integration.test.ts', '**/node_modules/**'],
+    exclude: ['tests/worker-recovery.integration.test.ts', 'tests/worker-orchestrator.integration.test.ts', 'tests/worker-competing.integration.test.ts', 'tests/runtime-foundation.integration.test.ts', 'tests/worker-shutdown.integration.test.ts', 'tests/local-recovery.integration.test.ts', '**/node_modules/**'],
     fileParallelism: false, // tests share one SQLite file
     globalSetup: './tests/global-setup.ts',
     testTimeout: 120_000, // TTS + ffmpeg integration tests are slow

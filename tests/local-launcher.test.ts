@@ -25,6 +25,24 @@ describe('local configuration', () => {
       expect(resolveLocalConfig(cwd,{NODE_ENV:'test',REDIS_URL:url}).managedRedis).toBe(false);
     }
   });
+  it('doubly gates isolated managed Redis overrides and rejects conflicting external URLs', async () => {
+    const cwd = await project();
+    const overrides = { LECTURE_TEST_MANAGED_REDIS_PORT:'46379', LECTURE_TEST_COMPOSE_PROJECT:'lc-task10-123' };
+    for (const gate of [{}, {NODE_ENV:'test'}, {NODE_ENV:'production',LECTURE_TEST_ADAPTER:'frozen'}]) {
+      expect(() => resolveLocalConfig(cwd,{...overrides,...gate} as NodeJS.ProcessEnv)).toThrow();
+    }
+    const config = resolveLocalConfig(cwd,{...overrides,NODE_ENV:'test',LECTURE_TEST_ADAPTER:'frozen'});
+    expect(config.managedRedis).toBe(true);
+    expect(config.redisUrl).toBe('redis://127.0.0.1:46379/0');
+    expect(config.env.REDIS_TEST_PORT).toBe('46379');
+    expect(config.testComposeProject).toBe('lc-task10-123');
+    for (const invalid of [{LECTURE_TEST_MANAGED_REDIS_PORT:'6379'}, {LECTURE_TEST_MANAGED_REDIS_PORT:'0'},
+      {LECTURE_TEST_MANAGED_REDIS_PORT:'4.2'}, {LECTURE_TEST_COMPOSE_PROJECT:'../private'}, {LECTURE_TEST_COMPOSE_PROJECT:''},
+      {REDIS_URL:'redis://127.0.0.1:6399'}]) {
+      expect(() => resolveLocalConfig(cwd,{...overrides,NODE_ENV:'test',LECTURE_TEST_ADAPTER:'frozen',...invalid})).toThrow();
+    }
+    expect(() => resolveLocalConfig(cwd,{NODE_ENV:'test',LECTURE_TEST_ADAPTER:'frozen',LECTURE_TEST_MANAGED_REDIS_PORT:'46379'})).toThrow();
+  });
   it('rejects invalid ports, Redis URLs and nested or external outputs', async () => {
     const cwd = await project();
     for (const port of ['', '0','65536','3.2','abc']) expect(() => resolveLocalConfig(cwd,{NODE_ENV:'test',PORT:port})).toThrow();
@@ -141,6 +159,19 @@ describe('foreground launcher lifecycle',()=>{
     try{await h.run;}catch{unexpectedExitCode=1;}
     expect(unexpectedExitCode).not.toBe(0);expect(h.services[1].stopped).toBe(true);
   });
+  it('second signal exits the forced path after owned Redis stop without waiting for unknown application barriers',async()=>{
+    const h=await harness({neverClose:true,shutdownMs:2000});h.controller.abort();h.launcher.force();
+    const result=await Promise.race([h.run.then(()=> 'normal',()=> 'forced'),new Promise<string>(resolve=>setTimeout(()=>resolve('still-waiting'),300))]);
+    try{expect(result).toBe('forced');expect(h.services.every(service=>service.forced)).toBe(true);expect(h.stopped).toEqual(['owned']);}
+    finally{await h.run.catch(()=>{});}
+  });
+  it('joins its owned Redis stop attempt before rejecting a second-signal forced result',async()=>{
+    const gate=deferred();let stopping=false,settled=false;
+    const h=await harness({neverClose:true,shutdownMs:2000,redisStop:async()=>{stopping=true;await gate.promise;}});
+    void h.run.then(()=>{settled=true;},()=>{settled=true;});h.controller.abort();h.launcher.force();
+    await new Promise(resolve=>setTimeout(resolve,20));expect(stopping).toBe(true);expect(settled).toBe(false);
+    gate.resolve();await expect(h.run).rejects.toThrow(/forced/i);expect(h.stopped).toEqual(['owned']);
+  });
   it('bounds second-signal forced cleanup even when verification remains unknown',async()=>{
     const h=await harness({neverClose:true});h.controller.abort();h.launcher.force();
     await expect(h.run).rejects.toThrow(/forced|cleanup/i);
@@ -213,6 +244,20 @@ describe('native resource boundaries',()=>{
     const replaced=createManagedRedis(config,command,async()=>{});await replaced.ready;current='b'.repeat(64);
     await expect(replaced.stop(new AbortController().signal)).rejects.toThrow(/identity/i);
     expect(calls.some(c=>c[0]==='stop')).toBe(false);
+  });
+  it('uses the same owned-container path with only isolated Compose project and mapping changed',async()=>{
+    const cwd=await project(),config=resolveLocalConfig(cwd,{NODE_ENV:'test',LECTURE_TEST_ADAPTER:'frozen',
+      LECTURE_TEST_MANAGED_REDIS_PORT:'46379',LECTURE_TEST_COMPOSE_PROJECT:'lc-task10-unit'});
+    const calls:string[][]=[];let running=false;const id='c'.repeat(64);
+    const resource=createManagedRedis(config,async(_exe,args)=>{
+      calls.push([...args]);if(args.includes('ps'))return id;
+      if(args[0]==='inspect')return JSON.stringify([{Id:id,State:{Running:running}}]);
+      if(args[0]==='start')running=true;if(args[0]==='stop')running=false;return '';
+    },async()=>{});
+    await resource.ready;expect(resource.ownsContainer).toBe(true);await resource.stop(new AbortController().signal);
+    for(const args of calls.filter(args=>args.includes('ps'))){expect(args).toContain('lc-task10-unit');expect(args).toContain(path.join(cwd,'compose.test.yaml'));}
+    expect(calls.filter(args=>args[0]==='stop').map(args=>args.at(-1))).toEqual([id]);
+    expect(calls.join(' ')).not.toMatch(/down|remove|volume/);
   });
   it('waits for an actual Redis PING through transient startup failures',async()=>{
     const cwd=await project(),config=resolveLocalConfig(cwd,{NODE_ENV:'test',REDIS_URL:'redis://remote/1'});let attempts=0;

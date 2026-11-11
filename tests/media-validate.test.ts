@@ -9,6 +9,15 @@ import { av, cutPackets, edgeFormat, encode, omitInteriorRecord } from './helper
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'validate-media-'));
 afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 
+it('validates a fractional video clock on FFmpeg 5.1 and current releases without losing interior frame evidence',async()=>{
+  const media=encode(dir,'fractional-clock.mp4','-f','lavfi','-i','color=c=blue:s=64x64:r=30000/1001:d=2',
+    '-f','lavfi','-i','sine=sample_rate=44100:duration=3','-c:v','libx264','-c:a','aac','-movflags','+faststart');
+  await expect(validateVideo(media,3)).resolves.toMatchObject({duration:expect.any(Number)});
+  const {context,packetCount}=omitInteriorRecord(0);
+  try{await expect(validateVideo(media,3,{context})).rejects.toThrow(/incomplete/i);expect(packetCount()).toBeGreaterThan(10);}
+  finally{await context.scope.close();}
+});
+
 describe('declared totals and decoded evidence', () => {
   it.each([[3, 2], [2, 3], [3, 3]])('validates video %is and audio %is independently', async (v, a) => {
     const unequalTail = av(dir, `tails-${v}-${a}.mp4`, v, a);

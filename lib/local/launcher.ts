@@ -47,10 +47,12 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
     let reserveMs=0;
     const services:Array<{kind:'web'|'worker';child:LocalService}>=[];
     let shutting=false,finished=false,forced=false,failed:Error|undefined,shutdownAt=Infinity;
+    let cleanupVerified=false,forcedResultRequested=false;
     let workerReady=false,workerAcknowledged=false,suppressed=0,uncertaintyReported=false;
     let locks:Awaited<ReturnType<LauncherDependencies['locks']>>|undefined,lockRelease:Promise<void>|undefined;
     let redis:Awaited<ReturnType<LauncherDependencies['redis']>>|undefined,redisStopping:Promise<void>|undefined;
     let webBridge:LocalWebBridge|undefined;
+    let forceResultTimer:ReturnType<typeof setTimeout>|undefined;
     let hardTimer:ReturnType<typeof setTimeout>|undefined,reserveTimer:ReturnType<typeof setTimeout>|undefined,startupTimer:ReturnType<typeof setTimeout>|undefined;
     let hardReject!:(error:Error)=>void,stopResolve!:()=>void;
     const hardBound=new Promise<never>((_,reject)=>{hardReject=reject;});
@@ -85,7 +87,21 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
         if(kind==='worker')child.send({protocol:1,type:'worker-stop',budgetMs:Math.max(0,remaining()-reserveMs)});else child.stop();
       }
     }
-    function force(){stop();forceApplications();void stopRedis().catch(uncertain);}
+    function force(){
+      stop();forceApplications();
+      if(forcedResultRequested)return;forcedResultRequested=true;
+      // Unknown barriers intentionally never settle. Join our Redis stop attempt,
+      // then allow already-settled verification to finish before the forced result.
+      // A blocked Redis stop still has the original absolute watchdog.
+      const finishForced=(redisFailed:boolean)=>{
+        if(finished)return;
+        forceResultTimer=setTimeout(()=>{
+          try{if(redisFailed||!cleanupVerified)uncertain();}
+          finally{hardReject(new LocalLauncherError('forced-stop'));}
+        },0);
+      };
+      void stopRedis().then(()=>finishForced(false),()=>finishForced(true));
+    }
     deps.setCleanupUncertainHandler?.(uncertain);requestForce=force;
     signal.addEventListener('abort',stop,{once:true});
     if(!shutting)startupTimer=setTimeout(()=>{if(!shutting)fail('startup-timeout');},config.limits.startup);
@@ -148,7 +164,7 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
           const worker=services.find(service=>service.kind==='worker');
           if(worker){const result=await worker.child.completion;if(result.admitted&&(!workerAcknowledged||result.code!==0||result.signaled||result.spawnError))failed??=new LocalLauncherError('worker-shutdown');}
           await Promise.all([deps.recover(registry,uncertain),webBridge?.recover()]);
-          await stopRedis();await webBridge?.close();await releaseLocks();
+          await stopRedis();await webBridge?.close();await releaseLocks();cleanupVerified=true;
         }catch{uncertain();await new Promise<void>(()=>{});}
       }
       if(performance.now()>=shutdownAt)forceApplications();
@@ -157,7 +173,7 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
     void lifetime.catch(()=>{});
     try{await Promise.race([lifetime,hardBound]);}
     finally{
-      finished=true;void releaseLocks().catch(uncertain);clearTimeout(startupTimer);clearTimeout(hardTimer);clearTimeout(reserveTimer);hardStop.abort();
+      finished=true;void releaseLocks().catch(uncertain);clearTimeout(startupTimer);clearTimeout(hardTimer);clearTimeout(reserveTimer);clearTimeout(forceResultTimer);hardStop.abort();
       signal.removeEventListener('abort',stop);requestForce=()=>{};
       if(suppressed)deps.diagnostic('local','output-suppressed:'+suppressed);
     }
