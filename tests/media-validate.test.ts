@@ -262,6 +262,70 @@ describe('Opus in Matroska', () => {
     const file = encode(dir, 'mapped-opus.mka', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=5.1:d=1', '-c:a', 'libopus');
     await expect(validateAudio(file)).resolves.toMatchObject({ duration: expect.any(Number) });
   });
+  it.each([false, true])('accepts selected Opus beside a large companion CodecPrivate (private first=%s)', async privateFirst => {
+    const file = encode(dir, 'companion-' + privateFirst + '.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=1',
+      '-map', '0:a', '-map', '0:a', '-c:a:0', 'libopus', '-c:a:1', 'libvorbis', '-q:a:1', '10', '-write_crc32', '0');
+    if (privateFirst) {
+      const bytes = fs.readFileSync(file), codec = bytes.indexOf(Buffer.concat([Buffer.from([0x86, 0x88]), Buffer.from('A_VORBIS')]));
+      expect(codec).toBeGreaterThan(0);
+      const start = bytes.indexOf(Buffer.from([0x63, 0xa2]), codec + 10), sizeAt = start + 2;
+      expect(start).toBeGreaterThan(codec);
+      let width = 1;while (!(bytes[sizeAt] & (1 << (8 - width)))) width++;
+      let size = bytes[sizeAt] & ((1 << (8 - width)) - 1);
+      for (let i = 1; i < width; i++) size = size * 256 + bytes[sizeAt + i];
+      const end = sizeAt + width + size;
+      expect(size).toBeGreaterThan(4096);expect(end).toBeLessThan(bytes.length);
+      fs.writeFileSync(file, Buffer.concat([bytes.subarray(0, codec), bytes.subarray(start, end), bytes.subarray(codec, start), bytes.subarray(end)]));
+    }
+    const streams = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_name,extradata_size', '-of', 'json', file], { encoding: 'utf8' })).streams;
+    expect(streams.map((stream: { codec_name: string }) => stream.codec_name)).toEqual(['opus', 'vorbis']);
+    expect(streams[0].extradata_size).toBe(19);expect(streams[1].extradata_size).toBeGreaterThan(4096);
+    execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-i', file, '-map', '0:a:1', '-f', 'null', '-']);
+    for (const omit of [false, true]) {
+      const context = await opusProbeContext(omit);
+      try { await expect(validateAudio(file, { context })).resolves.toMatchObject({ duration: expect.any(Number) }); }
+      finally { await context.scope.close(); }
+    }
+  });
+  it('accepts the complete standard family-2 Opus mapping', async () => {
+    const file = encode(dir, 'family-two.mka', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=quad:d=1', '-c:a', 'libopus', '-mapping_family', '2');
+    const bytes = fs.readFileSync(file), head = bytes.indexOf('OpusHead');
+    expect(head).toBeGreaterThan(0);expect(bytes[head + 9]).toBe(4);expect(bytes[head + 18]).toBe(2);
+    for (const omit of [false, true]) {
+      const context = await opusProbeContext(omit);
+      try { await expect(validateAudio(file, { context })).resolves.toMatchObject({ duration: 1.008 }); }
+      finally { await context.scope.close(); }
+    }
+  });
+  it('rejects conflicting container delays on otherwise matching Opus tracks', async () => {
+    const file = encode(dir, 'ambiguous-opus.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=1',
+      '-map', '0:a', '-map', '0:a', '-c:a', 'libopus', '-write_crc32', '0');
+    const bytes = fs.readFileSync(file), cluster = bytes.indexOf(Buffer.from([0x1f, 0x43, 0xb6, 0x75])), positions: number[] = [];
+    for (let at = 0; (at = bytes.indexOf(Buffer.from([0x56, 0xaa, 0x83]), at)) >= 0 && at < cluster; at += 3) positions.push(at);
+    expect(positions).toHaveLength(2);expect(bytes.readUIntBE(positions[1] + 3, 3)).toBe(6500000);
+    bytes.writeUIntBE(6500001, positions[1] + 3, 3);fs.writeFileSync(file, bytes);
+    await expect(validateAudio(file)).rejects.toThrow('Invalid Opus codec delay.');
+  });
+  it.each(['channel count', 'missing map', 'map index', 'zero streams', 'family three'])(
+    'rejects malformed family-2 evidence or an unsupported different layout: %s', async kind => {
+      const file = encode(dir, 'family-two-invalid-' + kind + '.mka', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=quad:d=1', '-c:a', 'libopus', '-mapping_family', '2');
+      const bytes = fs.readFileSync(file), at = bytes.indexOf('OpusHead');
+      expect(at).toBeGreaterThan(0);
+      for (const omit of [false, true]) {
+        const context = await opusProbeContext(omit, stream => {
+          let header = Buffer.from(bytes.subarray(at, at + 25));
+          if (kind === 'channel count') { header[9] = 5;header = Buffer.concat([header, Buffer.from([0])]); }
+          else if (kind === 'missing map') header = header.subarray(0, 24);
+          else if (kind === 'map index') header[24] = header[19] + header[20];
+          else if (kind === 'zero streams') { header[19] = 0;header[20] = 0; }
+          else header[18] = 3;
+          stream.extradata = '\n' + Array.from({ length: Math.ceil(header.length / 16) }, (_, line) =>
+            (line * 16).toString(16).padStart(8, '0') + ': ' + header.subarray(line * 16, line * 16 + 16).toString('hex').match(/.{1,4}/g)!.join(' ') + '  .').join('\n');
+        });
+        try { await expect(validateAudio(file, { context })).rejects.toThrow('Invalid Opus codec delay.'); }
+        finally { await context.scope.close(); }
+      }
+    });
   it.each([false, true])('retains the container tail bound with contradictory pre-skip (omitted field=%s)', async omit => {
     const original = encode(dir, 'contradictory-' + omit + '.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=3',
       '-c:a', 'libopus', '-cluster_time_limit', '150');

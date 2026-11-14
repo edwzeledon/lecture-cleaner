@@ -21,8 +21,10 @@ export function opusHeader(dump?: string): Buffer {
   if (family === 0) {
     if (channels > 2) throw invalid();
   } else {
-    // RFC7845 families 1/255 carry stream/coupled counts and one map per channel.
-    if (![1, 255].includes(family) || (family === 1 && channels > 8) || header.length < 21 + channels) throw invalid();
+    // RFC 8486 family 2 uses the same table as 1/255; family 3 uses a matrix.
+    const ambisonic = (count: number) => count > 0 && count <= 225 && Number.isInteger(Math.sqrt(count));
+    if (![1, 2, 255].includes(family) || (family === 1 && channels > 8) ||
+        (family === 2 && !ambisonic(channels) && !ambisonic(channels - 2)) || header.length < 21 + channels) throw invalid();
     const streams = header[19], coupled = header[20];
     if (!streams || coupled > streams || streams + coupled > 255 ||
         header.subarray(21, 21 + channels).some(value => value !== 255 && value >= streams + coupled)) throw invalid();
@@ -82,20 +84,23 @@ export async function matroskaOpusDelay(input: string, header: Buffer, ctx: Oper
       for await (const segment of elements(0, stat.size)) if (segment.id === 0x18538067) {
         for await (const tracks of elements(segment.data, segment.end)) if (tracks.id === 0x1654ae6b) {
           for await (const entry of elements(tracks.data, tracks.end)) if (entry.id === 0xae) {
-            let type: number | undefined, codec: Buffer | undefined, privateBytes: Buffer | undefined, delay = 0;
+            let type: number | undefined, codec: Buffer | undefined, privateData: { data: number; end: number } | undefined, delay = 0;
             const seen = new Set<number>();
             for await (const item of elements(entry.data, entry.end)) {
               if (![0x83, 0x86, 0x63a2, 0x56aa].includes(item.id)) continue;
               if (seen.has(item.id)) throw invalid();seen.add(item.id);
               if (item.id === 0x83) type = await uint(item.data, item.end);
               else if (item.id === 0x56aa) delay = await uint(item.data, item.end);
+              else if (item.id === 0x63a2) privateData = item;
               else {
                 if (item.end - item.data > 4096) throw invalid();
-                const bytes = await read(item.data, item.end - item.data);
-                if (item.id === 0x86) codec = bytes;else privateBytes = bytes;
+                codec = await read(item.data, item.end - item.data);
               }
             }
-            if (type === 2 && codec?.equals(Buffer.from('A_OPUS')) && privateBytes?.equals(header)) delays.push(delay);
+            // CodecPrivate can precede CodecID and can be much larger for an
+            // unrelated track. Only a possible exact header match needs a read.
+            if (type === 2 && codec?.equals(Buffer.from('A_OPUS')) && privateData && privateData.end - privateData.data === header.length &&
+                (await read(privateData.data, header.length)).equals(header)) delays.push(delay);
           }
           if (!delays.length || delays.some(value => value !== delays[0])) throw invalid();
           return delays[0] / 1e9;
