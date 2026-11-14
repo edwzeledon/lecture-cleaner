@@ -231,7 +231,81 @@ it('normalizes a delayed Matroska audio tag on its own clock and checks its tail
 });
 
 describe('Opus in Matroska', () => {
-  it.each([2.5, 20, 120])('uses codec-header pre-skip when FFprobe omits initial_padding for %ims packets', async period => {
+  // Real tools/guard remain in use; only the version-dependent probe metadata is varied.
+  async function opusProbeContext(omit: boolean, edit?: (stream: { extradata: string }) => void) {
+    const { createCommandHost } = await import('@/lib/processing/command-host');
+    const { createOperationContext } = await import('@/lib/processing/operation');
+    const host = createCommandHost();
+    return createOperationContext({ emit() {}, commandHost: { ...host, async run(command, args, ctx, options) {
+      const result = await host.run(command, args, ctx, options);
+      if (command !== 'ffprobe' || options?.stdout?.mode !== 'complete') return result;
+      const metadata = JSON.parse(result.stdout);
+      for (const stream of metadata.streams) {
+        if (omit) delete stream.initial_padding;
+        else stream.initial_padding = 312; // The fixture's independent Matroska CodecDelay is 6.5ms.
+        edit?.(stream);
+      }
+      return { ...result, stdout: JSON.stringify(metadata) };
+    } } });
+  }
+  it.each([0.75, 1.25])('keeps genuine Opus offsets and remuxes with both delay metadata paths (%s)', async offset => {
+    const original = encode(dir, 'offset-opus-' + offset + '.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=3',
+      '-c:a', 'libopus', '-output_ts_offset', String(offset));
+    const copy = encode(dir, 'offset-copy-' + offset + '.mka', '-v', 'fatal', '-i', original, '-c', 'copy');
+    for (const omit of [false, true]) {
+      const context = await opusProbeContext(omit);
+      try { for (const file of [original, copy]) await expect(validateAudio(file, { context })).resolves.toMatchObject({ duration: expect.any(Number) }); }
+      finally { await context.scope.close(); }
+    }
+  });
+  it('accepts a complete Opus multichannel mapping header', async () => {
+    const file = encode(dir, 'mapped-opus.mka', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=5.1:d=1', '-c:a', 'libopus');
+    await expect(validateAudio(file)).resolves.toMatchObject({ duration: expect.any(Number) });
+  });
+  it.each([false, true])('retains the container tail bound with contradictory pre-skip (omitted field=%s)', async omit => {
+    const original = encode(dir, 'contradictory-' + omit + '.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=3',
+      '-c:a', 'libopus', '-cluster_time_limit', '150');
+    const bytes = fs.readFileSync(original), head = bytes.indexOf('OpusHead');
+    expect(head).toBeGreaterThan(0);expect(bytes.readUInt16LE(head + 10)).toBe(312);
+    bytes.writeUInt16LE(48312, head + 10);
+    fs.writeFileSync(original, bytes);
+    const cut = bytes.indexOf(Buffer.from([0x1f, 0x43, 0xb6, 0x75]), Math.floor(bytes.length * 0.8));
+    expect(cut).toBeGreaterThan(0);
+    const truncated = original + '.cut.mka';fs.writeFileSync(truncated, bytes.subarray(0, cut));
+    expect(fs.readFileSync(truncated).includes(Buffer.from('00:00:03.008000000'))).toBe(true);
+    const pcm = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode', '-i', truncated,
+      '-map', '0:a:0', '-f', 's16le', 'pipe:1'], { maxBuffer: 512 * 1024 });
+    expect(pcm.length).toBeGreaterThan(0);expect(pcm.length).toBeLessThan(3 * 48000 * 2);
+    const context = await opusProbeContext(omit);
+    try {
+      await expect(validateAudio(original, { context })).resolves.toMatchObject({ duration: 3.008 });
+      await expect(validateAudio(truncated, { context })).rejects.toThrow(/incomplete/i);
+    } finally { await context.scope.close(); }
+  });
+  it.each(['high-bit magic', 'sixteen bytes', 'missing mapping', 'zero streams', 'out-of-range mapping'])(
+    'rejects malformed-present Opus identification evidence: %s', async kind => {
+      const file = encode(dir, 'malformed-' + kind + '.mka', '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=3', '-c:a', 'libopus');
+      if (kind === 'high-bit magic') {
+        const bytes = fs.readFileSync(file);bytes[bytes.indexOf('OpusHead')] = 0xcf;fs.writeFileSync(file, bytes);
+      }
+      for (const omit of [false, true]) {
+        const context = await opusProbeContext(omit, stream => {
+          if (kind === 'high-bit magic') return;
+          const header = Buffer.from('4f707573486561640101380180bb0000000000', 'hex');
+          let malformed = header;
+          if (kind === 'sixteen bytes') malformed = header.subarray(0, 16);
+          else { header[18] = 1; if (kind !== 'missing mapping') malformed = Buffer.concat([header, Buffer.from(kind === 'zero streams' ? [0, 0, 0] : [1, 0, 1])]); }
+          stream.extradata = '\n' + Array.from({ length: Math.ceil(malformed.length / 16) }, (_, line) => {
+            const hex = malformed.subarray(line * 16, line * 16 + 16).toString('hex').match(/.{1,4}/g)!.join(' ');
+            return (line * 16).toString(16).padStart(8, '0') + ': ' + hex + '  .';
+          }).join('\n');
+        });
+        try { await expect(validateAudio(file, { context })).rejects.toThrow('Invalid Opus codec delay.'); }
+        finally { await context.scope.close(); }
+      }
+    });
+
+  it.each([2.5, 20, 120])('uses independent container delay when FFprobe omits initial_padding for %ims packets', async period => {
     const { createCommandHost } = await import('@/lib/processing/command-host');
     const { createOperationContext } = await import('@/lib/processing/operation');
     const host = createCommandHost();
