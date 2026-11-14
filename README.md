@@ -145,7 +145,7 @@ automatic restart loop or Phase 2 durability implementation.
 
 ## Recovery verification
 
-[Phase 1 verification](docs/verification/phase1-recovery.md) records the requirement map, final offline/process/build evidence and platform limits. The user accepted the two measured local performance costs on 2026-11-11; [performance evidence](docs/performance/phase1-recovery.md) preserves their exact scope. A Linux job-API HTML 404 and independent whole-branch review remain open, so this is not blanket Phase 1 acceptance. Deterministic fake-provider tests and the installed-adapter audit do not prove live provider availability.
+[Phase 1 verification](docs/verification/phase1-recovery.md) records the requirement map, final offline/process/build evidence and platform limits. The Opus header/container-clock correction is covered by strict media tests on both supported platforms. The user accepted the two measured local performance costs on 2026-11-11; [performance evidence](docs/performance/phase1-recovery.md) preserves their exact scope. A Linux job-API HTML 404 and independent whole-branch review remain open, so this is not blanket Phase 1 acceptance. Deterministic fake-provider tests and the installed-adapter audit do not prove live provider availability.
 
 ## Learn more
 
