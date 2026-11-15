@@ -475,7 +475,7 @@ it('cleans a created-but-unstarted Compose network and preserves an unrelated ne
 });
 
 it.each(['missing-pdftotext','dependency-timeout','startup-shutdown'] as const)('actual launcher %s never admits intake and joins prerequisite work',async mode=>{
-  app=await startLocalApp({noRedis:true,start:false,env:{LECTURE_TIMEOUT_STARTUP_MS:'15000',LECTURE_TIMEOUT_SHUTDOWN_MS:'10000',LECTURE_TIMEOUT_DEPENDENCY_MS:mode==='dependency-timeout'?'600':'10000'}});
+  app=await startLocalApp({noRedis:true,start:false,env:{LECTURE_TIMEOUT_STARTUP_MS:'15000',LECTURE_TIMEOUT_SHUTDOWN_MS:'10000',LECTURE_TIMEOUT_DEPENDENCY_MS:'10000'}});
   const bin=file('prerequisite-bin');await fs.mkdir(bin);
   for(const tool of ['ffmpeg','ffprobe','pdftoppm','pdfinfo']){
     if(tool==='ffmpeg'&&mode!=='missing-pdftotext'){

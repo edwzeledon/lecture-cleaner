@@ -1,18 +1,20 @@
-import { independentCleanup } from '../helpers/independent-cleanup';
+import { independentCleanup, cleanupRegisteredGuard } from '../helpers/independent-cleanup';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, openSync, closeSync, constants, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, appendFileSync, rmSync, openSync, closeSync, constants, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
-import { createCommandHost } from '../../lib/processing/command-host';
+import { createCommandHost, createGuardRegistry } from '../../lib/processing/command-host';
 import { createOperationContext } from '../../lib/processing/operation';
 import type { GuardIdentity, WorkloadCleanupEvidence } from '../../lib/processing/command-types';
 import { GuardFailureError } from '../../lib/processing/errors';
 
 export async function auditAdapterTakeover() {
   const root = mkdtempSync(path.join(tmpdir(), 'lc-takeover-'));
+  const evidence = mkdtempSync(path.join(tmpdir(), 'lc-takeover-evidence-'));
+  console.info('Adapter takeover evidence '+evidence);
   const python = process.env.PYTHON || 'python3';
   const original = process.env.LC_FOUNDATION_FIXTURE;
   process.env.LC_FOUNDATION_FIXTURE = randomUUID();
@@ -44,9 +46,12 @@ export async function auditAdapterTakeover() {
       ['soffice','soffice',convert(pptx,'pdf'),process.platform==='linux' ? /^soffice\.bin$/ : /^soffice$/],
     ];
     for (const [name, command, argv, expected] of cases) {
+      const registry=createGuardRegistry(),journalErrors:unknown[]=[];
+      function journal(stage:string,data:unknown){try{appendFileSync(path.join(evidence,name+'.jsonl'),JSON.stringify({at:new Date().toISOString(),stage,data})+'\n',{mode:0o600});}catch(error){journalErrors.push(error);}}
+      journal('case',{root,fixture:process.env.LC_FOUNDATION_FIXTURE,platform:process.platform,command,argv});
       let id: GuardIdentity | undefined, cleaned:WorkloadCleanupEvidence | undefined, uncertain = false;
-      const host = createCommandHost({ registerGuard:async value=>{id=value;}, onWorkloadCleaned(_,e){cleaned=e;},
-        onCleanupUncertain(){uncertain=true;} });
+      const host = createCommandHost({ registerGuard:async value=>{id=value;registry.register(value);journal('registered',value);}, onWorkloadCleaned(identity,e){cleaned=e;journal('host-receipt',{identity,e,retired:registry.cleaned(identity,e)});},
+        onCleanupUncertain(){uncertain=true;journal('uncertain',id);} });
       let ended = false;
       const commandResult = host.run(command,argv,ctx,{env}).catch(e=>e).finally(()=>{ended=true;});
       type Row = [number,string,boolean,number,number];
@@ -85,23 +90,28 @@ export async function auditAdapterTakeover() {
         if (observed.some(row=>!row[2] || row[3]!==id!.pgid || row[4]!==id!.pgid)) {
           throw Error(name+' has unverified live group members: '+JSON.stringify(observed));
         }
+        journal('before-injection',{identity:id,observed});
         // Inject guard loss only. The host must perform the workload cleanup.
         execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(id.pid),'SIGKILL'],{timeout:2500});
         while (!ended && !uncertain && performance.now()<until) await delay(20);
         const result = ended ? await commandResult : undefined;
         const survivors = await completeSnapshot(id);
+        journal('before-harness-cleanup',{identity:id,uncertain,ended,error:result?.constructor?.name,cleaned,survivors,pending:registry.size});
         if (uncertain || !ended || !(result instanceof GuardFailureError) || cleaned?.workload!=='terminated' ||
             cleaned.guard!=='reaped' || survivors.length) {
           throw Error(name+' takeover failed: '+JSON.stringify({uncertain,ended,error:result?.constructor?.name,cleaned,survivors}));
         }
         audit.push(name+' ['+observed.map(row=>row[1]).join(',')+']');
-      } catch(error) { primary=error;throw error; }
+      } catch(error) { primary=error;cleanupFailed=true;journal('primary-failure',{error:String(error),identity:id,cleaned,observed,pending:registry.size});throw error; }
       finally {
+        journal('cleanup-start',{identity:id,cleaned,pending:registry.size});
         const failures=await independentCleanup([
           ()=>{if(writer!==undefined)closeSync(writer);},
-          async()=>{if(id){const rows=await completeSnapshot(id);const signals=await independentCleanup(rows.map(([pid])=>()=>execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(pid),'SIGKILL'],{timeout:2500})));if(signals.length)throw new AggregateError(signals);}},
-          ()=>{if(id)execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(id.pid),'SIGKILL'],{timeout:2500});},
+          ()=>cleanupRegisteredGuard(registry,async()=>{if(id){const rows=await completeSnapshot(id);journal('cleanup-snapshot',rows);const signals=await independentCleanup(rows.map(([pid])=>()=>execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(pid),'SIGKILL'],{timeout:2500})));if(signals.length)throw new AggregateError(signals);}}),
+          ()=>cleanupRegisteredGuard(registry,()=>{if(id){journal('pending-leader-signal',id);execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(id.pid),'SIGKILL'],{timeout:2500});}}),
         ]);
+        journal('cleanup-end',{pending:registry.size,errors:failures.map(String),primary:primary?String(primary):null});
+        failures.push(...journalErrors);
         if(failures.length){
           cleanupFailed=true;try{writeFileSync(path.join(root,'unresolved-'+name+'.json'),JSON.stringify({identity:id,errors:failures.map(String)}));}catch(error){failures.push(error);}
           if(!primary)throw new AggregateError(failures,'Adapter cleanup incomplete; retained '+root);
