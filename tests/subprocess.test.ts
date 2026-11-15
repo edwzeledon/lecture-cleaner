@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { beforeEach, afterEach, expect, test, vi } from 'vitest';
 import { spawn, execFileSync, fork, type ChildProcess } from 'node:child_process';
@@ -333,13 +333,46 @@ test.each(['EPERM','oversize','hung'])('inspection %s never authorizes signaling
   owned.add(victim.pid!);
   const previous = process.env.PYTHON; process.env.PYTHON = python;
   let unknown = 0, settled = false;
+  const phases:Array<{phase:string;at:number;pid?:number}>=[],evidence=mode==='hung'?mkdtempSync(path.join(tmpdir(),'lc-inspector-order-evidence-')):undefined;
+  const spawning=channel('child_process');let target:ChildProcess|undefined,restoreSpawn:(()=>void)|undefined,closed=false,matched=false,primary:unknown;
+  const mark=(phase:string,pid?:number)=>phases.push({phase,at:performance.now(),pid});
+  const onClose=()=>{closed=true;mark('close',target?.pid);};
+  const observe=(event:unknown)=>{
+    if(target)return;
+    const child=(event as {process:ChildProcess}).process;
+    const internal=child as unknown as {spawn:(options:{file:string;envPairs?:string[]})=>unknown},original=internal.spawn,descriptor=Object.getOwnPropertyDescriptor(child,'spawn');
+    restoreSpawn=()=>{if(descriptor)Object.defineProperty(child,'spawn',descriptor);else delete (child as unknown as {spawn?:unknown}).spawn;};
+    internal.spawn=function(options){
+      try{
+        const result=original.call(child,options);
+        if(options.file===python&&options.envPairs?.includes('LC_FOUNDATION_FIXTURE='+process.env.LC_FOUNDATION_FIXTURE)){
+          target=child;matched=true;owned.add(child.pid!);child.once('close',onClose);mark('native-spawn',child.pid);
+          // Node arms execFile's own timeout after spawn returns. Hold only this
+          // authenticated fixture setup to make the independent timer win.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,300);mark('setup-return',child.pid);
+          spawning.unsubscribe(observe);
+        }
+        return result;
+      }finally{restoreSpawn?.();}
+    };
+  };
+  if(mode==='hung')spawning.subscribe(observe);
   try {
     void groups.recoverGuard({guardId:'synthetic',pid:victim.pid!,pgid:victim.pid!,processStartToken:'stale'},
-      {termGraceMs:0,onCleanupUncertain() { unknown++; }}).then(()=>{settled=true;});
+      {termGraceMs:0,onCleanupUncertain() { unknown++;mark('uncertainty'); }}).then(()=>{settled=true;});
     await until(()=>unknown === 1,5000);
     const observer = await pidFile(dir,'observer');
-    expect([live(observer),live(victim.pid!),settled]).toEqual([false,true,false]);
-  } finally { if (previous === undefined) delete process.env.PYTHON; else process.env.PYTHON = previous; }
+    expect([unknown,live(victim.pid!),settled]).toEqual([1,true,false]);
+    if(mode==='hung'){expect(matched).toBe(true);expect(target?.pid).toBe(observer);expect(live(observer)).toBe(true);}
+    await until(()=>!live(observer)&&(mode!=='hung'||closed),2000);
+    expect([live(observer),live(victim.pid!),settled,unknown]).toEqual([false,true,false,1]);
+    if(mode==='hung')expect(phases.map(row=>row.phase)).toEqual(['native-spawn','setup-return','uncertainty','close']);
+  }catch(error){primary=error;throw error;}
+  finally {
+    spawning.unsubscribe(observe);restoreSpawn?.();target?.off('close',onClose);
+    if(previous===undefined)delete process.env.PYTHON;else process.env.PYTHON=previous;
+    if(evidence)try{writeFileSync(path.join(evidence,'ordering.json'),JSON.stringify({node:process.version,matched,closed,phases,unknown,settled,victimPid:victim.pid,fixture:process.env.LC_FOUNDATION_FIXTURE,error:primary?String(primary):null,sourceHead:process.env.LECTURE_TEST_SOURCE_HEAD,testSourceSha256:createHash('sha256').update(readFileSync(path.resolve('tests/subprocess.test.ts'))).digest('hex')},null,2),{mode:0o600});}catch(error){if(!primary)throw error;}
+  }
 });
 
 test('repeated launcher takeover retains one unknown record and one fatal notification', async () => {
