@@ -875,3 +875,19 @@ it('preserves a healthy ordinary incumbent winning the precheck/startup gap with
   try{await expect(createLocalLauncher(deps).run(config,new AbortController().signal)).rejects.toThrow(/service/i);expect(urls).toEqual([]);expect(worker.sent.some(msg=>msg.type==='worker-start')).toBe(false);expect(incumbent.listening).toBe(true);}
   finally{await new Promise<void>(resolve=>incumbent.close(()=>resolve()));}
 });
+
+it('keeps owned Redis cleanup under shutdown cancellation rather than restarting a startup dependency deadline',async()=>{
+  const id='e'.repeat(64);let running=false;
+  vi.spyOn(commandHosts,'createCommandHost').mockImplementation(()=>({
+    async run(_command,args,ctx){
+      let stdout='';if(args.includes('ps'))stdout=id;else if(args[0]==='inspect')stdout=JSON.stringify([{Id:id,State:{Running:running}}]);else if(args[0]==='start')running=true;
+      else if(args[0]==='stop'){
+        await new Promise<void>((resolve,reject)=>{const done=()=>{clearTimeout(timer);reject(ctx.signal.reason);};const timer=setTimeout(()=>{ctx.signal.removeEventListener('abort',done);resolve();},40);ctx.signal.addEventListener('abort',done,{once:true});});running=false;
+      }
+      return {stdout,stderr:'',stderrTruncated:false};
+    },drain:async()=>{},forceStop:async()=>{},
+  }));
+  vi.spyOn(Redis.prototype,'connect').mockResolvedValue(undefined);vi.spyOn(Redis.prototype,'ping').mockImplementation(async()=> 'PONG');vi.spyOn(Redis.prototype,'disconnect').mockImplementation(()=>{});
+  const config=resolveLocalConfig(await project(),{NODE_ENV:'test',LECTURE_TIMEOUT_DEPENDENCY_MS:'10',LECTURE_TIMEOUT_SHUTDOWN_MS:'1000'}),deps=createNativeDependencies(),locks=await deps.locks(config),signal=new AbortController().signal;
+  try{const redis=await deps.redis(config,signal);await redis.ready;expect(redis.ownsContainer).toBe(true);await redis.stop(signal,1000);expect(running).toBe(false);}finally{await locks.release();}
+});

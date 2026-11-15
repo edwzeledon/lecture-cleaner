@@ -215,7 +215,7 @@ export function createNativeDependencies():LauncherDependencies {
   const host=createCommandHost({onCleanupUncertain}),cleanupHost=createCommandHost({onCleanupUncertain});
   const execute=async(executable:string,args:readonly string[],signal:AbortSignal|undefined,selected=host)=>{
     const ctx=createOperationContext({signal,limits:config.limits,commandHost:selected});
-    try{return await runOperation(ctx,'dependency',async child=>(await selected.run(executable,args,child,{cwd:config.cwd,env:config.env,stdout:{mode:'complete',limitBytes:65536},stderrTailBytes:0})).stdout);}
+    try{return await runOperation(ctx,selected===cleanupHost?'shutdown':'dependency',async child=>(await selected.run(executable,args,child,{cwd:config.cwd,env:config.env,stdout:{mode:'complete',limitBytes:65536},stderrTailBytes:0})).stdout);}
     finally{await ctx.scope.close();}
   };
   const command:Command=(executable,args,signal)=>execute(executable,args,signal);
