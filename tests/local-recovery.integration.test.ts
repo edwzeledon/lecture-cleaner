@@ -509,3 +509,33 @@ it('untouched Next routing control retains its unmatched framework HTML 404',asy
   expect(await fs.access(file('http-observation')).then(()=>true,()=>false)).toBe(false);
   expect((await app.stop()).code).toBe(0);
 });
+
+it.each(['delayed-exit','resistant','second-signal'] as const)('actual web request preserves normal TERM grace and verifies %s cleanup before launcher result',async mode=>{
+  app=await startLocalApp({start:false});const bin=file('web-grace-bin');await fs.mkdir(bin);
+  const ffmpeg=execFileSync('/usr/bin/which',['ffmpeg'],{encoding:'utf8'}).trim();
+  await fs.writeFile(path.join(bin,'ffmpeg'),'#!'+process.execPath+'\n'+[
+    "const fs=require('node:fs'),cp=require('node:child_process'),root=process.env.RECOVERY_TEST_ROOT;",
+    "if(process.env.LECTURE_LOCAL_WEB_BRIDGE&&fs.existsSync(root+'/web-grace-mode')){",
+    " const mode=fs.readFileSync(root+'/web-grace-mode','utf8'),witness=process.env.LECTURE_GUARD_WITNESS.split('/');",
+    " fs.writeFileSync(root+'/web-grace-admitted',JSON.stringify({guardId:witness[0],processStartToken:witness[1],pid:process.ppid,pgid:process.ppid}));let term=false;",
+    " process.on('SIGTERM',()=>{if(term)return;term=true;fs.writeFileSync(root+'/web-grace-term','received');if(mode==='delayed-exit')setTimeout(()=>{fs.writeFileSync(root+'/web-grace-exit','exited');process.exit(0);},350);});setInterval(()=>{},1000);",
+    "}else{const child=cp.spawn("+JSON.stringify(ffmpeg)+",process.argv.slice(2),{stdio:'inherit'});child.on('exit',code=>process.exit(code??1));}",
+  ].join('\n'),{mode:0o755});
+  app.env.PATH=bin+path.delimiter+app.env.PATH;app.launch();await app.ready();await fs.writeFile(file('web-grace-mode'),mode);
+  const request=fetch(app.baseUrl+'/api/health').catch(error=>error);
+  const identity=await waitFor<GuardIdentity>(()=>fs.readFile(file('web-grace-admitted'),'utf8').then(JSON.parse),Boolean,15000);
+  const started=performance.now(),stopped=app.stop();
+  if(mode==='second-signal'){await waitFor(()=>fs.readFile(file('web-grace-term'),'utf8'),Boolean,5000);await delay(100);app.child!.kill('SIGINT');}
+  const result=await stopped,elapsed=performance.now()-started;await request;
+  expect(await fs.readFile(file('web-grace-term'),'utf8')).toBe('received');
+  // A second-signal result is explicitly forced/unverified. Observe eventual
+  // product cleanup before any harness intervention; ordinary results must
+  // already have joined absence.
+  if(mode==='second-signal')await waitFor(()=>app!.observe(identity),rows=>rows.length===0,10000);
+  else expect(await app.observe(identity)).toEqual([]);
+  await fs.writeFile(path.join(app.evidence,'web-grace-result.json'),JSON.stringify({mode,result,launcherElapsedMs:elapsed,absenceObservedAfterMs:performance.now()-started,beforeHarnessCleanup:true}));
+  if(mode==='delayed-exit'){expect(result.code).toBe(0);expect(await fs.readFile(file('web-grace-exit'),'utf8')).toBe('exited');expect(elapsed).toBeGreaterThanOrEqual(350);}
+  if(mode==='resistant'){expect(result.code).toBe(0);expect(elapsed).toBeGreaterThanOrEqual(4900);}
+  if(mode==='second-signal'){expect(result.code).toBe(1);expect(elapsed).toBeLessThan(4500);}
+  expect(await fs.readFile(path.join(app.evidence,'ownership.jsonl'),'utf8')).not.toContain('harness-finally-start');
+});

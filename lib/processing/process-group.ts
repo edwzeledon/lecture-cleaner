@@ -35,13 +35,19 @@ export async function ownedListener(identity: GuardIdentity, host: string, port:
   signal.throwIfAborted();
   if (identity.pid !== identity.pgid || !Number.isSafeInteger(identity.pid) || identity.pid <= 1 || budgetMs <= 0) throw new Error('Listener inspection unavailable.');
   return new Promise((resolve, reject) => {
-    execFile(process.env.PYTHON || 'python3', ['-I', '-S', inspector, 'listener', String(identity.pid), identity.processStartToken, identity.guardId, host, String(port)], {
-      timeout: Math.max(1, Math.ceil(Math.min(inspectionBudgetMs, budgetMs))), signal, killSignal:'SIGKILL', maxBuffer:1024, encoding:'utf8',
-    }, (error, stdout) => {
-      if (signal.aborted) { reject(signal.reason); return; }
-      if (!error) { try { const result:unknown=JSON.parse(stdout); if (result==='listening'||result==='not-listening') { resolve(result==='listening'); return; } } catch { /* incomplete evidence fails closed */ } }
+    let observed=false,closed=false,failed=false,output='';
+    const finish=()=>{
+      if(!observed||!closed)return;
+      if(signal.aborted){reject(signal.reason);return;}
+      if(!failed)try{const result:unknown=JSON.parse(output);if(result==='listening'||result==='not-listening'){resolve(result==='listening');return;}}catch{/* incomplete evidence fails closed */}
       reject(new Error('Listener inspection unavailable.'));
-    });
+    };
+    const child=execFile(process.env.PYTHON || 'python3', ['-I', '-S', inspector, 'listener', String(identity.pid), identity.processStartToken, identity.guardId, host, String(port)], {
+      timeout: Math.max(1, Math.ceil(Math.min(inspectionBudgetMs, budgetMs))), signal, killSignal:'SIGKILL', maxBuffer:1024, encoding:'utf8',
+    }, (error, stdout) => {observed=true;failed=!!error;output=stdout;finish();});
+    // Abort's execFile callback can precede reap/pipe closure. Join both before
+    // returning the canonical shutdown reason or a readiness observation.
+    child.once('close',()=>{closed=true;finish();});
   });
 }
 

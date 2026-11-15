@@ -47,3 +47,13 @@ it('binds an exact failed request to real serving PID/birth/cwd and retains disp
   expect(response.events.filter((event:{event:string})=>event.event==='http-finish')).toHaveLength(1);
   for(const event of response.events){expect(event).toMatchObject({pid:child.pid,cwd:app.root,requestId:response.requestId,route:{exists:true}});expect(event.birth).toMatch(/^\d/);}
 });
+
+it('preserves the strict JSON assertion when copying a diagnostic journal fails',async()=>{
+  const app=await startLocalApp({noRedis:true,start:false});const db=new Database(app.dbPath);
+  db.exec("CREATE TABLE jobs(id TEXT,status TEXT,queue_generation INTEGER,retry_count INTEGER,run_token TEXT,current_step TEXT)");db.close();
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response('<html>first</html>',{status:404,headers:{'content-type':'text/html'}})));
+  const copy=fs.copyFile.bind(fs),journal=path.join(app.evidence,'ownership.jsonl');
+  const spy=vi.spyOn(fs,'copyFile').mockImplementation(async(source,destination,mode)=>{if(String(source)===journal)throw Error('injected diagnostic copy error');return copy(source,destination,mode);});
+  try{await expect(app.job('existing')).rejects.toBeInstanceOf(SyntaxError);expect(await fs.readFile(path.join(app.evidence,'first-unexpected-response/response.body'),'utf8')).toBe('<html>first</html>');}
+  finally{spy.mockRestore();await app.dispose();}
+});

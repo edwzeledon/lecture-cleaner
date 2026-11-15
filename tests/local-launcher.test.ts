@@ -891,3 +891,13 @@ it('keeps owned Redis cleanup under shutdown cancellation rather than restarting
   const config=resolveLocalConfig(await project(),{NODE_ENV:'test',LECTURE_TIMEOUT_DEPENDENCY_MS:'10',LECTURE_TIMEOUT_SHUTDOWN_MS:'1000'}),deps=createNativeDependencies(),locks=await deps.locks(config),signal=new AbortController().signal;
   try{const redis=await deps.redis(config,signal);await redis.ready;expect(redis.ownsContainer).toBe(true);await redis.stop(signal,1000);expect(running).toBe(false);}finally{await locks.release();}
 });
+
+it('cancels and reaps an admitted owned-listener inspector before returning its original shutdown reason',async()=>{
+  const cwd=await project(),wrapper=path.join(cwd,'inspector'),marker=path.join(cwd,'inspector-admitted');
+  await fs.writeFile(wrapper,'#!'+process.execPath+'\n'+"require('node:fs').writeFileSync("+JSON.stringify(marker)+",String(process.pid));setInterval(()=>{},1000);",{mode:0o755});
+  const previous=process.env.PYTHON;process.env.PYTHON=wrapper;const controller=new AbortController();
+  const inspecting=processGroups.ownedListener({guardId:'fixture',pid:42,pgid:42,processStartToken:'1'},'127.0.0.1',3000,controller.signal,2000);void inspecting.catch(()=>{});
+  try{await until(async()=>fs.access(marker).then(()=>true,()=>false));const pid=Number(await fs.readFile(marker,'utf8'));controller.abort(new ShutdownError());
+    await expect(inspecting).rejects.toBe(controller.signal.reason);expect(()=>process.kill(pid,0)).toThrow();
+  }finally{controller.abort(new ShutdownError());await inspecting.catch(()=>{});if(previous===undefined)delete process.env.PYTHON;else process.env.PYTHON=previous;}
+});
