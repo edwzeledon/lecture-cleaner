@@ -11,22 +11,30 @@ import { enqueueDispatch, queueJobId } from '../lib/queue/dispatch';
 import { ProcessingOrchestrator } from '../lib/processing/orchestrator';
 import { claimRun, safeRun, closeDatabase, getJob, markInputsReady, type Dispatch } from '../lib/db';
 import { cleanupWorkerFixture, createWorkerFixture } from './helpers/worker-fixture-cleanup';
+import { withFailureSnapshot } from './helpers/failure-snapshot';
+import { captureReadinessStopFailure } from './helpers/readiness-stop-evidence';
+import { independentCleanup } from './helpers/independent-cleanup';
 
 const container = 'lc-stop-' + randomUUID();
 const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
-let port: string, root: string, index = 0, owned = false;
+let port: string, root: string, index = 0, owned = false, ownedRedisId:string;
 let queue: ReturnType<typeof createLectureQueue>;
 let child: ChildProcess | undefined;
-let output = {text:''}, messages: string[] = [];
+let output = {text:'',chunks:[] as Buffer[]}, messages: string[] = [], rawMessages:unknown[]=[];
 let fixture:ReturnType<typeof createWorkerFixture>;
 const python = process.env.PYTHON || path.resolve('.venv/bin/python3');
 const file = (name: string) => path.join(root, name);
 const poll = (fn: () => unknown, timeout = 15000) => expect.poll(fn, { timeout, interval: 30 });
 beforeAll(() => {
-  docker('run', '-d', '--rm', '--name', container, '-p', '127.0.0.1::6379', 'redis:7-alpine', 'redis-server', '--databases', '64');
+  ownedRedisId=docker('run', '-d', '--rm', '--name', container, '-p', '127.0.0.1::6379', 'redis:7-alpine', 'redis-server', '--databases', '64');
   owned = true; port = docker('port', container, '6379/tcp').split(':').at(-1)!;
 });
-afterAll(() => { if (owned) docker('stop', '-t', '0', container); });
+afterAll(async() => { if (owned) {
+  const failures=await independentCleanup([
+    ()=>{const row=JSON.parse(execFileSync('docker',['inspect',ownedRedisId],{encoding:'utf8',timeout:750}))[0];if(row.Id!==ownedRedisId)throw Error('Redis identity changed');if(row.State.Paused)execFileSync('docker',['unpause',ownedRedisId],{timeout:2500});},
+    ()=>execFileSync('docker',['stop','-t','0',ownedRedisId],{timeout:5000}),
+  ]);if(failures.length)throw new AggregateError(failures,'Owned Redis fixture cleanup incomplete');
+} });
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'lc-worker-stop-'));
   fixture=createWorkerFixture(root);
@@ -61,19 +69,20 @@ afterEach(async () => {
 });
 
 function launch(extra: Record<string, string> = {}) {
-  output = {text:''}; messages = [];const capture=output;
+  output = {text:'',chunks:[]}; messages = [];rawMessages=[];const capture=output;
   child = fork('scripts/worker.ts', [], { execArgv: ['--import', 'tsx', ...(existsSync(file('broker-fault')) ? ['--import', './tests/fixtures/worker-broker-faults.mjs'] : [])], silent: true, env: {
     PATH: process.env.PATH, HOME: root, NODE_ENV: 'test', DB_PATH: file('db.sqlite'), REDIS_URL: process.env.REDIS_URL,
     JOBS_DATA_DIR: file('jobs'), OUTPUTS_DIR: file('outputs'), RECOVERY_TEST_ROOT: root,
     LC_FOUNDATION_FIXTURE: path.basename(root), FIXTURE_PYTHON: python, PYTHON: file('python'), LECTURE_TEST_ADAPTER: 'frozen', LECTURE_WORKER_START_PAUSED: '1',
     ...extra,
   }});
-  child.stdout!.on('data', chunk => { capture.text += chunk; });
-  child.stderr!.on('data', chunk => { capture.text += chunk; });
+  child.stdout!.on('data', chunk => { capture.text += chunk;capture.chunks.push(Buffer.from(chunk)); });
+  child.stderr!.on('data', chunk => { capture.text += chunk;capture.chunks.push(Buffer.from(chunk)); });
   const owner=fixture,worker=child,mailbox=messages;
-  worker.on('message',owner.listen(guardId=>{
+  const rawMailbox=rawMessages,receive=owner.listen(guardId=>{
     if(worker.connected)worker.send({protocol:1,type:'guard-registered',guardId});
-  },type=>mailbox.push(type)));
+  },type=>mailbox.push(type));
+  worker.on('message',raw=>{rawMailbox.push(raw);receive(raw);});
 
 }
 function send(type: string, fields = {}) { child!.send({protocol: 1, type, ...fields}); }
@@ -203,14 +212,28 @@ it('drains a parent-controlled worker after its IPC channel disconnects', async 
   expect(await snapshot(d)).toMatchObject({state:'waiting', status:'QUEUED', attemptsMade:0});
 });
 it('can be stopped during a Redis readiness wait', async () => {
-  docker('pause', container);
+  let primary:unknown,stage='pause',evidence:string|undefined;
   try {
-    launch();
-    await poll(() => output.text.includes('"operation":"startup"')).toBe(true);
-    send('worker-stop', {budgetMs: 4000});
-    await stopped();
-    expect(messages).not.toContain('worker-ready');
-  } finally { docker('unpause', container); }
+    await withFailureSnapshot(async()=>{
+      try{
+      execFileSync('docker',['pause',ownedRedisId],{timeout:2500});stage='startup-observation';
+      launch();
+      await poll(() => output.text.includes('"operation":"startup"')).toBe(true);
+      stage='stop-result';send('worker-stop', {budgetMs: 4000});
+      await stopped();
+      stage='no-ready';expect(messages).not.toContain('worker-ready');
+      }catch(error){primary=error;throw error;}
+    },async()=>{
+      evidence=await captureReadinessStopFailure({root,dbPath:file('db.sqlite'),logs:Buffer.concat(output.chunks),messages:[...rawMessages],snapshot:{stage,sourceHead:process.env.LECTURE_TEST_SOURCE_HEAD,child:{pid:child?.pid,exitCode:child?.exitCode,signalCode:child?.signalCode,connected:child?.connected},guards:[...fixture.guards.values()],ownedRedisId,container,port},error:primary,inspectRedis(){
+        const row=JSON.parse(execFileSync('docker',['inspect',ownedRedisId],{encoding:'utf8',timeout:750,maxBuffer:1024*1024}))[0];
+        if(row.Id!==ownedRedisId||row.Name!=='/'+container)throw Error('Redis ownership changed');return row;
+      }});console.info('Readiness-stop evidence '+evidence);
+    },async error=>{console.error('Readiness-stop capture error',String(error));});
+  }catch(error){primary=error;throw error;}
+  finally{
+    try{execFileSync('docker',['unpause',ownedRedisId],{timeout:2500});}
+    catch(error){if(evidence)await fs.appendFile(path.join(evidence,'cleanup-errors.log'),String(error)+'\n').catch(()=>{});if(!primary)throw error;}
+  }
 });
 
 it('keeps a replacement SQLite claim untouched when the stale delivery returns to waiting', async () => {

@@ -227,9 +227,11 @@ describe('native resource boundaries',()=>{
     finally{await new Promise<void>(resolve=>server.close(()=>resolve()));}
   });
   it('starts and stops only its exact recorded Redis ID, preserving existing or replaced containers',async()=>{
-    const cwd=await project(), config=resolveLocalConfig(cwd,{NODE_ENV:'test',});
-    const calls:string[][]=[];let running=false,current='a'.repeat(64);
-    const command=async(_command:string,args:readonly string[])=>{
+    const parent=await project(),cwd=path.join(parent,'safe-v-path');await fs.mkdir(cwd);
+    const config=resolveLocalConfig(cwd,{NODE_ENV:'test',});
+    const calls:string[][]=[],executables:string[]=[];let running=false,current='a'.repeat(64);
+    const command=async(executable:string,args:readonly string[])=>{
+      executables.push(executable);
       calls.push([...args]);
       if(args.includes('ps'))return current+'\n';
       if(args[0]==='inspect')return JSON.stringify([{Id:current,State:{Running:running}}]);
@@ -238,7 +240,8 @@ describe('native resource boundaries',()=>{
     const resource=createManagedRedis(config,command,async()=>{});
     await resource.ready;await resource.stop(new AbortController().signal);
     expect(calls.filter(c=>c[0]==='stop')).toEqual([['stop','--time','3','a'.repeat(64)]]);
-    expect(calls.join(' ')).not.toMatch(/down|-v|pkill|open|Docker.app/);
+    expect(new Set(executables)).toEqual(new Set(['docker']));
+    expect(calls.flat().filter(arg=>['down','-v','--volumes','pkill','open','Docker.app'].includes(arg.split('=')[0]))).toEqual([]);
     calls.length=0;running=true;
     const preexisting=createManagedRedis(config,command,async()=>{});await preexisting.ready;await preexisting.stop(new AbortController().signal);
     expect(calls.some(c=>c[0]==='start'||c[0]==='stop')).toBe(false);
