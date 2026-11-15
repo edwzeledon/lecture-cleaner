@@ -151,7 +151,7 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
     if(active.child.exitCode===null&&active.child.signalCode===null)active.child.kill(signal);
     return waitFor(()=>Promise.race([active!.exit,delay(10).then(()=>undefined)]),value=>value!==undefined,35000).then(value=>value!);
   }
-  const app:LocalTestApp={root,source,evidence,baseUrl:'http://127.0.0.1:'+port,dbPath:env.DB_PATH!,redisUrl,project,env,
+  const app:LocalTestApp={root,source,evidence,baseUrl:'http://'+(env.HOST==='::1'?'[::1]':'127.0.0.1')+':'+port,dbPath:env.DB_PATH!,redisUrl,project,env,
     container(){captureOwned();return owned;},get child(){return active?.child;},get logs(){return combined;},get queue(){return queue??=createLectureQueue(redisUrl);},compose,
     launch(extra={}){active=launchProcess('launcher',extra);return active;},standalone(extra={}){return launchProcess('standalone',extra);},
     async ready(){

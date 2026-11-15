@@ -81,7 +81,10 @@ its URL only after the paused worker reports ready and `/api/health` reports eve
 required service healthy. A missing Gemini key fails locally without a paid API
 request. LibreOffice is needed only for PPTX inputs; PDF users do not need it.
 
-The launcher defaults to `HOST=127.0.0.1` and `PORT=3000`. `HOST` supports loopback
+The launcher defaults to `HOST=127.0.0.1` and `PORT=3000`. Web `HOST=localhost`
+is an alias for `127.0.0.1` throughout binding, readiness, health and the printed
+URL; explicit `HOST=::1` stays IPv6. Redis's `localhost` ownership rule is separate.
+`HOST` supports loopback
 addresses only; `PORT` must be an integer from 1 to 65535. An occupied port fails
 startup; it never selects another port. `DB_PATH` and `JOBS_DATA_DIR` may override
 storage paths. Both children receive the same absolute resolved paths. Local

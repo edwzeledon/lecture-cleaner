@@ -15,6 +15,13 @@ async function project() {
 }
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(roots.splice(0).map(root => fs.rm(root,{recursive:true,force:true}))); });
 describe('local configuration', () => {
+  it('canonicalizes only the web localhost alias and preserves explicit IPv6 and Redis ownership',async()=>{
+    const cwd=await project(),env={NODE_ENV:'test',HOST:'localhost',REDIS_URL:'redis://localhost/1'};
+    const config=resolveLocalConfig(cwd,env);expect(config.host).toBe('127.0.0.1');expect(config.env.HOST).toBe('127.0.0.1');expect(env.HOST).toBe('localhost');
+    expect(config.managedRedis).toBe(false);expect(config.redisUrl).toBe('redis://localhost/1');
+    expect(resolveLocalConfig(cwd,{NODE_ENV:'test',HOST:'localhost',REDIS_URL:'redis://localhost/0'}).managedRedis).toBe(true);
+    const ipv6=resolveLocalConfig(cwd,{NODE_ENV:'test',HOST:'::1',REDIS_URL:'redis://[::1]/0'});expect(ipv6.host).toBe('::1');expect(ipv6.env.HOST).toBe('::1');expect(ipv6.managedRedis).toBe(false);
+  });
   it('resolves absolute shared paths and exactly default managed Redis', async () => {
     const cwd = await project();
     const config = resolveLocalConfig(cwd, {NODE_ENV:'test',REDIS_URL:'redis://localhost:6379/0', DB_PATH:'state/jobs.db'});
@@ -877,6 +884,41 @@ it('preserves a healthy ordinary incumbent winning the precheck/startup gap with
   deps.url=url=>urls.push(url);deps.diagnostic=()=>{};
   try{await expect(createLocalLauncher(deps).run(config,new AbortController().signal)).rejects.toThrow(/service/i);expect(urls).toEqual([]);expect(worker.sent.some(msg=>msg.type==='worker-start')).toBe(false);expect(incumbent.listening).toBe(true);}
   finally{await new Promise<void>(resolve=>incumbent.close(()=>resolve()));}
+});
+
+it('refuses the dual-family localhost incumbent even when its healthy HTTP wins DNS selection',async()=>{
+  const dns=await import('node:dns'),oldOrder=dns.getDefaultResultOrder();dns.setDefaultResultOrder('ipv4first');
+  const cwd=await supervisorProject(),controller=new AbortController(),worker=new FakeService(),urls:string[]=[];
+  const http=await import('node:http'),incumbent=http.createServer((_request,response)=>{response.setHeader('Content-Type','application/json');response.end(JSON.stringify({status:'healthy',services:{database:true,ffmpeg:true,poppler:true,edgeTts:true,gemini:true}}));});
+  const probe=net.createServer();await new Promise<void>(resolve=>probe.listen(0,'127.0.0.1',resolve));const port=(probe.address() as net.AddressInfo).port;await new Promise<void>(resolve=>probe.close(()=>resolve()));
+  await fs.writeFile(path.join(cwd,'node_modules/next/dist/bin/next'),"const http=require('node:http');http.createServer((q,r)=>{r.setHeader('Content-Type','application/json');r.end(JSON.stringify({status:'unhealthy',services:{database:false,ffmpeg:false,poppler:false,edgeTts:false,gemini:false}}));}).listen(Number(process.env.PORT),process.env.HOST==='localhost'?'::1':process.env.HOST);");
+  const config=resolveLocalConfig(cwd,{...process.env,NODE_ENV:'test',HOST:'localhost',PORT:String(port),OUTPUTS_DIR:'public/outputs',DB_PATH:'state/test.db',JOBS_DATA_DIR:'data/jobs',REDIS_URL:'redis://127.0.0.1:16379/0',LECTURE_TIMEOUT_STARTUP_MS:'5000',LECTURE_TIMEOUT_SHUTDOWN_MS:'5000'});
+  const deps=createNativeDependencies(),bind=deps.bind;let web:LocalService|undefined;
+  deps.bind=async value=>{await bind(value);await new Promise<void>(resolve=>incumbent.listen(port,'127.0.0.1',resolve));};
+  deps.prerequisites=async()=>{};deps.redis=async()=>({ownsContainer:false,stop:async()=>{}});deps.initialize=async()=>{};deps.webBridge=undefined;
+  deps.start=(value,kind)=>{if(kind==='web')return web=startLocalService(value,kind);queueMicrotask(()=>worker.emit('message',{protocol:1,type:'worker-ready'}));return worker;};
+  deps.url=url=>{urls.push(url);controller.abort();};deps.diagnostic=()=>{};
+  try{await createLocalLauncher(deps).run(config,controller.signal).catch(()=>{});expect(urls).toEqual([]);expect(worker.sent.some(m=>m.type==='worker-start')).toBe(false);expect(incumbent.listening).toBe(true);}
+  finally{dns.setDefaultResultOrder(oldOrder);controller.abort();await web?.force();incumbent.closeAllConnections();await new Promise<void>(resolve=>incumbent.close(()=>resolve()));}
+});
+
+it.each(['localhost','::1'])('uses the single owned numeric endpoint for ordinary %s web readiness and URL',async host=>{
+  const cwd=await supervisorProject(),controller=new AbortController(),worker=new FakeService(),urls:string[]=[];
+  const probe=net.createServer();await new Promise<void>(resolve=>probe.listen(0,host==='::1'?'::1':'127.0.0.1',resolve));const port=(probe.address() as net.AddressInfo).port;await new Promise<void>(resolve=>probe.close(()=>resolve()));
+  let incumbentRequests=0;const http=await import('node:http'),incumbent=host==='::1'?http.createServer((_request,response)=>{incumbentRequests++;response.setHeader('Content-Type','application/json');response.end(JSON.stringify({status:'healthy',services:{database:true,ffmpeg:true,poppler:true,edgeTts:true,gemini:true}}));}):undefined;
+  if(incumbent)await new Promise<void>(resolve=>incumbent.listen(port,'127.0.0.1',resolve));else await fs.writeFile(path.join(cwd,'owned-healthy'),'');
+  await fs.writeFile(path.join(cwd,'node_modules/next/dist/bin/next'),"const fs=require('node:fs'),http=require('node:http');const s=http.createServer((q,r)=>{const ok=fs.existsSync('owned-healthy');r.setHeader('Content-Type','application/json');r.end(JSON.stringify({status:ok?'healthy':'unhealthy',services:{database:ok,ffmpeg:ok,poppler:ok,edgeTts:ok,gemini:ok}}));fs.writeFileSync('owned-health-hit','');});s.listen(Number(process.env.PORT),process.env.HOST,()=>fs.writeFileSync('owned-address',JSON.stringify(s.address())));");
+  const config=resolveLocalConfig(cwd,{...process.env,NODE_ENV:'test',HOST:host,PORT:String(port),OUTPUTS_DIR:'public/outputs',DB_PATH:'state/test.db',JOBS_DATA_DIR:'data/jobs',REDIS_URL:'redis://127.0.0.1:16379/0',LECTURE_TIMEOUT_STARTUP_MS:'5000',LECTURE_TIMEOUT_SHUTDOWN_MS:'5000'});
+  const deps=createNativeDependencies();let web:LocalService|undefined;
+  deps.prerequisites=async()=>{};deps.redis=async()=>({ownsContainer:false,stop:async()=>{}});deps.initialize=async()=>{};deps.webBridge=undefined;
+  deps.start=(value,kind)=>{if(kind==='web')return web=startLocalService(value,kind);queueMicrotask(()=>worker.emit('message',{protocol:1,type:'worker-ready'}));return worker;};
+  deps.url=url=>{urls.push(url);controller.abort();};deps.diagnostic=()=>{};
+  const run=createLocalLauncher(deps).run(config,controller.signal);void run.catch(()=>{});
+  try{
+    if(incumbent){await until(()=>fs.access(path.join(cwd,'owned-health-hit')).then(()=>true,()=>false));expect(urls).toEqual([]);expect(worker.sent.some(m=>m.type==='worker-start')).toBe(false);expect(incumbentRequests).toBe(0);await fs.writeFile(path.join(cwd,'owned-healthy'),'');}
+    await run;expect(urls).toEqual(['http://'+(host==='::1'?'[::1]':'127.0.0.1')+':'+port]);expect(JSON.parse(await fs.readFile(path.join(cwd,'owned-address'),'utf8'))).toMatchObject({address:host==='::1'?'::1':'127.0.0.1',port});expect(worker.sent.some(m=>m.type==='worker-start')).toBe(true);expect(incumbentRequests).toBe(0);
+  }
+  finally{controller.abort();await web?.force();await run.catch(()=>{});if(incumbent){incumbent.closeAllConnections();await new Promise<void>(resolve=>incumbent.close(()=>resolve()));}}
 });
 
 it('keeps owned Redis cleanup under shutdown cancellation rather than restarting a startup dependency deadline',async()=>{

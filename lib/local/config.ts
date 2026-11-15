@@ -27,8 +27,9 @@ export function resolveLocalConfig(cwd: string, env: NodeJS.ProcessEnv): LocalCo
   if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new LocalLauncherError('invalid-port');
   }
-  const host = env.HOST ?? '127.0.0.1';
-  if (!['127.0.0.1','localhost','::1'].includes(host)) throw new ConfigurationError('HOST must be a local loopback address.');
+  const configuredHost = env.HOST ?? '127.0.0.1';
+  if (!['127.0.0.1','localhost','::1'].includes(configuredHost)) throw new ConfigurationError('HOST must be a local loopback address.');
+  const host = configuredHost === 'localhost' ? '127.0.0.1' : configuredHost;
   const testPort = env.LECTURE_TEST_MANAGED_REDIS_PORT, testProject = env.LECTURE_TEST_COMPOSE_PROJECT;
   const testManaged = testPort !== undefined || testProject !== undefined;
   if (testManaged && (env.NODE_ENV !== 'test' || env.LECTURE_TEST_ADAPTER !== 'frozen' ||
@@ -53,6 +54,7 @@ export function resolveLocalConfig(cwd: string, env: NodeJS.ProcessEnv): LocalCo
   const jobsDir = resolve(env.JOBS_DATA_DIR ?? 'data/jobs');
   const redisUrl = managedRedis ? defaultRedis : redis.toString();
   const childEnv={...env};delete childEnv.LECTURE_LOCAL_WEB_BRIDGE;
+  if(childEnv.HOST==='localhost')childEnv.HOST=host;
   return {cwd,dbPath,jobsDir,outputsDir,host,port,redisUrl,managedRedis,limits:readLimits(env),
     ...(testManaged ? {testComposeProject:testProject} : {}),
     env:{...childEnv,...(testManaged ? {REDIS_TEST_PORT:String(Number(testPort))} : {}),DB_PATH:dbPath,JOBS_DATA_DIR:jobsDir,OUTPUTS_DIR:outputsDir,REDIS_URL:redisUrl}};

@@ -500,6 +500,15 @@ it.each(['missing-pdftotext','dependency-timeout','startup-shutdown'] as const)(
   expect(await fs.access(app.dbPath+'.local.lock').then(()=>true,()=>false)).toBe(false);
 });
 
+it.each(['localhost','::1'])('actual launcher serves HTTP only from its canonical %s web endpoint',async host=>{
+  app=await startLocalApp({env:{HOST:host}});await app.ready();
+  expect(app.baseUrl.startsWith(host==='::1'?'http://[::1]:':'http://127.0.0.1:')).toBe(true);
+  const web=await service('web'),worker=await service('worker');
+  const response=await fetch(app.baseUrl+'/api/health');expect(response.status).toBe(200);expect((await response.json()).status).toBe('healthy');
+  expect((await app.stop()).code).toBe(0);
+  expect(await app.observe(web.identity)).toEqual([]);expect(await app.observe(worker.identity)).toEqual([]);
+});
+
 it('untouched Next routing control retains its unmatched framework HTML 404',async()=>{
   app=await startLocalApp({untouchedNext:true});await app.ready();
   const url=app.baseUrl+'/api/jobs/untouched-control/extra',response=await fetch(url),body=Buffer.from(await response.arrayBuffer());
