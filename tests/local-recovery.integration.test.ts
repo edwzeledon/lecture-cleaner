@@ -1,3 +1,4 @@
+import { withFailureSnapshot } from './helpers/failure-snapshot';
 import { afterEach, expect, it } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -401,9 +402,8 @@ it('actual standalone stalled recovery preserves attempts until the third stall 
   const id=await seed();let worker=app.standalone();
   const observe=async(label:string)=>{
     const client=await app!.queue.client as unknown as import('ioredis').Redis;
-    const snapshot={label,at:Date.now(),delivery:await delivery(id),sqlite:record(id),
-      hash:await client.hgetall(app!.queue.toKey('lecture-'+id+'-g1')),
-      events:await client.xrange(app!.queue.toKey('events'),'-','+')};
+    const reads=await Promise.allSettled([delivery(id),Promise.resolve().then(()=>record(id)),client.hgetall(app!.queue.toKey('lecture-'+id+'-g1')),client.xrange(app!.queue.toKey('events'),'-','+')]);
+    const snapshot={label,at:Date.now(),...Object.fromEntries(['delivery','sqlite','hash','events'].map((name,index)=>{const result=reads[index];return [name,result.status==='fulfilled'?result.value:{observationError:String(result.reason)}];}))};
     await fs.appendFile(file('stalled-observations.jsonl'),JSON.stringify(snapshot)+'\n');
   };
   for(const stall of [1,2,3]){
@@ -416,7 +416,9 @@ it('actual standalone stalled recovery preserves attempts until the third stall 
     // maxStalledCount=2 and actual replacement worker decide delivery/failure.
     app.write('UPDATE jobs SET lease_until_ms=? WHERE id=?',Date.now()-1,id);
     await delay(10);worker=app.standalone();await waitFor(()=>worker.logs.includes('[worker] ready'),Boolean);
-    const observed=await waitFor(()=>delivery(id),state=>state.stalledCounter===stall||state.state==='failed',90000);
+    const observed=await withFailureSnapshot(()=>waitFor(()=>delivery(id),state=>state.stalledCounter===stall||state.state==='failed',90000),
+      ()=>observe('after-replacement-timeout-'+stall),
+      snapshotError=>fs.appendFile(file('stalled-observations.jsonl'),JSON.stringify({label:'snapshot-error',error:String(snapshotError)})+'\n'));
     await observe('after-replacement-'+stall);expect(observed.stalledCounter).toBe(stall);
     if(stall<3)expect(record(id).status).not.toBe('FAILED');
   }
@@ -470,4 +472,40 @@ it('cleans a created-but-unstarted Compose network and preserves an unrelated ne
     if(result.status===0){const row=JSON.parse(result.stdout)[0];if(row.Id!==id||row.Labels['com.docker.compose.project']!==project||Object.keys(row.Containers).length)throw Error('Preserving unowned/attached network');execFileSync('docker',['network','rm',id],{stdio:'pipe'});}
   }catch(error){failures.push(error);}
   if(failures.length)throw new AggregateError(failures,'Compose network fixture regression failed');
+});
+
+it.each(['missing-pdftotext','dependency-timeout','startup-shutdown'] as const)('actual launcher %s never admits intake and joins prerequisite work',async mode=>{
+  app=await startLocalApp({noRedis:true,start:false,env:{LECTURE_TIMEOUT_STARTUP_MS:'15000',LECTURE_TIMEOUT_SHUTDOWN_MS:'10000',LECTURE_TIMEOUT_DEPENDENCY_MS:mode==='dependency-timeout'?'600':'10000'}});
+  const bin=file('prerequisite-bin');await fs.mkdir(bin);
+  for(const tool of ['ffmpeg','ffprobe','pdftoppm','pdfinfo']){
+    if(tool==='ffmpeg'&&mode!=='missing-pdftotext'){
+      await fs.writeFile(path.join(bin,tool),'#!'+process.execPath+'\n'+"const fs=require('node:fs');const witness=process.env.LECTURE_GUARD_WITNESS.split('/');fs.writeFileSync(process.env.RECOVERY_TEST_ROOT+'/dependency-admitted',JSON.stringify({guardId:witness[0],processStartToken:witness[1],pid:process.ppid,pgid:process.ppid}));process.on('SIGTERM',()=>{fs.writeFileSync(process.env.RECOVERY_TEST_ROOT+'/dependency-term','received');setTimeout(()=>{fs.writeFileSync(process.env.RECOVERY_TEST_ROOT+'/dependency-exit','exited');process.exit(0);},150);});setInterval(()=>{},1000);",{mode:0o755});
+    }else await fs.symlink(execFileSync('/usr/bin/which',[tool],{encoding:'utf8'}).trim(),path.join(bin,tool));
+  }
+  app.env.PATH=bin;app.launch();
+  let identity:GuardIdentity|undefined;
+  if(mode!=='missing-pdftotext'){
+    identity=await waitFor<GuardIdentity>(()=>fs.readFile(file('dependency-admitted'),'utf8').then(JSON.parse),Boolean,15000);
+    if(mode==='startup-shutdown')expect((await app.stop()).code).toBe(0);
+  }
+  await waitFor(()=>app!.child!.exitCode,code=>code!==null,15000);
+  if(mode==='missing-pdftotext'){expect(app.child!.exitCode).toBe(1);expect(app.logs).toContain('dependency-missing');}
+  else{
+    expect(await fs.readFile(file('dependency-term'),'utf8')).toBe('received');expect(await fs.readFile(file('dependency-exit'),'utf8')).toBe('exited');
+    expect(await app.observe(identity!)).toEqual([]);
+    if(mode==='dependency-timeout'){expect(app.child!.exitCode).toBe(1);expect(app.logs).toContain('"code":"timeout"');}
+    else expect(app.logs).not.toContain('"code":"timeout"');
+  }
+  expect(app.logs).not.toContain('[local] '+app.baseUrl);expect(await fs.access(file('model-requests.jsonl')).then(()=>true,()=>false)).toBe(false);
+  expect(await fs.access(app.dbPath+'.local.lock').then(()=>true,()=>false)).toBe(false);
+});
+
+it('untouched Next routing control retains its unmatched framework HTML 404',async()=>{
+  app=await startLocalApp({untouchedNext:true});await app.ready();
+  const url=app.baseUrl+'/api/jobs/untouched-control/extra',response=await fetch(url),body=Buffer.from(await response.arrayBuffer());
+  await fs.writeFile(path.join(app.evidence,'untouched-next-control.body'),body,{mode:0o600});
+  await fs.writeFile(path.join(app.evidence,'untouched-next-control.json'),JSON.stringify({url,status:response.status,contentType:response.headers.get('content-type'),bytes:body.length,sha256:sha256(body),instrumented:false}));
+  expect(response.status).toBe(404);expect(response.headers.get('content-type')).toContain('text/html');
+  expect(await fs.access(file('http-observation')).then(()=>true,()=>false)).toBe(false);
+  expect((await app.stop()).code).toBe(0);
 });

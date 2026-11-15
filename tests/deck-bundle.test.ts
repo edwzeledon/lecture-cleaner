@@ -12,7 +12,7 @@ import { artifactFingerprint, hashFile, publishArtifact } from '@/lib/processing
 import { ensureDeckBundle, deckPagePath, type DeckBundle, type DeckManifest } from '@/lib/processing/deck-bundle';
 
 // Real small PNGs, with distinct pixels and correct chunk checksums.
-function png(pixel: number) {
+function png(pixel: number, height = 1) {
   const chunk = (type: string, data: Buffer) => {
     const body = Buffer.concat([Buffer.from(type), data]);
     let crc = 0xffffffff;
@@ -25,7 +25,7 @@ function png(pixel: number) {
     return result;
   };
   const header = Buffer.alloc(13);
-  header.writeUInt32BE(1); header.writeUInt32BE(1, 4); header[8] = 8; header[9] = 2;
+  header.writeUInt32BE(1); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2;
   return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), chunk('IHDR', header),
     chunk('IDAT', deflateSync(Buffer.from([0, pixel, 0, 0]))), chunk('IEND', Buffer.alloc(0))]);
 }
@@ -39,6 +39,7 @@ let pageIds: Array<number | string>;
 let calls: string[];
 let sameImages: boolean;
 let invalidPng: boolean;
+let incompleteRaster: boolean;
 let previous: { db?: string; jobs?: string };
 const contexts: OperationContext[] = [];
 const now = 1_800_000_000_000;
@@ -49,7 +50,7 @@ const host: CommandHost = {
     if (command === 'pdftotext') await fs.writeFile(args[args.length - 1], rawText);
     else if (command === 'pdftoppm') {
       const prefix = args[args.length - 1];
-      for (const page of pageIds) await fs.writeFile(`${prefix}-${page}.png`, invalidPng ? 'bad' : png(sameImages ? 1 : Number(page)));
+      for (const page of pageIds) await fs.writeFile(`${prefix}-${page}.png`, invalidPng ? 'bad' : png(sameImages ? 1 : Number(page), incompleteRaster ? 2 : 1));
     } else throw new Error(`Unexpected command ${command}`);
     return { stdout: '', stderr: '', stderrTruncated: false };
   },
@@ -88,7 +89,7 @@ beforeEach(async () => {
   const job = db.createJob('deck.pdf');
   run = { ...db.markInputsReady(job.id, { slidesPath: pdf }), token: 'owner' };
   expect(db.claimRun(run.jobId, run.generation, run.token, now).status).toBe('claimed');
-  count = 3; rawText = 'first\f\fthird\f'; pageIds = [3, 1, 2]; calls = []; sameImages = false; invalidPng = false;
+  count = 3; rawText = 'first\f\fthird\f'; pageIds = [3, 1, 2]; calls = []; sameImages = false; invalidPng = false; incompleteRaster = false;
 });
 afterEach(async () => {
   for (const ctx of contexts.splice(0)) await ctx.scope.close();
@@ -397,7 +398,7 @@ describe('review regressions: raw text budget versus JSON allocation', () => {
     expect(db.readArtifactSelection(run.jobId, 'deck_bundle')).toBeNull();
   });
 
-  it.each([rawLimit + 1, rawLimit])('regenerates reused text of %s bytes exceeding the minimum raw UTF-8 budget', async length => {
+  it.each([rawLimit + 1, rawLimit, rawLimit - 2])('regenerates reused text of %s bytes exceeding the minimum raw UTF-8 budget', async length => {
     const bundle = await ensure(); const file = path.join(bundle.directory, 'texts.json');
     await fs.writeFile(file, JSON.stringify(['a'.repeat(length), '', '']));
     const sha256 = await hashFile(file); const size = (await fs.stat(file)).size;
@@ -425,6 +426,7 @@ describe('review regressions: one immutable selection snapshot', () => {
     }
     const realpath = fs.realpath.bind(fs);
     let replacing = false; let replacementDirectory = '';
+    let replacementManifest = ''; let replacementSelection: ReturnType<typeof db.readArtifactSelection> = null;
     vi.spyOn(fs, 'realpath').mockImplementation(async file => {
       const resolved = await realpath(file);
       if (String(file) === first.directory && !replacing) {
@@ -436,16 +438,28 @@ describe('review regressions: one immutable selection snapshot', () => {
         }
         const replacement = await ensure();
         replacementDirectory = replacement.directory;
-        expect(replacementDirectory).not.toBe(first.directory);
-        expect(db.readArtifactSelection(run.jobId, 'deck_bundle')).toMatchObject({
-          outcome: 'available', filePath: await manifestPath(replacement),
-        });
+        replacementManifest = await manifestPath(replacement);
+        replacementSelection = db.readArtifactSelection(run.jobId, 'deck_bundle');
       }
       return resolved;
     });
     const returned = await ensure();
     expect(replacementDirectory).not.toBe('');
+    expect(replacementDirectory).not.toBe(first.directory);
+    expect(replacementSelection).toMatchObject({outcome:'available',filePath:replacementManifest});
     expect(returned.texts).toEqual(['first', '', 'third']);
     if (kind === 'corrupt') expect(returned.directory).not.toBe(first.directory);
   });
+});
+
+
+it('never selects a CRC-valid incomplete page raster from fresh rendering',async()=>{
+  incompleteRaster=true;await expect(ensure()).rejects.toThrow();
+  expect(db.readArtifactSelection(run.jobId,'deck_bundle')).toBeNull();
+});
+it('regenerates a selected bundle with matching hashes but an incomplete raster',async()=>{
+  const bundle=await ensure(),page=bundle.manifest.pages[0],file=path.join(bundle.directory,page.path);
+  await fs.writeFile(file,png(1,2));const sha256=await hashFile(file),size=(await fs.stat(file)).size;
+  await rewrite(bundle,manifest=>{manifest.pages[0].sha256=sha256;manifest.pages[0].size=size;});
+  await expectRebuilt(bundle);
 });

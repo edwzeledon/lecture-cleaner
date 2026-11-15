@@ -1,3 +1,4 @@
+import { ShutdownError } from '../lib/processing/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -100,6 +101,7 @@ class FakeService extends EventEmitter implements LocalService {
   sent: Record<string,unknown>[] = []; stopped = false; forced = false;
   completionResult=deferred<ServiceCompletion>();completion=this.completionResult.promise;
   done = deferred(); closed = this.done.promise;
+  listenerReady=true; async ready(signal:AbortSignal,budgetMs:number){signal.throwIfAborted();return budgetMs>0&&this.listenerReady&&!this.stopped;}
   send(message: Record<string,unknown>) {this.sent.push(message); if(message.type==='worker-stop'){this.emit('message',{protocol:1,type:'worker-stopped'});this.completionResult.resolve({admitted:true,code:0,signaled:false,spawnError:false});this.stop();}}
   stop() {this.stopped=true; this.done.resolve();}
   async force() {this.forced=true;this.done.resolve();}
@@ -208,8 +210,8 @@ describe('native resource boundaries',()=>{
     const cwd=await project(), config=resolveLocalConfig(cwd,{NODE_ENV:'test',GOOGLE_API_KEY:'present',PYTHON:'/configured/python'});
     const calls:string[][]=[];
     await checkLocalPrerequisites(config,new AbortController().signal,async(command,args)=>{calls.push([command,...args]);return '';});
-    expect(calls.map(c=>c[0])).toEqual(['ffmpeg','ffprobe','pdftoppm','pdfinfo','/configured/python']);
-    expect(calls[4].join(' ')).toContain('edge_tts');expect(calls[4].join(' ')).toContain('PIL');
+    expect(calls.map(c=>c[0])).toEqual(['ffmpeg','ffprobe','pdftoppm','pdfinfo','pdftotext','/configured/python']);
+    expect(calls[5].join(' ')).toContain('edge_tts');expect(calls[5].join(' ')).toContain('PIL');
     expect(calls.join(' ')).not.toMatch(/libreoffice|http/);
   });
   it('treats degraded or missing service flags as unready',()=>{
@@ -760,4 +762,116 @@ describe('Task9 fix round 2 Redis ownership budget',()=>{
       running=true;const preexisting=await deps.redis(config,signal);await preexisting.ready;expect(preexisting.ownsContainer).toBe(false);await preexisting.stop(signal,5000);expect(running).toBe(true);
     }finally{await locks.release();}
   });
+});
+
+describe('final review dependency prerequisites',()=>{
+  it('rejects missing pdftotext while keeping LibreOffice optional',async()=>{
+    const config=resolveLocalConfig(await project(),{NODE_ENV:'test',GOOGLE_API_KEY:'present'}),seen:string[]=[];
+    await expect(checkLocalPrerequisites(config,new AbortController().signal,async command=>{
+      seen.push(command);if(command==='pdftotext')throw Object.assign(new Error('missing pdftotext'),{code:'ENOENT'});return '';
+    })).rejects.toThrow('missing pdftotext');
+    expect(seen).toContain('pdftotext');expect(seen).not.toContain('soffice');
+  });
+  for(const kind of ['timeout','shutdown'])it('joins an admitted dependency command on '+kind+' with its canonical reason',async()=>{
+    let admitted=false,joined=false;const contexts:import('../lib/processing/operation').OperationContext[]=[];
+    vi.spyOn(commandHosts,'createCommandHost').mockImplementation(()=>({run:async(_command,_args,ctx)=>{
+      contexts.push(ctx);admitted=true;
+      let release!:()=>void;ctx.scope.track(new Promise<void>(resolve=>{release=resolve;}));
+      await new Promise<void>((resolve,reject)=>{
+        const abort=()=>{setTimeout(()=>{joined=true;release();},25);reject(ctx.signal.reason);};
+        ctx.signal.addEventListener('abort',abort,{once:true});if(ctx.signal.aborted)abort();
+      });return {stdout:'',stderr:'',stderrTruncated:false};
+    },drain:async()=>{},forceStop:async()=>{}}));
+    const config=resolveLocalConfig(await project(),{NODE_ENV:'test',GOOGLE_API_KEY:'present',LECTURE_TIMEOUT_DEPENDENCY_MS:'20'});
+    const deps=createNativeDependencies(),locks=await deps.locks(config),controller=new AbortController();
+    const running=deps.prerequisites(config,controller.signal);void running.catch(()=>{});
+    try{
+      if(kind==='shutdown'){await until(async()=>admitted);controller.abort(new ShutdownError());}
+      const outcome=await Promise.race([running.catch(error=>error),new Promise<Error>(resolve=>setTimeout(()=>resolve(new Error('unbounded dependency')),250))]);
+      expect(outcome?.constructor.name).toBe(kind==='timeout'?'OperationTimeoutError':'ShutdownError');
+      expect(joined).toBe(true);expect(contexts).toHaveLength(1);expect(contexts[0].deadlineMs).not.toBeNull();
+    }finally{if(!controller.signal.aborted)controller.abort(new ShutdownError());await running.catch(()=>{});await locks.release();}
+  });
+});
+
+describe('final review ordinary web TERM grace',()=>{
+  for(const mode of ['delayed-exit','resistant','second-signal'])it('preserves the original deadline for '+mode,async()=>{
+    const root=await project(),term=path.join(root,'term'),exited=path.join(root,'exited'),admitted=path.join(root,'admitted');
+    let handoffs=0,uncertainties=0;
+    const bridge=await createWebGuardBridge({onCleanupUncertain(){uncertainties++;},onHandoff(){handoffs++;}});
+    const transport=createWebCommandTransport(bridge.descriptor),host=createLauncherCommandHost({transport}),ctx=createOperationContext({commandHost:host,emit(){}});
+    const body="const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ready');process.on('SIGTERM',()=>{if(!fs.existsSync(process.argv[2]))fs.writeFileSync(process.argv[2],String(Date.now()));"+(mode==='delayed-exit'?"setTimeout(()=>{fs.writeFileSync(process.argv[3],'done');process.exit(0);},350);":"")+"});setInterval(()=>{},1000);";
+    const command=runCommand(process.execPath,['-e',body,admitted,term,exited],ctx).catch(error=>error);
+    try{
+      await until(async()=>fs.access(admitted).then(()=>true,()=>false));const at=performance.now();
+      bridge.seal();
+      const recovery=bridge.recover();
+      if(mode==='second-signal'){await until(async()=>fs.access(term).then(()=>true,()=>false));await new Promise(resolve=>setTimeout(resolve,100));await bridge.recover(true);}
+      await recovery;await command;
+      expect(await fs.readFile(term,'utf8')).toMatch(/^\d+$/);
+      const elapsed=performance.now()-at;
+      if(mode==='delayed-exit'){expect(await fs.readFile(exited,'utf8')).toBe('done');expect(elapsed).toBeGreaterThanOrEqual(350);expect(elapsed).toBeLessThan(4500);}
+      if(mode==='resistant'){expect(elapsed).toBeGreaterThanOrEqual(4900);expect(elapsed).toBeLessThan(7500);}
+      if(mode==='second-signal')expect(elapsed).toBeLessThan(2500);
+      expect(bridge.size).toBe(0);expect(handoffs).toBe(1);expect(uncertainties).toBe(0);
+    }finally{await bridge.recover(true);await host.forceStop();await command;await ctx.scope.close();await bridge.close();}
+  });
+});
+
+describe('final review owned listener admission',()=>{
+  it('does not unlock URL or intake from a healthy incumbent before owned web startup',async()=>{
+    const h=await harness({startupMs:1500});h.services[0].listenerReady=false;h.services[1].emit('message',{protocol:1,type:'worker-ready'});
+    try{await new Promise(resolve=>setTimeout(resolve,300));expect(h.output.some(line=>line.startsWith('http'))).toBe(false);expect(h.services[1].sent.some(msg=>msg.type==='worker-start')).toBe(false);
+      h.services[0].emit('exit',null);await expect(h.run).rejects.toThrow(/service/i);
+    }finally{h.controller.abort();await h.run.catch(()=>{});}
+  });
+  it('rechecks ownership after awaited healthy HTTP before admission',async()=>{
+    const health=deferred<boolean>(),h=await harness({startupMs:2000,healthProbe:()=>health.promise});
+    h.services[1].emit('message',{protocol:1,type:'worker-ready'});h.services[0].listenerReady=false;health.resolve(true);
+    try{await new Promise(resolve=>setTimeout(resolve,100));expect(h.output.some(line=>line.startsWith('http'))).toBe(false);expect(h.services[1].sent.some(msg=>msg.type==='worker-start')).toBe(false);}
+    finally{h.controller.abort();await h.run;}
+  });
+  it('requires a native owned-listener proof even when a dependency omits ready',async()=>{
+    const h=await harness({startupMs:1000});Object.assign(h.services[0],{ready:undefined});h.services[1].emit('message',{protocol:1,type:'worker-ready'});
+    try{await new Promise(resolve=>setTimeout(resolve,100));expect(h.output.some(line=>line.startsWith('http'))).toBe(false);}
+    finally{h.controller.abort();await h.run;}
+  });
+  it('proves a real owned endpoint, rejects identity mismatches, and propagates cancellation',async()=>{
+    const cwd=await supervisorProject(),server=net.createServer();await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const port=(server.address() as net.AddressInfo).port;await new Promise<void>(resolve=>server.close(()=>resolve()));
+    await fs.writeFile(path.join(cwd,'node_modules/next/dist/bin/next'),"require('node:net').createServer().listen(Number(process.env.PORT),process.env.HOST,()=>require('node:fs').writeFileSync('admitted','ready')); ");
+    const originalBirth=processGroups.guardBirth,identities:Array<{pid:number;guardId:string;processStartToken:string}>=[];
+    vi.spyOn(processGroups,'guardBirth').mockImplementation(async(pid,guardId)=>{const processStartToken=await originalBirth(pid,guardId);identities.push({pid,guardId,processStartToken});return processStartToken;});
+    const config=resolveLocalConfig(cwd,{...process.env,NODE_ENV:'test',OUTPUTS_DIR:'public/outputs',DB_PATH:'state/test.db',JOBS_DATA_DIR:'data/jobs',PORT:String(port)}),service=startLocalService(config,'web');service.on('error',()=>{});
+    try{await until(async()=>fs.access(path.join(cwd,'admitted')).then(()=>true,()=>false));
+      expect(await service.ready!(new AbortController().signal,2000)).toBe(true);
+      const id={...identities[0],pgid:identities[0].pid};
+      await expect(processGroups.ownedListener({...id,processStartToken:'0'},'127.0.0.1',port,new AbortController().signal,2000)).rejects.toThrow();
+      await expect(processGroups.ownedListener({...id,guardId:'wrong'},'127.0.0.1',port,new AbortController().signal,2000)).rejects.toThrow();
+      expect(await processGroups.ownedListener(id,'127.0.0.1',port+1,new AbortController().signal,2000)).toBe(false);
+      const stopped=new AbortController();stopped.abort(new ShutdownError());
+      await expect(service.ready!(stopped.signal,2000)).rejects.toBe(stopped.signal.reason);
+    }finally{await service.force();}
+    expect(await service.ready!(new AbortController().signal,2000)).toBe(false);
+  });
+});
+
+it('marks original startup cancellation as intentional shutdown rather than dependency timeout',async()=>{
+  let reason:unknown;
+  const h=await harness({blockPrerequisites:true,onStartupAbort(){reason=h.prerequisites.mock.calls[0][1].reason;}});
+  h.controller.abort();await h.run.catch(()=>{});expect(reason).toBeInstanceOf(ShutdownError);
+});
+
+it('preserves a healthy ordinary incumbent winning the precheck/startup gap without URL or intake',async()=>{
+  const cwd=await supervisorProject(),incumbent=net.createServer(socket=>socket.end('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n'+JSON.stringify({status:'healthy',services:{database:true,ffmpeg:true,poppler:true,edgeTts:true,gemini:true}})));
+  const probe=net.createServer();await new Promise<void>(resolve=>probe.listen(0,'127.0.0.1',resolve));const port=(probe.address() as net.AddressInfo).port;await new Promise<void>(resolve=>probe.close(()=>resolve()));
+  await fs.writeFile(path.join(cwd,'node_modules/next/dist/bin/next'),"setTimeout(()=>require('node:net').createServer().on('error',()=>process.exit(1)).listen(Number(process.env.PORT),process.env.HOST),300);");
+  const config=resolveLocalConfig(cwd,{...process.env,NODE_ENV:'test',OUTPUTS_DIR:'public/outputs',DB_PATH:'state/test.db',JOBS_DATA_DIR:'data/jobs',REDIS_URL:'redis://127.0.0.1:16379/0',PORT:String(port),LECTURE_TIMEOUT_STARTUP_MS:'5000',LECTURE_TIMEOUT_SHUTDOWN_MS:'5000'});
+  const deps=createNativeDependencies(),originalBind=deps.bind,worker=new FakeService(),urls:string[]=[];
+  deps.bind=async value=>{await originalBind(value);await new Promise<void>(resolve=>incumbent.listen(port,'127.0.0.1',resolve));};
+  deps.prerequisites=async()=>{};deps.redis=async()=>({ownsContainer:false,stop:async()=>{}});deps.initialize=async()=>{};deps.webBridge=undefined;
+  deps.start=(value,kind)=>{if(kind==='web')return startLocalService(value,kind);queueMicrotask(()=>worker.emit('message',{protocol:1,type:'worker-ready'}));return worker;};
+  deps.url=url=>urls.push(url);deps.diagnostic=()=>{};
+  try{await expect(createLocalLauncher(deps).run(config,new AbortController().signal)).rejects.toThrow(/service/i);expect(urls).toEqual([]);expect(worker.sent.some(msg=>msg.type==='worker-start')).toBe(false);expect(incumbent.listening).toBe(true);}
+  finally{await new Promise<void>(resolve=>incumbent.close(()=>resolve()));}
 });

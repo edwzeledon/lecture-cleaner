@@ -1,3 +1,4 @@
+import { independentCleanup } from '../helpers/independent-cleanup';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync, openSync, closeSync, constants, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -24,6 +25,7 @@ export async function auditAdapterTakeover() {
   const convert = (src:string,ext:string) => [profile('profile-'+ext),'--headless','--convert-to',ext,'--outdir',root,src];
   const ctx = createOperationContext({emit() {}});
   const audit: string[] = [];
+  let cleanupFailed=false;
   try {
     execFileSync('mkfifo',[fifo,png]);
     const page = (i:number) => '<draw:page draw:name="Slide'+i+'"><draw:frame><draw:text-box><text:p>offline</text:p></draw:text-box></draw:frame></draw:page>';
@@ -70,6 +72,7 @@ export async function auditAdapterTakeover() {
           await delay(20);
         }
       }
+      let primary:unknown;
       try {
         while (!ended && !uncertain && performance.now()<until) {
           if (id) {
@@ -92,14 +95,16 @@ export async function auditAdapterTakeover() {
           throw Error(name+' takeover failed: '+JSON.stringify({uncertain,ended,error:result?.constructor?.name,cleaned,survivors}));
         }
         audit.push(name+' ['+observed.map(row=>row[1]).join(',')+']');
-      } finally {
-        if (writer !== undefined) closeSync(writer);
-        // Only after the assertion, clean remaining test identities on failure.
-        if (id) {
-          for (const [pid] of await completeSnapshot(id)) {
-            execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(pid),'SIGKILL'],{timeout:2500});
-          }
-          execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(id.pid),'SIGKILL'],{timeout:2500});
+      } catch(error) { primary=error;throw error; }
+      finally {
+        const failures=await independentCleanup([
+          ()=>{if(writer!==undefined)closeSync(writer);},
+          async()=>{if(id){const rows=await completeSnapshot(id);const signals=await independentCleanup(rows.map(([pid])=>()=>execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(pid),'SIGKILL'],{timeout:2500})));if(signals.length)throw new AggregateError(signals);}},
+          ()=>{if(id)execFileSync(python,['-I','-S','tests/fixtures/signal-foundation-fixture.py',String(id.pid),'SIGKILL'],{timeout:2500});},
+        ]);
+        if(failures.length){
+          cleanupFailed=true;try{writeFileSync(path.join(root,'unresolved-'+name+'.json'),JSON.stringify({identity:id,errors:failures.map(String)}));}catch(error){failures.push(error);}
+          if(!primary)throw new AggregateError(failures,'Adapter cleanup incomplete; retained '+root);
         }
       }
     }
@@ -107,6 +112,6 @@ export async function auditAdapterTakeover() {
   } finally {
     if (original === undefined) delete process.env.LC_FOUNDATION_FIXTURE;
     else process.env.LC_FOUNDATION_FIXTURE=original;
-    rmSync(root,{recursive:true,force:true});
+    if(!cleanupFailed)rmSync(root,{recursive:true,force:true});
   }
 }

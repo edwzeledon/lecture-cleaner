@@ -4,6 +4,7 @@ import { appendFileSync, existsSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { readStrictJobResponse } from './local-http-evidence';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { copyTrackedSource } from './tracked-source';
@@ -33,6 +34,8 @@ export interface AppOptions {
   /** Already-owned unique loopback Redis for container lifecycle probes. */
   externalRedisUrl?:string;
   env?:Partial<NodeJS.ProcessEnv>; port?:number;
+  /** Untouched Next control: no in-memory dispatch instrumentation. */
+  untouchedNext?:boolean;
 }
 export interface LocalProcess {
   child:ChildProcess; readonly logs:string; exit:Promise<{code:number|null;signal:NodeJS.Signals|null}>;
@@ -59,9 +62,12 @@ export interface LocalTestApp {
  * unique Compose project. This helper never reads development env or port6379. */
 export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>{
   const source=process.cwd(), token=randomUUID().replaceAll('-','');
-  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'lc-task10-')));
+  let root=await fs.mkdtemp(path.join(os.tmpdir(),'lc-task10-'));
   const evidence=path.join(os.tmpdir(),'lc-task10-evidence-'+token);
-  await fs.mkdir(evidence);
+  let dispose:(()=>Promise<void>)|undefined;
+  try{
+  root=await fs.realpath(root);
+  await fs.mkdir(evidence,{mode:0o700});
   const journal=(event:unknown)=>appendFileSync(path.join(evidence,'ownership.jsonl'),JSON.stringify(event)+'\n');
   const project='lc-task10-'+token;
   const nativeRedis=process.platform==='linux'&&process.env.LECTURE_TEST_NATIVE_REDIS==='1'&&!options.managedRedis&&!options.noRedis&&!options.externalRedisUrl;
@@ -83,6 +89,10 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
   const manifest=process.env.LECTURE_TEST_SOURCE_FILES?JSON.parse(await fs.readFile(process.env.LECTURE_TEST_SOURCE_FILES,'utf8')) as string[]:undefined;
   await copyTrackedSource(source,root,manifest);
   await fs.symlink(path.join(source,'node_modules'),path.join(root,'node_modules'),'dir');
+  if(!options.untouchedNext){
+    const supervisor=path.join(root,'scripts/local.ts');
+    await fs.writeFile(supervisor,(await fs.readFile(supervisor,'utf8')).replace("const args=role==='web'?[path.resolve(","const args=role==='web'?['--require',path.resolve('tests/fixtures/local-http-observer.cjs'),path.resolve("));
+  }
   // Turbopack requires linked dependencies to be inside its filesystem root.
   // Keep the actual app code/config, widening only the fixture's resolver root.
   let common=source;
@@ -157,7 +167,7 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
     async submit(transcript=false){const form=new FormData();form.set('slides',new File([await fs.readFile(path.join(root,'fixture.pdf'))],'fixture.pdf',{type:'application/pdf'}));
       if(transcript)form.set('transcript',new File(['WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nProfessor: This is a lesson.\n'],'fixture.vtt'));
       const response=await fetch(app.baseUrl+'/api/jobs',{method:'POST',body:form});if(response.status!==201)throw Error('Submission failed: '+await response.text());return (await response.json()).jobId;},
-    async job(id){return (await fetch(app.baseUrl+'/api/jobs/'+id)).json();},
+    async job(id){const url=app.baseUrl+'/api/jobs/'+id,requestId=randomUUID();const response=await fetch(url,{headers:{'x-lc-test-observation':requestId}});await fs.copyFile(path.join(evidence,'ownership.jsonl'),path.join(root,'ownership.jsonl'));return await readStrictJobResponse({response,url,requestId,root,evidence,dbPath:env.DB_PATH!}) as JobBody;},
     signal(pid,signal){const matched=execFileSync(python,['-I','-S',path.join(source,'tests/fixtures/signal-foundation-fixture.py'),String(pid),signal],{env,encoding:'utf8',timeout:2500}).trim();if(matched!=='matched')throw Error('Fixture PID not authenticated');},
     async observe(identity){guards.set(identity.guardId,identity);return waitFor(()=>{
       return JSON.parse(execFileSync(python,['-I','-S',path.join(source,'tests/fixtures/observe-adapter.py'),String(identity.pgid),identity.processStartToken,identity.guardId],{encoding:'utf8',timeout:2500}));
@@ -171,6 +181,7 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
       await attempt(async()=>{for(const line of (await fs.readFile(path.join(root,'guards.jsonl'),'utf8').catch(()=>'')).trim().split('\n').filter(Boolean)){
         const identity=JSON.parse(line) as GuardIdentity;guards.set(identity.guardId,identity);
       }});
+      await attempt(async()=>{if(existsSync(path.join(root,'http-observation')))await fs.cp(path.join(root,'http-observation'),path.join(evidence,'http-observation'),{recursive:true,errorOnExist:true});});
       for(const name of ['concurrency-samples.json','intake-observations.jsonl','stalled-observations.jsonl','model-requests.jsonl','raw-canary-reached.jsonl','operation-events.jsonl','worker-ipc.jsonl','guards.jsonl','checkpoint-reached'])
         await attempt(async()=>{if(existsSync(path.join(root,name)))await fs.copyFile(path.join(root,name),path.join(evidence,name));});
       await attempt(()=>{if(existsSync(env.DB_PATH!)){const db=new Database(env.DB_PATH!,{readonly:true});try{journal({event:'final-sqlite-observation',jobs:db.prepare('SELECT id,status,queue_generation,retry_count,run_token,current_step FROM jobs').all()});}finally{db.close();}}});
@@ -194,8 +205,8 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
       if(failures.length)throw new AggregateError(failures,'Fixture cleanup incomplete; identities retained in '+evidence);
     },
   };
-  journal({event:'fixture-created',root,project,redisPort,port,sourceHead:process.env.LECTURE_TEST_SOURCE_HEAD??execFileSync('git',['rev-parse','HEAD'],{cwd:source,encoding:'utf8'}).trim()});
-  try{
+  dispose=()=>app.dispose();
+  journal({event:'fixture-created',root,project,redisPort,port,dispatchInstrumentation:!options.untouchedNext,sourceHead:process.env.LECTURE_TEST_SOURCE_HEAD??execFileSync('git',['rev-parse','HEAD'],{cwd:source,encoding:'utf8'}).trim()});
     if(nativeRedis){
       const child=spawn('redis-server',['--bind','127.0.0.1','--port',String(redisPort),'--dir',root,'--appendonly','yes','--appendfsync','everysec','--maxmemory-policy','noeviction'],{cwd:root,env,stdio:['ignore','pipe','pipe']});
       let log='';for(const stream of [child.stdout!,child.stderr!])stream.on('data',chunk=>{log+=chunk;appendFileSync(path.join(evidence,'native-redis.log'),chunk);});
@@ -204,6 +215,11 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
       await waitFor(()=>log.includes('Ready to accept connections'),Boolean);
     }else if(!options.managedRedis&&!options.noRedis&&!options.externalRedisUrl){compose('up','-d','--wait');captureOwned();}
     if(options.start!==false)app.launch();return app;
+  }catch(error){
+    try{
+      if(dispose)await dispose();
+      else{await fs.mkdir(evidence,{recursive:true,mode:0o700});await fs.writeFile(path.join(evidence,'setup-failure.json'),JSON.stringify({root,error:String(error)}));await fs.rm(root,{recursive:true,force:true});}
+    }catch(cleanupError){await fs.appendFile(path.join(evidence,'setup-cleanup-error.log'),String(cleanupError)+'\n').catch(()=>{});}
+    throw error;
   }
-  catch(error){await app.dispose();throw error;}
 }

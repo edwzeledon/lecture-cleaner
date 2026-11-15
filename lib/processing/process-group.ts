@@ -30,6 +30,21 @@ export async function guardBirth(pid: number, guardId: string): Promise<string> 
   return birth;
 }
 
+/** Positive endpoint ownership for the private launcher readiness gate only. */
+export async function ownedListener(identity: GuardIdentity, host: string, port: number, signal: AbortSignal, budgetMs: number): Promise<boolean> {
+  signal.throwIfAborted();
+  if (identity.pid !== identity.pgid || !Number.isSafeInteger(identity.pid) || identity.pid <= 1 || budgetMs <= 0) throw new Error('Listener inspection unavailable.');
+  return new Promise((resolve, reject) => {
+    execFile(process.env.PYTHON || 'python3', ['-I', '-S', inspector, 'listener', String(identity.pid), identity.processStartToken, identity.guardId, host, String(port)], {
+      timeout: Math.max(1, Math.ceil(Math.min(inspectionBudgetMs, budgetMs))), signal, killSignal:'SIGKILL', maxBuffer:1024, encoding:'utf8',
+    }, (error, stdout) => {
+      if (signal.aborted) { reject(signal.reason); return; }
+      if (!error) { try { const result:unknown=JSON.parse(stdout); if (result==='listening'||result==='not-listening') { resolve(result==='listening'); return; } } catch { /* incomplete evidence fails closed */ } }
+      reject(new Error('Listener inspection unavailable.'));
+    });
+  });
+}
+
 interface RecoveryOptions {
   termGraceMs: number;
   onCleanupUncertain: () => void;

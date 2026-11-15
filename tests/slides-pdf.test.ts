@@ -50,3 +50,10 @@ it('Poppler page count includes blank pages', async () => {
   expect(await getPdfPageCount(input)).toBe(2);
   expect(await extractPdfText(input)).toEqual(['', '']);
 });
+
+it('health Poppler capability requires rendering, page count and text extraction together',async()=>{
+  const {checkPopplerInstalled}=await import('../lib/slides/pdf');
+  const {createOperationContext}=await import('../lib/processing/operation');const commands:string[]=[];
+  const ctx=createOperationContext({emit(){},commandHost:{run:async command=>{commands.push(command);if(command==='pdftotext')throw Object.assign(new Error('missing'),{code:'ENOENT'});return {stdout:'',stderr:'',stderrTruncated:false};},drain:async()=>{},forceStop:async()=>{}}});
+  try{expect(await checkPopplerInstalled(ctx)).toBe(false);expect(commands).toEqual(['pdftoppm','pdfinfo','pdftotext']);expect(commands).not.toContain('soffice');}finally{await ctx.scope.close();}
+});

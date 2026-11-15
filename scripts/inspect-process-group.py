@@ -303,6 +303,118 @@ else:
     raise ValueError("unsupported OS")
 
 
+
+def linux_listener(pid, host, port):
+    import socket
+    if os.stat(f"/proc/{pid}/ns/net").st_ino != os.stat("/proc/self/ns/net").st_ino:
+        raise ValueError("different network namespace")
+    inodes = set()
+    with os.scandir(f"/proc/{pid}/fd") as entries:
+        for count, entry in enumerate(entries):
+            if count >= MAX_MEMBERS:
+                raise ValueError("descriptor bound")
+            target = os.readlink(entry.path)
+            if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[8:-1])
+    if not inodes:
+        return False
+    for name, family in (("tcp", socket.AF_INET), ("tcp6", socket.AF_INET6)):
+        with open(f"/proc/{pid}/net/{name}", "rb") as stream:
+            require_procfs(stream.fileno())
+            data = stream.read(MAX_ENV + 1)
+        if len(data) > MAX_ENV:
+            raise ValueError("socket table bound")
+        for line in data.splitlines()[1:]:
+            fields = line.split()
+            if len(fields) < 10:
+                raise ValueError("incomplete socket table")
+            if fields[3] != b"0A" or fields[9].decode() not in inodes:
+                continue
+            address, raw_port = fields[1].split(b":")
+            raw = bytes.fromhex(address.decode())
+            # procfs prints native-endian 32-bit words, including each IPv6 word.
+            if sys.byteorder == "little":
+                raw = b"".join(raw[i:i+4][::-1] for i in range(0, len(raw), 4))
+            if int(raw_port, 16) == port and endpoint_matches(socket.inet_ntop(family, raw), host):
+                return True
+    return False
+
+
+def endpoint_matches(address, host):
+    import ipaddress
+    parsed = ipaddress.ip_address(address)
+    if getattr(parsed, "ipv4_mapped", None):
+        parsed = parsed.ipv4_mapped
+    return str(parsed) in ({"127.0.0.1", "::1"} if host == "localhost" else {host})
+
+
+def darwin_listener(pid, host, port):
+    import socket
+    # Stable 64-bit Darwin sys/proc_info.h: proc_fdinfo is 8 bytes;
+    # socket_fdinfo is 792 bytes. Require the exact kernel structure length.
+    descriptors = ctypes.create_string_buffer(MAX_MEMBERS * 8)
+    ctypes.set_errno(0)
+    size = libc.proc_pidinfo(pid, 1, 0, descriptors, len(descriptors))
+    if size < 0 or size >= len(descriptors) or size % 8:
+        raise ValueError("incomplete descriptor table")
+    if size == 0 and ctypes.get_errno():
+        raise ValueError("descriptor lookup failed")
+    for offset in range(0, size, 8):
+        fd, kind = struct.unpack_from("=iI", descriptors.raw, offset)
+        if kind != 2:  # PROX_FDTYPE_SOCKET
+            continue
+        data = ctypes.create_string_buffer(792)
+        if libc.proc_pidfdinfo(pid, fd, 3, data, len(data)) != len(data):
+            raise ValueError("incomplete socket evidence")
+        raw = data.raw
+        sock_type, protocol, family = struct.unpack_from("=iii", raw, 176)
+        if sock_type != socket.SOCK_STREAM or protocol != socket.IPPROTO_TCP or struct.unpack_from("=i", raw, 256)[0] != 2:
+            continue
+        if struct.unpack_from("=i", raw, 344)[0] != 1:  # TSI_S_LISTEN
+            continue
+        local_port = socket.ntohs(struct.unpack_from("=I", raw, 268)[0] & 0xffff)
+        flag = raw[288]
+        if family == socket.AF_INET and flag & 1:
+            address = socket.inet_ntop(socket.AF_INET, raw[324:328])
+        elif family == socket.AF_INET6 and flag & 2:
+            address = socket.inet_ntop(socket.AF_INET6, raw[312:328])
+        else:
+            raise ValueError("unknown listener family")
+        if local_port == port and endpoint_matches(address, host):
+            return True
+    return False
+
+
+def owned_listener(group, birth, guard_id, host, port):
+    if host not in ("127.0.0.1", "::1", "localhost") or not 1 <= port <= 65535:
+        raise ValueError("invalid endpoint")
+    if sys.platform == "linux":
+        validate_procfs_view()
+    with pinned(group) as leader_fd:
+        leader = info(group)
+        if leader[:3] != (group, group, False) or leader[3] != birth or not has_witness(group, ("LECTURE_GUARD_LAUNCH="+guard_id).encode()):
+            raise ValueError("changed supervisor")
+        members = group_members(group)
+        if group not in members or len(members) >= MAX_MEMBERS:
+            raise ValueError("incomplete group")
+        found = False
+        for pid in members:
+            with pinned(pid) as fd:
+                state = info(pid)
+                if state[2]:
+                    continue
+                expected = (f"LECTURE_GUARD_LAUNCH={guard_id}" if pid == group else f"LECTURE_GUARD_WITNESS={guard_id}/{birth}").encode()
+                if state[:2] != (group, group) or not has_witness(pid, expected) or handle_exited(fd):
+                    raise ValueError("unowned member")
+                listening = (linux_listener if sys.platform == "linux" else darwin_listener)(pid, host, port)
+                if info(pid) != state or handle_exited(fd):
+                    raise ValueError("member changed during lookup")
+                found = found or listening
+        if info(group) != leader or handle_exited(leader_fd):
+            raise ValueError("supervisor changed during lookup")
+        return "listening" if found else "not-listening"
+
+
 def main():
     action, raw_pid, *args = sys.argv[1:]
     pid = int(raw_pid)
@@ -321,6 +433,9 @@ def main():
                 raise ValueError("guard exited during authentication")
             signal_member(pid, state, signal.SIGCONT if sys.platform == "darwin" else 0, fd)
             result = state[3]
+    elif action == "listener":
+        birth, guard_id, host, raw_port = args
+        result = owned_listener(pid, birth, guard_id, host, int(raw_port))
     else:
         birth, guard_id, raw_sig = args
         result = inspect(pid, birth, guard_id, int(raw_sig))

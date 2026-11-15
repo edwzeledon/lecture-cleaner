@@ -7,8 +7,8 @@ import { fork } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import Redis from 'ioredis';
 import { createCommandHost } from '../processing/command-host';
-import { armCleanupWatchdog, guardBirth, recoverGuard } from '../processing/process-group';
-import { createOperationContext } from '../processing/operation';
+import { armCleanupWatchdog, guardBirth, ownedListener, recoverGuard } from '../processing/process-group';
+import { createOperationContext, runOperation } from '../processing/operation';
 import type { GuardIdentity } from '../processing/command-types';
 import { writeDiagnostic } from '../processing/diagnostics';
 import { initializeDatabase } from '../db/schema';
@@ -66,7 +66,7 @@ export async function acquireLauncherLocks(config: LocalConfig): Promise<{releas
 type Command = (command:string,args:readonly string[],signal?:AbortSignal)=>Promise<string>;
 export async function checkLocalPrerequisites(config:LocalConfig,signal:AbortSignal,command:Command):Promise<void> {
   if(!config.env.GOOGLE_API_KEY?.trim())throw new LocalLauncherError('missing-google-key');
-  for(const executable of ['ffmpeg','ffprobe','pdftoppm','pdfinfo']){
+  for(const executable of ['ffmpeg','ffprobe','pdftoppm','pdfinfo','pdftotext']){
     signal.throwIfAborted();await command(executable,[executable.startsWith('pdf')?'-v':'-version'],signal);
   }
   signal.throwIfAborted();await command(config.env.PYTHON||'python3',['-c','import edge_tts; from PIL import Image'],signal);
@@ -135,6 +135,7 @@ export function startLocalService(config:LocalConfig,kind:'web'|'worker'):LocalS
   const serviceEnv={...config.env};
   if(kind==='worker')delete serviceEnv[WEB_BRIDGE_ENV];
   const guardId=kind==='web'&&serviceEnv[WEB_BRIDGE_ENV]!==undefined?readWebBridgeDescriptor(serviceEnv[WEB_BRIDGE_ENV]!).sessionId:randomUUID();
+  let termDeadline=Infinity;
   let identity:GuardIdentity|undefined,admitted=false,stopping=false,recovering:Promise<void>|undefined,preparing:Promise<void>|undefined;
   let releaseClose!:()=>void,releaseBarrier!:()=>void,complete!:(result:ServiceCompletion)=>void;
   let completionRecorded=false;
@@ -151,9 +152,9 @@ export function startLocalService(config:LocalConfig,kind:'web'|'worker'):LocalS
   };
   function beginRecovery(){
     if(recovering)return recovering;
-    stopping=true;
+    stopping=true;termDeadline=Math.min(termDeadline,performance.now()+5000);
     recovering=(async()=>{
-      if(admitted&&identity)await recoverGuard(identity,{termGraceMs:force.signal.aborted?0:5000,force:force.signal,
+      if(admitted&&identity)await recoverGuard(identity,{termGraceMs:force.signal.aborted?0:Math.max(0,Math.ceil(termDeadline-performance.now())),force:force.signal,
         onCleanupUncertain(){events.emit('error',new Error('Application cleanup uncertain.'));}});
       else{complete({admitted:false,code:0,signaled:false,spawnError:false});child.kill('SIGKILL');} // unadmitted direct child only
       await preparing;await childClosed;releaseBarrier();
@@ -190,12 +191,19 @@ export function startLocalService(config:LocalConfig,kind:'web'|'worker'):LocalS
     else if(msg.type==='worker-message'&&kind==='worker')events.emit('message',msg.payload);
   });
   return {
-    closed:barrier,completion,on:(event,callback)=>events.on(event,callback),
+    closed:barrier,completion,
+    async ready(signal,budgetMs){
+      signal.throwIfAborted();
+      if(kind!=='web'||!admitted||!identity||stopping||completionRecorded)return false;
+      const listening=await ownedListener(identity,config.host,config.port,signal,budgetMs);
+      signal.throwIfAborted();
+      return listening&&!stopping&&!completionRecorded;
+    },on:(event,callback)=>events.on(event,callback),
     send(message){
       if(kind==='worker'&&message.type==='worker-stop'&&!admitted){stopping=true;void beginRecovery();return;}
       send({type:'worker-control',payload:message});
     },
-    stop(){if(!stopping){stopping=true;send({type:'application-stop'});void beginRecovery();}},
+    stop(deadline=performance.now()+5000){termDeadline=Math.min(termDeadline,deadline);if(!stopping){stopping=true;send({type:'application-stop'});void beginRecovery();}},
     async force(){force.abort();await beginRecovery();},
   };
 }
@@ -207,7 +215,7 @@ export function createNativeDependencies():LauncherDependencies {
   const host=createCommandHost({onCleanupUncertain}),cleanupHost=createCommandHost({onCleanupUncertain});
   const execute=async(executable:string,args:readonly string[],signal:AbortSignal|undefined,selected=host)=>{
     const ctx=createOperationContext({signal,limits:config.limits,commandHost:selected});
-    try{return (await selected.run(executable,args,ctx,{cwd:config.cwd,env:config.env,stdout:{mode:'complete',limitBytes:65536},stderrTailBytes:0})).stdout;}
+    try{return await runOperation(ctx,'dependency',async child=>(await selected.run(executable,args,child,{cwd:config.cwd,env:config.env,stdout:{mode:'complete',limitBytes:65536},stderrTailBytes:0})).stdout);}
     finally{await ctx.scope.close();}
   };
   const command:Command=(executable,args,signal)=>execute(executable,args,signal);
@@ -223,7 +231,7 @@ export function createNativeDependencies():LauncherDependencies {
     setCleanupUncertainHandler(callback){escalation=callback;},
     locks:async(value)=>{config=value;return acquireLauncherLocks(value);},
     bind:bindLocalPort,
-    webBridge:(_value,onCleanupUncertain)=>createWebGuardBridge({onCleanupUncertain}),
+    webBridge:(_value,onCleanupUncertain)=>createWebGuardBridge({onCleanupUncertain,onHandoff(){writeDiagnostic('web',{code:'cleanup-handoff',message:''});}}),
     prerequisites:(value,signal)=>checkLocalPrerequisites(value,signal,command),
     async initialize(value){const previous=process.env.DB_PATH;process.env.DB_PATH=value.dbPath;
       try{const db=initializeDatabase();db.close();}finally{if(previous===undefined)delete process.env.DB_PATH;else process.env.DB_PATH=previous;}},

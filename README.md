@@ -48,7 +48,7 @@ The app ships in light and dark modes (preview [dark mode](docs/screenshots/uplo
 
 - **Node.js 22** (tested with 22.13.1)
 - **ffmpeg and ffprobe** — video/audio composition and validation
-- **Poppler** (`pdftoppm` and `pdfinfo`) — slide PDF rendering and inspection
+- **Poppler** (`pdftoppm`, `pdfinfo`, and `pdftotext`) — slide PDF rendering, inspection, and text extraction
 - **python3** with `pip3 install edge-tts pillow` — narration synthesis and
   generated-slide rendering
 - A **`GOOGLE_API_KEY`** (Gemini) in `.env.local` — required for script

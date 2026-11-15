@@ -33,8 +33,9 @@ function numberedPagePath(page: number, pageCount: number): string {
 }
 
 function checkDecodedTextBudget(texts: readonly string[]): void {
-  // Even trimmed decoded pages need at least one raw form feed between pages.
-  let bytes = Math.max(0, texts.length - 1);
+  // A retained final blank needs a terminating form feed: split drops the
+  // last empty field. A nonblank final page needs only inter-page separators.
+  let bytes = Math.max(0, texts.length - 1) + (texts.at(-1) === '' ? 1 : 0);
   for (const text of texts) {
     bytes += Buffer.byteLength(text);
     if (bytes > MAX_DECK_BYTES) throw new InputError('Extracted PDF text exceeds the 32MB limit.');

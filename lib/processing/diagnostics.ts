@@ -9,6 +9,7 @@ const messages = {
   'dependency-missing': 'Check that the required executable or file is installed and accessible.',
   'dependency-unavailable': 'Check that the required service is running and reachable.',
   'telemetry-failure': 'Operation telemetry could not be recorded.',
+  'cleanup-handoff': 'Local workload cleanup transferred to the launcher for verification.',
   'cleanup-uncertain': 'Local workload cleanup could not be verified.',
   'processing-error': 'Processing failed. Check inputs and local dependencies.',
 } as const;

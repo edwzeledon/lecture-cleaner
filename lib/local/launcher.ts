@@ -1,3 +1,4 @@
+import { ShutdownError } from '../processing/errors';
 import { createGuardRegistry } from '../processing/command-host';
 import type { GuardIdentity, WorkloadCleanupEvidence } from '../processing/command-types';
 import type { LocalConfig } from './config';
@@ -8,10 +9,11 @@ import { WEB_BRIDGE_ENV, type WebBridgeDescriptor } from './web-transport';
 export interface ServiceCompletion {admitted:boolean;code:number|null;signaled:boolean;spawnError:boolean}
 export interface LocalService {
   closed:Promise<void>;completion:Promise<ServiceCompletion>;
-  send(message:Record<string,unknown>):void;stop():void;force():Promise<void>;
+  ready?(signal:AbortSignal,budgetMs:number):Promise<boolean>;
+  send(message:Record<string,unknown>):void;stop(termDeadline?:number):void;force():Promise<void>;
   on(event:'message'|'exit'|'data'|'error',callback:(value:unknown)=>void):unknown;
 }
-export interface LocalWebBridge {descriptor:WebBridgeDescriptor;seal():void;recover():Promise<void>;close():Promise<void>}
+export interface LocalWebBridge {descriptor:WebBridgeDescriptor;seal(termDeadline?:number):void;recover(immediate?:boolean):Promise<void>;close():Promise<void>}
 export interface LauncherDependencies {
   setCleanupUncertainHandler?(callback:()=>void):void;
   webBridge?(config:LocalConfig,onCleanupUncertain:()=>void):Promise<LocalWebBridge>;
@@ -46,7 +48,7 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
     const ownedRedisReserveMs=Math.min(5000,Math.max(1,Math.floor(config.limits.shutdown/4)));
     let reserveMs=0;
     const services:Array<{kind:'web'|'worker';child:LocalService}>=[];
-    let shutting=false,finished=false,forced=false,failed:Error|undefined,shutdownAt=Infinity;
+    let shutting=false,finished=false,forced=false,failed:Error|undefined,shutdownAt=Infinity,termDeadline=Infinity;
     let cleanupVerified=false,forcedResultRequested=false;
     let workerReady=false,workerAcknowledged=false,suppressed=0,uncertaintyReported=false;
     let locks:Awaited<ReturnType<LauncherDependencies['locks']>>|undefined,lockRelease:Promise<void>|undefined;
@@ -70,10 +72,10 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
       if(first)deps.diagnostic('local','forced-stop');
       void deps.commands.forceStop().catch(uncertain);
       for(const {child} of services)void child.force().catch(uncertain);
-      void deps.recover(registry,uncertain).catch(uncertain);void webBridge?.recover().catch(uncertain);
+      void deps.recover(registry,uncertain).catch(uncertain);void webBridge?.recover(true).catch(uncertain);
     }
     function stop(){
-      if(shutting)return;shutting=true;shutdownAt=performance.now()+config.limits.shutdown;
+      if(shutting)return;shutting=true;const now=performance.now();shutdownAt=now+config.limits.shutdown;termDeadline=Math.min(shutdownAt,now+5000);
       hardTimer=setTimeout(()=>{
         forceApplications();hardStop.abort();void webBridge?.close().catch(uncertain);uncertain();
         hardReject(new LocalLauncherError('forced-stop'));
@@ -82,9 +84,9 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
       // Managed configuration alone also includes preserved preexisting Redis.
       reserveMs=redis?.ownsContainer?ownedRedisReserveMs:0;
       if(reserveMs>0)reserveTimer=setTimeout(()=>{void stopRedis().catch(uncertain);},Math.max(0,Math.ceil(shutdownAt-reserveMs-performance.now())));
-      clearTimeout(startupTimer);startupStop.abort(new Error('Local shutdown requested.'));stopResolve();webBridge?.seal();
+      clearTimeout(startupTimer);startupStop.abort(new ShutdownError('Local shutdown requested.'));stopResolve();webBridge?.seal(termDeadline);
       for(const {kind,child} of services){
-        if(kind==='worker')child.send({protocol:1,type:'worker-stop',budgetMs:Math.max(0,remaining()-reserveMs)});else child.stop();
+        if(kind==='worker')child.send({protocol:1,type:'worker-stop',budgetMs:Math.max(0,remaining()-reserveMs)});else child.stop(termDeadline);
       }
     }
     function force(){
@@ -146,19 +148,28 @@ export function createLocalLauncher(injected?:LauncherDependencies) {
         await deps.initialize(config);checkStartup();
         webBridge=await deps.webBridge?.(config,uncertain);checkStartup();
         const webConfig=webBridge?{...config,env:{...config.env,[WEB_BRIDGE_ENV]:JSON.stringify(webBridge.descriptor)}}:config;
-        watch('web',deps.start(webConfig,'web'));checkStartup();watch('worker',deps.start(config,'worker'));
+        const web=deps.start(webConfig,'web');watch('web',web);checkStartup();watch('worker',deps.start(config,'worker'));
         while(true){
           checkStartup();
-          const healthy=await deps.health(config,startupStop.signal,Math.max(1,Math.ceil(startupAt-performance.now())));
-          checkStartup();if(healthy&&workerReady)break;
+          const budget=()=>Math.max(1,Math.ceil(startupAt-performance.now()));
+          let owned=false;
+          try{owned=await web.ready?.(startupStop.signal,budget())??false;}catch{checkStartup();}
+          checkStartup();
+          if(owned){
+            const healthy=await deps.health(config,startupStop.signal,budget());
+            checkStartup();
+            let stillOwned=false;
+            try{stillOwned=await web.ready?.(startupStop.signal,budget())??false;}catch{checkStartup();}
+            checkStartup();if(healthy&&workerReady&&stillOwned)break;
+          }
           await pause(Math.min(250,Math.max(10,Math.floor(config.limits.startup/5))),startupStop.signal);
         }
-        clearTimeout(startupTimer);services[1].child.send({protocol:1,type:'worker-start'});
+        checkStartup();clearTimeout(startupTimer);services[1].child.send({protocol:1,type:'worker-start'});
         deps.url('http://'+(config.host.includes(':')?'['+config.host+']':config.host)+':'+config.port);await stopping;
       }catch(error){if(!shutting){failed=error instanceof Error?error:new LocalLauncherError('service-exit');stop();}}
       finally{
-        clearTimeout(startupTimer);stop();webBridge?.seal();
-        for(const {kind,child} of services){if(kind==='worker')child.send({protocol:1,type:'worker-stop',budgetMs:Math.max(0,remaining()-reserveMs)});else child.stop();}
+        clearTimeout(startupTimer);stop();webBridge?.seal(termDeadline);
+        for(const {kind,child} of services){if(kind==='worker')child.send({protocol:1,type:'worker-stop',budgetMs:Math.max(0,remaining()-reserveMs)});else child.stop(termDeadline);}
         try{
           await Promise.all([deps.commands.drain(),...services.map(service=>service.child.closed)]);
           const worker=services.find(service=>service.kind==='worker');

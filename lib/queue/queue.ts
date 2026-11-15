@@ -35,7 +35,7 @@ function redisConnectionOptions(redisUrl: string): RedisOptions {
   const database = url.pathname.slice(1);
   if (database && !/^\d+$/.test(database)) throw new Error('REDIS_URL database must be a nonnegative integer');
   return {
-    host: url.hostname, port: Number(url.port || 6379), db: Number(database || 0),
+    host: url.hostname.replace(/^\[(.*)\]$/, '$1'), port: Number(url.port || 6379), db: Number(database || 0),
     ...(url.username && { username: decodeURIComponent(url.username) }),
     ...(url.password && { password: decodeURIComponent(url.password) }),
     ...(url.protocol === 'rediss:' && { tls: {} }),

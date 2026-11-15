@@ -11,7 +11,12 @@ const MAX_DECK_BYTES = 32 * 1024 * 1024;
 const MAX_DECK_PAGES = 100;
 
 export function checkPopplerInstalled(context?: OperationContext): Promise<boolean> {
-  return checkExecutable('pdftoppm', ['-v'], context);
+  return runLocalAdapter(context, 'dependency', async ctx => {
+    for (const executable of ['pdftoppm', 'pdfinfo', 'pdftotext']) {
+      if (!await checkExecutable(executable, ['-v'], ctx)) return false;
+    }
+    return true;
+  });
 }
 
 export function getPdfPageCount(pdfPath: string, context?: OperationContext): Promise<number> {

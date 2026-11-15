@@ -1,3 +1,4 @@
+import { independentCleanup } from './helpers/independent-cleanup';
 import { test, expect, vi } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -213,6 +214,7 @@ test('compatibility submissions await real BullMQ delivery behind an active work
   let runtime: Awaited<ReturnType<typeof createLectureWorker>> | undefined;
   let queue: ReturnType<typeof queues.createLectureQueue> | undefined;
   let release!: () => void;
+  let primary:unknown;
   const gate = new Promise<void>(resolve => { release = resolve; });
   db.closeDatabase();
   vi.stubEnv('DB_PATH', path.join(root, 'db.sqlite'));
@@ -257,14 +259,16 @@ test('compatibility submissions await real BullMQ delivery behind an active work
     expect(entries).toEqual([blocker, first, second]);
     expect(peak).toBe(1);
     expect(inline).not.toHaveBeenCalled();
-  } finally {
-    release();
-    await runtime?.close();
-    await queue?.close();
-    db.closeDatabase();
-    vi.restoreAllMocks(); vi.unstubAllEnvs();
-    try { compose('down', '-v', '--remove-orphans'); }
-    finally { await fs.rm(root, { recursive: true, force: true }); }
+  } catch(error) { primary=error;throw error; }
+  finally {
+    const failures=await independentCleanup([
+      ()=>release?.(),()=>runtime?.close(),()=>queue?.close(),()=>db.closeDatabase(),
+      ()=>{vi.restoreAllMocks();vi.unstubAllEnvs();},()=>compose('down','-v','--remove-orphans'),
+    ]);
+    if(failures.length){
+      await fs.writeFile(path.join(root,'cleanup-errors.json'),JSON.stringify(failures.map(String))).catch(error=>{failures.push(error);});
+      if(!primary)throw new AggregateError(failures,'Fixture cleanup incomplete; retained '+root);
+    }else await fs.rm(root,{recursive:true,force:true});
   }
 });
 
