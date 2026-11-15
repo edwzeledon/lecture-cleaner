@@ -16,7 +16,7 @@ async function project() {
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(roots.splice(0).map(root => fs.rm(root,{recursive:true,force:true}))); });
 describe('local configuration', () => {
   it('canonicalizes only the web localhost alias and preserves explicit IPv6 and Redis ownership',async()=>{
-    const cwd=await project(),env={NODE_ENV:'test',HOST:'localhost',REDIS_URL:'redis://localhost/1'};
+    const cwd=await project(),env={NODE_ENV:'test' as const,HOST:'localhost',REDIS_URL:'redis://localhost/1'};
     const config=resolveLocalConfig(cwd,env);expect(config.host).toBe('127.0.0.1');expect(config.env.HOST).toBe('127.0.0.1');expect(env.HOST).toBe('localhost');
     expect(config.managedRedis).toBe(false);expect(config.redisUrl).toBe('redis://localhost/1');
     expect(resolveLocalConfig(cwd,{NODE_ENV:'test',HOST:'localhost',REDIS_URL:'redis://localhost/0'}).managedRedis).toBe(true);
