@@ -20,9 +20,13 @@ export async function cleanupWorkerFixture(options:{root:string;python:string;gu
 }
 
 /** Each root owns its retained records and every listener closes over that map. */
+export function createWorkerObservation(){
+  const output={text:'',chunks:[] as Buffer[]},messages:string[]=[],rawMessages:unknown[]=[];
+  return {output,messages,rawMessages,capture(chunk:Buffer){output.text+=chunk;output.chunks.push(Buffer.from(chunk));},observe(raw:unknown){rawMessages.push(raw);}};
+}
 export function createWorkerFixture(root:string){
   const guards=new Map<string,GuardIdentity>();
-  return {root,guards,listen(acknowledge:(guardId:string)=>void,observe:(type:string)=>void=()=>{}){
+  return {root,guards,...createWorkerObservation(),listen(acknowledge:(guardId:string)=>void,observe:(type:string)=>void=()=>{}){
     return (raw:unknown)=>{
       const msg=raw as {protocol:number;type:string;guardId:string;identity:GuardIdentity;evidence?:WorkloadCleanupEvidence};
       if(msg.protocol!==1)return;observe(msg.type);

@@ -318,7 +318,8 @@ def linux_listener(pid, host, port):
                 inodes.add(target[8:-1])
     if not inodes:
         return False
-    for name, family in (("tcp", socket.AF_INET), ("tcp6", socket.AF_INET6)):
+    tables = (("tcp", socket.AF_INET),) if host == "127.0.0.1" else (("tcp6", socket.AF_INET6),) if host == "::1" else (("tcp", socket.AF_INET), ("tcp6", socket.AF_INET6))
+    for name, family in tables:
         with open(f"/proc/{pid}/net/{name}", "rb") as stream:
             require_procfs(stream.fileno())
             data = stream.read(MAX_ENV + 1)

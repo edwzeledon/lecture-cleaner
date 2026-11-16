@@ -51,10 +51,11 @@ export function validatePng(file: string): void {
     rows.push({bytes,count:h});
   }
   const compressed = Buffer.concat(chunks);
-  const result = inflateSync(compressed, {maxOutputLength:expected,info:true}) as unknown as {buffer:Buffer;engine:{bytesWritten:number}};
-  if (result.buffer.length !== expected || result.engine.bytesWritten !== compressed.length) throw new Error('Incomplete PNG raster');
+  // PNG permits unused padding after the zlib stream in the final IDAT.
+  const raster = inflateSync(compressed, {maxOutputLength:expected});
+  if (raster.length !== expected) throw new Error('Incomplete PNG raster');
   let offset = 0;
   for (const row of rows) for (let i = 0; i < row.count; i++, offset += row.bytes) {
-    if (result.buffer[offset] > 4) throw new Error('Invalid PNG row filter');
+    if (raster[offset] > 4) throw new Error('Invalid PNG row filter');
   }
 }

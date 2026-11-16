@@ -13,18 +13,29 @@ function chunk(type:string,data:Buffer) {
   for(const byte of body){crc^=byte;for(let bit=0;bit<8;bit++)crc=(crc>>>1)^(crc&1?0xedb88320:0);}
   const result=Buffer.alloc(data.length+12);result.writeUInt32BE(data.length);body.copy(result,4);result.writeUInt32BE((crc^0xffffffff)>>>0,result.length-4);return result;
 }
-function image(width:number,height:number,depth:number,color:number,raster:Buffer,interlace=0) {
+function image(width:number,height:number,depth:number,color:number,raster:Buffer,interlace=0,padding=Buffer.alloc(0)) {
   const header=Buffer.alloc(13);header.writeUInt32BE(width);header.writeUInt32BE(height,4);header[8]=depth;header[9]=color;header[12]=interlace;
-  return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',header),...(color===3?[chunk('PLTE',Buffer.alloc(6))]:[]),chunk('IDAT',deflateSync(raster)),chunk('IEND',Buffer.alloc(0))]);
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',header),...(color===3?[chunk('PLTE',Buffer.alloc(6))]:[]),chunk('IDAT',Buffer.concat([deflateSync(raster),padding])),chunk('IEND',Buffer.alloc(0))]);
 }
 function verify(data:Buffer){const file=path.join(root,'image.png');fs.writeFileSync(file,data);return ()=>validatePng(file);}
 describe('complete PNG raster validation',()=>{
   it('rejects a CRC-valid nonempty inflated prefix for declared rows',()=>{
     expect(verify(image(2,2,8,2,Buffer.alloc(7)))).toThrow();
   });
+  it('accepts final IDAT padding after a complete zlib stream but rejects truncated padded rows',()=>{
+    expect(verify(image(1,2,8,2,Buffer.alloc(8),0,Buffer.from([0,255,1])))).not.toThrow();
+    expect(verify(image(1,2,8,2,Buffer.alloc(4),0,Buffer.from([0])))).toThrow();
+  });
   it('rejects excess scanlines and invalid per-row filters',()=>{
     expect(verify(image(1,1,8,2,Buffer.alloc(8)))).toThrow();
     expect(verify(image(1,1,8,2,Buffer.from([5,0,0,0])))).toThrow();
+  });
+  it('rejects a CRC-valid truncated zlib stream and encoded inputs beyond the bound',()=>{
+    const valid=image(1,2,8,2,Buffer.alloc(8)),length=valid.readUInt32BE(33);
+    expect(verify(Buffer.concat([valid.subarray(0,33),chunk('IDAT',valid.subarray(41,41+length-1)),chunk('IEND',Buffer.alloc(0))]))).toThrow();
+    const file=path.join(root,'oversize.png'),fd=fs.openSync(file,'w');
+    try{fs.ftruncateSync(fd,256*1024*1024+1);}finally{fs.closeSync(fd);}
+    expect(()=>validatePng(file)).toThrow('PNG exceeds resource limit');
   });
   for(const [color,channels,depths] of [[0,1,[1,2,4,8,16]],[2,3,[8,16]],[3,1,[1,2,4,8]],[4,2,[8,16]],[6,4,[8,16]]] as const)
     for(const depth of depths)it(`accepts complete color ${color}, depth ${depth}, packed rows`,()=>{

@@ -273,14 +273,29 @@ export class ProcessingOrchestrator {
     return result;
   }
 
+  /** Older matching selections predate complete raster validation. */
+  private async selectedPng(run: Run, key: string, fingerprint: string) {
+    const selected = await getSelectedArtifact(run.jobId, key, fingerprint, run.ctx);
+    if (selected?.outcome !== 'available') return null;
+    try {
+      await runOperation(run.ctx, 'integrity', async () => validatePng(selected.filePath), { bytes: selected.size, reuse: 'reused' });
+      return selected;
+    } catch (error) {
+      throwIfInterrupted(run.ctx);
+      if (isInterruption(error)) throw error;
+      return null;
+    }
+  }
+
   /** Resolve the scene image from validated selections, never from an existing working file. */
   private async sceneImage(run: Run, scene: Scene, index: number, deck: DeckBundle) {
     if (scene.kind === 'analogy') {
-      const selected = await getSelectedArtifact(run.jobId, `slide/${index}`, this.analogyFingerprint(scene), run.ctx);
+      const selected = await this.selectedPng(run, `slide/${index}`, this.analogyFingerprint(scene));
       if (selected?.outcome !== 'available') throw new Error('Selected analogy slide unavailable');
       return selected;
     }
-    const generated = scene.originalSlide ? null : readArtifactSelection(run.jobId, `generated_slide_${index}`);
+    const selection = scene.originalSlide ? null : readArtifactSelection(run.jobId, `generated_slide_${index}`);
+    const generated = selection ? await this.selectedPng(run, `generated_slide_${index}`, selection.fingerprint) : null;
     const sourcePath = scene.originalSlide ? deckPagePath(deck, scene.originalSlide)
       : generated?.outcome === 'available' ? generated.filePath : null;
     const expected = scene.originalSlide ? deck.manifest.pages.find(page => page.page === scene.originalSlide)?.sha256
@@ -289,7 +304,7 @@ export class ProcessingOrchestrator {
       throw new Error('Selected scene image unavailable');
     }
     const fingerprint = artifactFingerprint(['scene-slide-v1', JSON.stringify(scene), expected]);
-    const selected = await getSelectedArtifact(run.jobId, `slide/${index}`, fingerprint, run.ctx);
+    const selected = await this.selectedPng(run, `slide/${index}`, fingerprint);
     if (selected?.outcome === 'available') return selected;
     const temp = path.join(this.dirs(run.jobId).slides, `.slide-${randomUUID()}.png`);
     await runOperation(run.ctx, 'publication', async () => { fs.copyFileSync(sourcePath, temp); });
@@ -390,7 +405,7 @@ export class ProcessingOrchestrator {
       if (scene.originalSlide || scene.kind === 'analogy') continue;
       const key = `generated_slide_${i}`;
       const fingerprint = artifactFingerprint(['generated-slide-v1', scriptHash, String(i)]);
-      if (await getSelectedArtifact(jobId, key, fingerprint, current.ctx)) continue;
+      if (await this.selectedPng(current, key, fingerprint)) continue;
       const temp = path.join(this.dirs(jobId).slides, `.generated-${randomUUID()}.png`);
       await renderGeneratedSlide(scene.slideTitle ?? `Part ${i + 1}`, scene.slideBullets ?? [], temp, i + 1, current.ctx);
       await this.publish(current, key, temp, fingerprint, async file => validatePng(file));
@@ -461,7 +476,7 @@ export class ProcessingOrchestrator {
       const current = sceneRun(run, index);
       this.owned(current, () => {});
       const fingerprint = this.analogyFingerprint(scene);
-      if (await getSelectedArtifact(jobId, `slide/${index}`, fingerprint, current.ctx)) continue;
+      if (await this.selectedPng(current, `slide/${index}`, fingerprint)) continue;
       const out = path.join(this.dirs(jobId).slides, `.analogy-${randomUUID()}.png`);
       let illustrated = false;
       if (generator && !imagesDisabled && scene.imagePrompt) {
@@ -580,7 +595,7 @@ export class ProcessingOrchestrator {
       chapters.push({ title: scene.sectionTitle ? `${sectionIndex.get(scene.sectionTitle)}. ${scene.sectionTitle} — ${label}` : label,
         start: t, end: t + duration });
       const thumbFingerprint = artifactFingerprint(['scene-thumbnail-v1', slide.sha256, String(THUMBNAIL_WIDTH)]);
-      let thumb = await getSelectedArtifact(jobId, `thumb/${i}`, thumbFingerprint, current.ctx);
+      let thumb = await this.selectedPng(current, `thumb/${i}`, thumbFingerprint);
       if (thumb?.outcome !== 'available') {
         const temp = path.join(scratch, `thumb-${i}.png`);
         await makeThumbnail(slide.filePath, temp, THUMBNAIL_WIDTH, current.ctx);

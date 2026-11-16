@@ -8,6 +8,7 @@ import { readStrictJobResponse } from './local-http-evidence';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { copyTrackedSource } from './tracked-source';
+import { independentCleanup } from './independent-cleanup';
 import { createLectureQueue } from '../../lib/queue/queue';
 import type { PublicJob } from '../../lib/db/jobs';
 import type { GuardIdentity } from '../../lib/processing/command-types';
@@ -218,8 +219,18 @@ export async function startLocalApp(options:AppOptions={}):Promise<LocalTestApp>
   }catch(error){
     try{
       if(dispose)await dispose();
-      else{await fs.mkdir(evidence,{recursive:true,mode:0o700});await fs.writeFile(path.join(evidence,'setup-failure.json'),JSON.stringify({root,error:String(error)}));await fs.rm(root,{recursive:true,force:true});}
-    }catch(cleanupError){await fs.appendFile(path.join(evidence,'setup-cleanup-error.log'),String(cleanupError)+'\n').catch(()=>{});}
+      else{
+        const failures=await independentCleanup([
+          async()=>{await fs.mkdir(evidence,{recursive:true,mode:0o700});await fs.writeFile(path.join(evidence,'setup-failure.json'),JSON.stringify({root,error:String(error)}));},
+          ()=>fs.rm(root,{recursive:true,force:true}),
+        ]);
+        if(failures.length)throw new AggregateError(failures,'Setup rollback incomplete');
+      }
+    }catch(cleanupError){
+      const failures=cleanupError instanceof AggregateError?cleanupError.errors:[cleanupError];
+      const diagnostic=JSON.stringify({root,setupError:String(error),failures:failures.map(String)})+'\n';
+      await fs.appendFile(path.join(evidence,'setup-cleanup-error.log'),diagnostic).catch(()=>fs.writeFile(path.join(root,'setup-cleanup-errors.json'),diagnostic).catch(()=>{}));
+    }
     throw error;
   }
 }

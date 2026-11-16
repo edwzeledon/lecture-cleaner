@@ -5,7 +5,29 @@ import os from 'node:os';
 import path from 'node:path';
 import type { GuardIdentity } from '../lib/processing/command-types';
 import { cleanupWorkerFixture,createWorkerFixture } from './helpers/worker-fixture-cleanup';
+import { withFailureSnapshot } from './helpers/failure-snapshot';
+import { captureReadinessStopFailure } from './helpers/readiness-stop-evidence';
 const python=process.env.PYTHON||path.resolve('.venv/bin/python3');
+it('allocates empty current-test observations before a prelaunch pause failure and keeps late events at the prior fixture',async()=>{
+  const base=await fs.mkdtemp(path.join(os.tmpdir(),'lc-prelaunch-attribution-'));
+  const previous=createWorkerFixture(path.join(base,'previous')),current=createWorkerFixture(path.join(base,'current'));
+  const prior=previous,state=current;
+  expect(state.output).toEqual({text:'',chunks:[]});expect(state.messages).toEqual([]);expect(state.rawMessages).toEqual([]);
+  prior.capture(Buffer.from('earlier bytes'));prior.observe({type:'earlier'});
+  const late=()=>{prior.capture(Buffer.from('late bytes'));prior.observe({type:'late'});};
+  const reason=Error('Docker pause failed before launch');let evidence='',cleaned=false;
+  try{
+    try{
+      await expect(withFailureSnapshot(async()=>{late();throw reason;},async()=>{
+        evidence=await captureReadinessStopFailure({root:current.root,dbPath:path.join(base,'absent.sqlite'),logs:Buffer.concat(state.output.chunks),messages:state.rawMessages,snapshot:{stage:'pause',child:{}},error:reason,inspectRedis(){throw Error('inspection unavailable');}});
+      },async()=>{})).rejects.toBe(reason);
+    }finally{cleaned=true;await fs.rm(base,{recursive:true,force:true});}
+    expect(cleaned).toBe(true);expect(await fs.readFile(path.join(evidence,'stdout-stderr.bin'))).toEqual(Buffer.alloc(0));
+    expect(JSON.parse(await fs.readFile(path.join(evidence,'messages.json'),'utf8'))).toEqual([]);
+    expect(JSON.parse(await fs.readFile(path.join(evidence,'failure.json'),'utf8'))).toMatchObject({root:current.root,stage:'pause',child:{},error:String(reason)});
+    expect(prior.rawMessages).toEqual([{type:'earlier'},{type:'late'}]);
+  }finally{await fs.rm(base,{recursive:true,force:true});}
+});
 it('actual shutdown teardown retains unknown identities and continues independent cleanup without killing the runner',async()=>{
   const unknown:GuardIdentity={guardId:'shutdown-unknown',pid:1,pgid:1,processStartToken:'1'};
   const absent:GuardIdentity={guardId:'shutdown-absent',pid:2147483646,pgid:2147483646,processStartToken:'1'};

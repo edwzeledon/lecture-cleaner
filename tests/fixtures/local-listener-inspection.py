@@ -1,5 +1,6 @@
 """Deterministic fail-closed readiness interleavings; no signals or sockets."""
 import contextlib
+import io
 import runpy
 from pathlib import Path
 from types import SimpleNamespace as Stub
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 owned = runpy.run_path(str(Path(__file__).resolve().parents[2]/'scripts/inspect-process-group.py'))['owned_listener']
 g=owned.__globals__
+linux_listener=runpy.run_path(str(Path(__file__).resolve().parents[2]/'scripts/inspect-process-group.py'))['linux_listener']
 class Listener(TestCase):
  def setup(self, **changes):
   group=400
@@ -30,4 +32,26 @@ class Listener(TestCase):
   def listening(*_):changed[0]=True;return True
   def info(pid):return (400,400,False,'changed' if changed[0] else 'birth',1)
   with self.setup(group_members=lambda _:[400],darwin_listener=listening,info=info),self.assertRaises(ValueError):owned(400,'birth','guard','127.0.0.1',3000)
+ def linux_tables(self, failure=None):
+  table=b'header\n 0: 0100007F:0BB8 00000000:0000 0A 0 0 0 0 0 123\n'
+  class Stream(io.BytesIO):
+   def fileno(self):return 1
+  def read(file, *_):
+   if str(file).endswith('/tcp6'):raise FileNotFoundError('IPv6 table absent')
+   if failure is not None:raise failure('Required IPv4 evidence unavailable')
+   return Stream(table)
+  def entries(folder):return contextlib.nullcontext([Stub(path=folder+'/4')])
+  def link(file):return 'socket:[ipc]' if '/400/' in file else 'socket:[123]'
+  return dict(open=read,require_procfs=lambda _:None,sys=Stub(platform='linux',byteorder='little'),
+   os=Stub(stat=lambda _:Stub(st_ino=42),scandir=entries,readlink=link))
+ def test_ipv4_group_with_ipc_only_supervisor_does_not_require_tcp6(self):
+  with patch.dict(linux_listener.__globals__,self.linux_tables()),self.setup(sys=Stub(platform='linux'),validate_procfs_view=lambda:None,linux_listener=linux_listener):
+   self.assertEqual(owned(400,'birth','guard','127.0.0.1',3000),'listening')
+ def test_explicit_ipv6_requires_its_table(self):
+  with patch.dict(linux_listener.__globals__,self.linux_tables()),self.setup(sys=Stub(platform='linux'),validate_procfs_view=lambda:None,linux_listener=linux_listener),self.assertRaises(FileNotFoundError):
+   owned(400,'birth','guard','::1',3000)
+ def test_missing_or_denied_required_ipv4_evidence_fails_closed(self):
+  for failure in [FileNotFoundError, PermissionError, OSError]:
+   with patch.dict(linux_listener.__globals__,self.linux_tables(failure)),self.setup(sys=Stub(platform='linux'),validate_procfs_view=lambda:None,linux_listener=linux_listener),self.assertRaises(failure):
+    owned(400,'birth','guard','127.0.0.1',3000)
 if __name__=='__main__':main()

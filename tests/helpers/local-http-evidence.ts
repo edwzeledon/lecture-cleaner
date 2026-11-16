@@ -8,7 +8,8 @@ import Database from 'better-sqlite3';
 export async function readStrictJobResponse(options:{response:Response;url:string;requestId:string;root:string;evidence:string;dbPath:string}):Promise<unknown>{
   const {response,url,requestId,root,evidence,dbPath}=options;
   const bytes=Buffer.from(await response.arrayBuffer()),contentType=response.headers.get('content-type');
-  if(response.status!==200||!contentType?.includes('application/json')){
+  const jsonType=contentType?.split(';',1)[0].trim().toLowerCase()==='application/json';
+  if(response.status!==200||!jsonType){
     try{
       const folder=path.join(evidence,'first-unexpected-response');
       let first=false;
@@ -28,8 +29,8 @@ export async function readStrictJobResponse(options:{response:Response;url:strin
   }
   // Preserve JSON's original parse failure; diagnostic capture never substitutes
   // another response or retries a request.
-  const body=JSON.parse(bytes.toString());
+  const body=JSON.parse(new TextDecoder().decode(bytes));
   assert.equal(response.status,200,'Existing-job GET status');
-  assert.match(contentType??'',/application\/json/,'Existing-job GET media type');
+  assert.ok(jsonType,'Existing-job GET media type');
   return body;
 }

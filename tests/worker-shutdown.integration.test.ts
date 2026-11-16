@@ -10,7 +10,7 @@ import { createLectureQueue } from '../lib/queue/queue';
 import { enqueueDispatch, queueJobId } from '../lib/queue/dispatch';
 import { ProcessingOrchestrator } from '../lib/processing/orchestrator';
 import { claimRun, safeRun, closeDatabase, getJob, markInputsReady, type Dispatch } from '../lib/db';
-import { cleanupWorkerFixture, createWorkerFixture } from './helpers/worker-fixture-cleanup';
+import { cleanupWorkerFixture, createWorkerFixture, createWorkerObservation } from './helpers/worker-fixture-cleanup';
 import { withFailureSnapshot } from './helpers/failure-snapshot';
 import { captureReadinessStopFailure } from './helpers/readiness-stop-evidence';
 import { independentCleanup } from './helpers/independent-cleanup';
@@ -38,6 +38,7 @@ afterAll(async() => { if (owned) {
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'lc-worker-stop-'));
   fixture=createWorkerFixture(root);
+  ({output,messages,rawMessages}=fixture);
   vi.stubEnv('JOBS_DATA_DIR', file('jobs'));
   vi.stubEnv('OUTPUTS_DIR', file('outputs'));
   vi.stubEnv('DB_PATH', file('db.sqlite'));
@@ -69,20 +70,20 @@ afterEach(async () => {
 });
 
 function launch(extra: Record<string, string> = {}) {
-  output = {text:'',chunks:[]}; messages = [];rawMessages=[];const capture=output;
+  const observation=createWorkerObservation();({output,messages,rawMessages}=observation);
   child = fork('scripts/worker.ts', [], { execArgv: ['--import', 'tsx', ...(existsSync(file('broker-fault')) ? ['--import', './tests/fixtures/worker-broker-faults.mjs'] : [])], silent: true, env: {
     PATH: process.env.PATH, HOME: root, NODE_ENV: 'test', DB_PATH: file('db.sqlite'), REDIS_URL: process.env.REDIS_URL,
     JOBS_DATA_DIR: file('jobs'), OUTPUTS_DIR: file('outputs'), RECOVERY_TEST_ROOT: root,
     LC_FOUNDATION_FIXTURE: path.basename(root), FIXTURE_PYTHON: python, PYTHON: file('python'), LECTURE_TEST_ADAPTER: 'frozen', LECTURE_WORKER_START_PAUSED: '1',
     ...extra,
   }});
-  child.stdout!.on('data', chunk => { capture.text += chunk;capture.chunks.push(Buffer.from(chunk)); });
-  child.stderr!.on('data', chunk => { capture.text += chunk;capture.chunks.push(Buffer.from(chunk)); });
+  child.stdout!.on('data', observation.capture);
+  child.stderr!.on('data', observation.capture);
   const owner=fixture,worker=child,mailbox=messages;
-  const rawMailbox=rawMessages,receive=owner.listen(guardId=>{
+  const receive=owner.listen(guardId=>{
     if(worker.connected)worker.send({protocol:1,type:'guard-registered',guardId});
   },type=>mailbox.push(type));
-  worker.on('message',raw=>{rawMailbox.push(raw);receive(raw);});
+  worker.on('message',raw=>{observation.observe(raw);receive(raw);});
 
 }
 function send(type: string, fields = {}) { child!.send({protocol: 1, type, ...fields}); }
