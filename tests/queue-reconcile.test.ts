@@ -99,7 +99,7 @@ describe('durable queue dispatch', () => {
     expect(LECTURE_WORKER_OPTIONS).toMatchObject({ concurrency: 1, maxStalledCount: 2 });
     expect(workerConnectionOptions('redis://127.0.0.1:6379/4')).toMatchObject({ maxRetriesPerRequest: null, db: 4 });
     const producer = createLectureQueue('redis://127.0.0.1:6379/4');
-    expect(producer.opts.connection).toMatchObject({ enableOfflineQueue: false, maxRetriesPerRequest: 1, db: 4 });
+    expect(producer.opts.connection).toMatchObject({ options: { enableOfflineQueue: false, maxRetriesPerRequest: 1, db: 4 } });
     expect(producer.opts.skipWaitingForReady).not.toBe(true);
     await producer.close();
   });

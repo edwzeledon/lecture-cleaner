@@ -6,7 +6,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { createLectureQueue } from '../lib/queue/queue';
+import Redis from 'ioredis';
+import { Queue } from 'bullmq';
+import { createLectureQueue, producerConnectionOptions } from '../lib/queue/queue';
 import { enqueueDispatch, queueJobId } from '../lib/queue/dispatch';
 import { ProcessingOrchestrator } from '../lib/processing/orchestrator';
 import { claimRun, safeRun, closeDatabase, getJob, markInputsReady, type Dispatch } from '../lib/db';
@@ -223,6 +225,9 @@ it('can be stopped during a Redis readiness wait', async () => {
       stage='stop-result';send('worker-stop', {budgetMs: 4000});
       await stopped();
       stage='no-ready';expect(messages).not.toContain('worker-ready');
+      expect(fixture.guards.size).toBe(0);
+      expect(existsSync(file('db.sqlite'))).toBe(false);
+      expect(output.text).not.toMatch(/Unhandled error event|Emitted 'error' event|Stream isn't writeable/);
       }catch(error){primary=error;throw error;}
     },async()=>{
       evidence=await captureReadinessStopFailure({root,dbPath:file('db.sqlite'),logs:Buffer.concat(output.chunks),messages:[...rawMessages],snapshot:{stage,sourceHead:process.env.LECTURE_TEST_SOURCE_HEAD,child:{pid:child?.pid,exitCode:child?.exitCode,signalCode:child?.signalCode,connected:child?.connected},guards:[...fixture.guards.values()],ownedRedisId,container,port},error:primary,inspectRedis(){
@@ -235,6 +240,37 @@ it('can be stopped during a Redis readiness wait', async () => {
     try{execFileSync('docker',['unpause',ownedRedisId],{timeout:2500});}
     catch(error){if(evidence)await fs.appendFile(path.join(evidence,'cleanup-errors.log'),String(error)+'\n').catch(()=>{});if(!primary)throw error;}
   }
+});
+
+it('joins the owned ready producer through QUIT and can reopen the same Redis database', async () => {
+  const connection=queue.opts.connection;
+  if(!(connection instanceof Redis))throw Error('Producer connection is not owned');
+  const legacy=new Queue('lectures',{connection:producerConnectionOptions(process.env.REDIS_URL)});
+  legacy.on('error',()=>{});
+  try{
+    const legacyOptions=(await legacy.waitUntilReady()).options;
+    expect(connection.options).toEqual({...legacyOptions,retryStrategy:expect.any(Function)});
+    for(const attempt of [1,2,3,4,5,7,9,10,20,30]){
+      expect(connection.options.retryStrategy?.(attempt)).toBe(legacyOptions.retryStrategy?.(attempt));
+    }
+  }finally{await legacy.close();}
+  const id=Number(await connection.client('ID'));
+  let ended=false;connection.once('end',()=>{ended=true;});
+  const quit=vi.spyOn(connection,'quit');
+  const first=queue.close(),second=queue.close();
+  expect(first).toBe(second);
+  await first;
+  expect(ended).toBe(true);expect(connection.status).toBe('end');expect(quit).toHaveBeenCalledTimes(1);
+  const clients=docker('exec',container,'redis-cli','CLIENT','LIST').split('\n');
+  expect(clients.some(line=>line.startsWith('id='+id+' '))).toBe(false);
+  const reopened=createLectureQueue();
+  try{
+    await reopened.waitUntilReady();
+    const nextConnection=reopened.opts.connection;
+    if(!(nextConnection instanceof Redis))throw Error('Reopened producer connection is not owned');
+    expect(await nextConnection.get('fixture:db')).toBe(String(index));
+    expect(Number(await nextConnection.client('ID'))).not.toBe(id);
+  }finally{await reopened.close();}
 });
 
 it('keeps a replacement SQLite claim untouched when the stale delivery returns to waiting', async () => {

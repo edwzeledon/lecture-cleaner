@@ -1,5 +1,5 @@
 import { Queue, type JobsOptions } from 'bullmq';
-import type { RedisOptions } from 'ioredis';
+import Redis, { type RedisOptions } from 'ioredis';
 import type { Dispatch } from '@/lib/db/job-runs';
 
 export const LECTURE_QUEUE_NAME = 'lectures';
@@ -89,11 +89,35 @@ export function createRecoverableQueue<T extends ClosableQueue>(factory: () => T
 
 export function createLectureQueue(redisUrl?: string): Queue<Dispatch> {
   return createRecoverableQueue(() => {
+    const connection = new Redis({
+      // Preserve the default supplied by the pinned BullMQ connection owner.
+      retryStrategy: times => Math.max(Math.min(Math.exp(times), 20_000), 1_000),
+      ...producerConnectionOptions(redisUrl),
+    });
     const queue = new Queue<Dispatch>(LECTURE_QUEUE_NAME, {
-      connection: producerConnectionOptions(redisUrl),
+      connection,
       defaultJobOptions: LECTURE_JOB_OPTIONS,
     });
     queue.on('error', () => {});
+    let initialized = false, closing: Promise<void> | undefined;
+    const initializing = queue.client.then(client => { initialized = true; return client; });
+    void initializing.catch(() => {}); // The original readiness promise still reports startup failures.
+    const close = queue.close.bind(queue);
+    queue.close = () => closing ??= (async () => {
+      const ended = connection.status === 'end' ? Promise.resolve()
+        : new Promise<void>(resolve => connection.once('end', resolve));
+      let failure: unknown;
+      if (initialized && connection.status === 'ready') {
+        try { await connection.quit(); }
+        catch (error) { failure = error; connection.disconnect(); }
+      } else connection.disconnect();
+      // BullMQ's initializing close removes forwarding listeners before its
+      // pending connect/SELECT/INFO callbacks settle. Own and join that lifetime.
+      await ended;
+      await initializing.catch(() => {});
+      await close();
+      if (failure) throw failure;
+    })();
     return queue;
   });
 }
