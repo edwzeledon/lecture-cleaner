@@ -106,14 +106,25 @@ export function createLectureQueue(redisUrl?: string): Queue<Dispatch> {
     queue.close = () => closing ??= (async () => {
       const ended = connection.status === 'end' ? Promise.resolve()
         : new Promise<void>(resolve => connection.once('end', resolve));
+      let cancelling: Promise<void> | undefined;
+      const disconnect = () => {
+        if (connection.status === 'reconnecting') {
+          // Pinned ioredis 5.11.1 cancels reconnect delay without emitting end.
+          // Its standalone dial is deferred to nextTick: cancel the public
+          // connect in this same turn to settle init without another TCP/TLS dial.
+          cancelling = connection.connect().catch(() => {});
+        }
+        connection.disconnect();
+      };
       let failure: unknown;
       if (initialized && connection.status === 'ready') {
         try { await connection.quit(); }
-        catch (error) { failure = error; connection.disconnect(); }
-      } else connection.disconnect();
+        catch (error) { failure = error; disconnect(); }
+      } else disconnect();
       // BullMQ's initializing close removes forwarding listeners before its
       // pending connect/SELECT/INFO callbacks settle. Own and join that lifetime.
       await ended;
+      await cancelling;
       await initializing.catch(() => {});
       await close();
       if (failure) throw failure;
