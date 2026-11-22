@@ -20,10 +20,10 @@ fs.promises.readFile=function(...args){const filename=typeof args[0]==='string'?
  if(!active||!fs.existsSync(hold)||![path.join(root,'app/favicon.ico'),path.join(root,'app/icon.svg')].includes(filename))return Reflect.apply(read,this,args);
  const stack=new Error().stack||'';
  if(!stack.includes('get-page-static-info')||!stack.includes('setup-dev-bundler'))return Reflect.apply(read,this,args);
- const receiver=this;return (async()=>{
+ return (async()=>{
   const detail={file:filename,appFiles:routes?[...routes]:null,stack};emit('metadata-await',detail);try{fs.writeFileSync(path.join(root,'metadata-held.json'),JSON.stringify({token:active,...detail}),{mode:0o600});}catch{}
   const end=performance.now()+8000;while(fs.existsSync(hold)&&performance.now()<end)await new Promise(resolve=>setTimeout(resolve,20));
-  emit('metadata-release',{file:filename,cause:fs.existsSync(hold)?'bounded-deadline':'control-release'});return Reflect.apply(read,receiver,args);
+  emit('metadata-release',{file:filename,cause:fs.existsSync(hold)?'bounded-deadline':'control-release'});return Reflect.apply(read,this,args);
  })();
 };
 module.exports={scan};
