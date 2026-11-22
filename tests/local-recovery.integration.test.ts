@@ -548,3 +548,47 @@ it.each(['delayed-exit','resistant','second-signal'] as const)('actual web reque
   if(mode==='second-signal'){expect(result.code).toBe(1);expect(elapsed).toBeLessThan(4500);}
   expect(await fs.readFile(path.join(app.evidence,'ownership.jsonl'),'utf8')).not.toContain('harness-finally-start');
 });
+
+
+it('static icon metadata keeps the first existing-job GET dispatchable during a rescan',async()=>{
+  app=await startLocalApp({start:false});
+  const supervisor=file('scripts/local.ts'),source=await fs.readFile(supervisor,'utf8');
+  const preload="path.resolve('tests/fixtures/local-http-observer.cjs')";
+  expect(source.split(preload)).toHaveLength(2);
+  await fs.writeFile(supervisor,source.replace(preload,"path.resolve('tests/fixtures/metadata-rescan-observer.cjs')"));
+  await fs.writeFile(file('model-control'),'hold');app.launch();await app.ready();
+  const html=await(await fetch(app.baseUrl+'/')).text();
+  await fs.writeFile(path.join(app.evidence,'metadata-home.html'),html);
+  const expected=[
+    {href:'/favicon.ico?favicon.489baa54.ico',sizes:'64x64',type:'image/x-icon',asset:'favicon.ico'},
+    {href:'/icon.svg?icon.52a8dd7b.svg',sizes:'any',type:'image/svg+xml',asset:'icon.svg'},
+  ];
+  const icons=[];
+  for(const icon of expected){
+    expect(html).toContain('href="'+icon.href+'" sizes="'+icon.sizes+'" type="'+icon.type+'"');
+    const response=await fetch(app.baseUrl+icon.href),body=Buffer.from(await response.arrayBuffer());
+    const asset=await fs.readFile(file('public/'+icon.asset)).catch(()=>fs.readFile(file('app/'+icon.asset)));
+    expect(response.status).toBe(200);expect(body.equals(asset)).toBe(true);
+    icons.push({...icon,status:response.status,sha256:sha256(body),bytes:body.length,headers:Object.fromEntries(response.headers)});
+  }
+  const id=await app.submit(),route=await fs.readFile(file('app/api/jobs/[id]/route.ts')),page=await fs.readFile(file('app/page.tsx'));
+  expect(record(id).id).toBe(id);
+  const token='first-job-get-rescan';await fs.writeFile(file('metadata-control.json'),JSON.stringify({token}));await fs.writeFile(file('metadata-hold'),'');
+  const hasMetadata=await fs.access(file('app/favicon.ico')).then(()=>true,()=>false);
+  const readEvents=async()=> (await fs.readFile(file('metadata-observation.jsonl'),'utf8')).trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  try{
+    const now=new Date();await fs.utimes(file('app/page.tsx'),now,now);
+    await waitFor(()=>fs.readFile(file('metadata-cleared.json'),'utf8').then(JSON.parse),row=>row.token===token,15000);
+    if(hasMetadata)await waitFor(()=>fs.readFile(file('metadata-held.json'),'utf8').then(JSON.parse),row=>row.token===token&&row.appFiles.length===0,15000);
+    // No prior GET for this job, retry, response substitution or route prewarm.
+    expect((await app.job(id)).job.id).toBe(id);
+    expect((await readEvents()).some(row=>row.event==='metadata-await')).toBe(false);
+    expect((await fs.readFile(file('app/api/jobs/[id]/route.ts'))).equals(route)).toBe(true);
+    expect((await fs.readFile(file('app/page.tsx'))).equals(page)).toBe(true);
+  }finally{
+    await fs.rm(file('metadata-hold'),{force:true});
+    await fs.writeFile(path.join(app.evidence,'metadata-rescan.json'),JSON.stringify({id,firstStrictJobRequests:1,icons,events:await readEvents()},null,2));
+  }
+  const web=await service('web'),worker=await service('worker');expect((await app.stop()).code).toBe(0);
+  expect(await app.observe(web.identity)).toEqual([]);expect(await app.observe(worker.identity)).toEqual([]);
+});
