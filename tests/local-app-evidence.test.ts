@@ -64,12 +64,17 @@ it('preserves the initiating setup error and retains independent diagnosis and c
 it.each([
   ['text/plain; example=application/json',false,false],
   ['Application/JSON; Charset=UTF-8',false,true],
+  ['\t Application/JSON \t; Charset=UTF-8',false,true],
+  ['\u00a0application/json\u00a0',false,false],
+  ['application/\u00a0json',false,false],
   ['application/json',true,true],
 ] as const)('preserves MIME essence and Fetch JSON BOM behavior for %s BOM=%s',async(contentType,bom,valid)=>{
   const app=await startLocalApp({noRedis:true,start:false});
   const bytes=Buffer.concat([bom?Buffer.from([239,187,191]):Buffer.alloc(0),Buffer.from('{"job":{"id":"existing"}}')]);
   const native=await new Response(bytes).json();
-  const request=vi.fn(async()=>new Response(bytes,{headers:{'content-type':contentType}}));vi.stubGlobal('fetch',request);
+  const response=new Response(bytes,{headers:{'content-type':contentType}});
+  if(contentType.startsWith('\u00a0'))expect(Buffer.from(response.headers.get('content-type')!,'latin1')).toEqual(Buffer.from([0xa0,...Buffer.from('application/json'),0xa0]));
+  const request=vi.fn(async()=>response);vi.stubGlobal('fetch',request);
   try{
     if(valid){expect(await app.job('existing')).toEqual(native);await expect(fs.access(path.join(app.evidence,'first-unexpected-response'))).rejects.toThrow();}
     else{await expect(app.job('existing')).rejects.toThrow('Existing-job GET media type');expect(await fs.readFile(path.join(app.evidence,'first-unexpected-response/response.body'))).toEqual(bytes);}

@@ -16,6 +16,7 @@ import { cleanupWorkerFixture, createWorkerFixture, createWorkerObservation } fr
 import { withFailureSnapshot } from './helpers/failure-snapshot';
 import { captureReadinessStopFailure } from './helpers/readiness-stop-evidence';
 import { independentCleanup } from './helpers/independent-cleanup';
+import { redisQuitPeer } from './helpers/redis-quit-peer';
 
 const container = 'lc-stop-' + randomUUID();
 const docker = (...args: string[]) => execFileSync('docker', args, { encoding: 'utf8' }).trim();
@@ -422,4 +423,19 @@ it.each(['within', 'late'])('shares the first startup teardown deadline across b
     expect(times.producerClosed).toBeGreaterThanOrEqual(790);
     expect(times.exit).toBeLessThan(1000);
   }
+});
+
+
+it('acknowledges a ready worker stop when its real Redis peer closes during QUIT without a reply',async()=>{
+  const peer=await redisQuitPeer('peer-close',{host:'127.0.0.1',port:Number(port)});
+  try{
+    launch({REDIS_URL:'redis://127.0.0.1:'+peer.port+'/'+index});
+    await poll(()=>messages.includes('worker-ready')).toBe(true);
+    const started=performance.now();send('worker-stop',{budgetMs:4000});await stopped();
+    expect(performance.now()-started).toBeLessThan(4000);
+    expect(messages.filter(type=>type==='worker-stopped')).toHaveLength(1);
+    expect(fixture.guards.size).toBe(0);
+    expect(peer.commands.some(args=>args[0].toLowerCase()==='quit')).toBe(true);
+    expect(output.text).not.toContain('Producer connection close failed');
+  }finally{await peer.close();}
 });

@@ -1,4 +1,4 @@
-import { Queue, type JobsOptions } from 'bullmq';
+import { Queue, isNotConnectionError, type JobsOptions } from 'bullmq';
 import Redis, { type RedisOptions } from 'ioredis';
 import type { Dispatch } from '@/lib/db/job-runs';
 
@@ -116,10 +116,10 @@ export function createLectureQueue(redisUrl?: string): Queue<Dispatch> {
         }
         connection.disconnect();
       };
-      let failure: unknown;
+      let failure: unknown, quitFailed = false;
       if (initialized && connection.status === 'ready') {
         try { await connection.quit(); }
-        catch (error) { failure = error; disconnect(); }
+        catch (error) { failure = error; quitFailed = true; disconnect(); }
       } else disconnect();
       // BullMQ's initializing close removes forwarding listeners before its
       // pending connect/SELECT/INFO callbacks settle. Own and join that lifetime.
@@ -127,7 +127,8 @@ export function createLectureQueue(redisUrl?: string): Queue<Dispatch> {
       await cancelling;
       await initializing.catch(() => {});
       await close();
-      if (failure) throw failure;
+      // Match pinned BullMQ's close-time connection-error policy after joining.
+      if (quitFailed && (!(failure instanceof Error) || isNotConnectionError(failure))) throw failure;
     })();
     return queue;
   });

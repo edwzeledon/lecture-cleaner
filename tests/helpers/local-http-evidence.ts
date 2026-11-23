@@ -2,13 +2,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { MIMEType } from 'node:util';
 import Database from 'better-sqlite3';
 
 /** Capture the first unexpected strict response BEFORE parsing/assertion/teardown. */
 export async function readStrictJobResponse(options:{response:Response;url:string;requestId:string;root:string;evidence:string;dbPath:string}):Promise<unknown>{
   const {response,url,requestId,root,evidence,dbPath}=options;
   const bytes=Buffer.from(await response.arrayBuffer()),contentType=response.headers.get('content-type');
-  const jsonType=contentType?.split(';',1)[0].trim().toLowerCase()==='application/json';
+  let jsonType=false;
+  try{jsonType=new MIMEType(contentType??'').essence==='application/json';}catch{/* Invalid MIME is captured and rejected after the original JSON parse. */}
   if(response.status!==200||!jsonType){
     try{
       const folder=path.join(evidence,'first-unexpected-response');
