@@ -1,3 +1,4 @@
+import { getJobActivity } from '@/lib/job-display';
 import { v4 as uuidv4 } from 'uuid';
 import { safeRun, safeGet, safeAll } from './client';
 import { Job, JobStage, LectureContext, ReviewMode } from '@/lib/types';
@@ -26,6 +27,9 @@ interface JobRow {
   error_message: string | null;
   error_stage: string | null;
   retry_count: number;
+  queue_generation: number;
+  run_token: string | null;
+  lease_until_ms: number | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -68,6 +72,9 @@ function rowToJob(row: JobRow): Job {
     errorMessage: row.error_message ?? undefined,
     errorStage: row.error_stage ?? undefined,
     retryCount: row.retry_count,
+    queueGeneration: row.queue_generation,
+    runToken: row.run_token ?? undefined,
+    leaseUntilMs: row.lease_until_ms ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     completedAt: row.completed_at ?? undefined,
@@ -131,6 +138,7 @@ export function toPublicJob(job: Job) {
   return {
     id: job.id,
     status: job.status,
+    activity: getJobActivity(job),
     progress: job.progress,
     currentStep: job.currentStep,
     originalFilename: job.originalFilename,
@@ -203,7 +211,7 @@ export function updateJobDuration(id: string, originalDuration: number): void {
 export function failJob(id: string, errorMessage: string, errorStage: JobStage): void {
   safeRun(
     `UPDATE jobs SET status='FAILED', error_message=@msg, error_stage=@stage,
-       retry_count = retry_count + 1
+       run_token=NULL, lease_until_ms=NULL, retry_count = retry_count + 1
      WHERE id=@id`,
     { id, msg: errorMessage, stage: errorStage }
   );
@@ -213,6 +221,7 @@ export function completeJob(id: string, outputPath: string, qaDigestPath: string
   safeRun(
     `UPDATE jobs SET status='COMPLETED', progress=100, current_step='Done',
        output_path=@out, qa_digest_path=@qa, output_duration=@dur,
+       run_token=NULL, lease_until_ms=NULL,
        error_message=NULL, error_stage=NULL, completed_at=CURRENT_TIMESTAMP
      WHERE id=@id`,
     { id, out: outputPath, qa: qaDigestPath, dur: outputDuration }

@@ -20,6 +20,11 @@ export const metadata: Metadata = {
   title: 'LectureCleaner — slides in, short review video out',
   description:
     'LectureCleaner turns a lecture slide deck into a short narrated review video, with an agent choosing the right length for the material.',
+  // Keep existing icon URLs while static bytes stay outside dev route scans.
+  icons: { icon: [
+    { url: '/favicon.ico?favicon.489baa54.ico', sizes: '64x64', type: 'image/x-icon' },
+    { url: '/icon.svg?icon.52a8dd7b.svg', sizes: 'any', type: 'image/svg+xml' },
+  ] },
   openGraph: {
     title: 'LectureCleaner — slides in, short review video out',
     description:

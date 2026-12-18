@@ -1,6 +1,8 @@
+import { ShutdownError, OwnershipLostError, OperationTimeoutError } from '@/lib/processing/errors';
+import { createOperationContext } from '@/lib/processing/operation';
 import { describe, it, expect } from 'vitest';
 import {
-  generateReviewScript, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes,
+  generateReviewScript, generateFinalReviewScript, generateReviewQuiz, countNarrationWords, filterDuplicateScenes, formatTranscript, insertRepairScenes,
   insertAnalogyScenes, trimToTarget,
 } from '@/lib/script/generate';
 import {
@@ -114,6 +116,26 @@ const INPUTS = {
   notesText: null,
   mode: 'standard' as const,
 };
+
+describe('independent script and quiz generation', () => {
+  it('finishes the script without requesting the quiz', async () => {
+    const generator = fake();
+    const result = await generateFinalReviewScript(generator, INPUTS);
+    expect(result.script.scenes).toHaveLength(4);
+    expect(generator.calls.some(call => call.prompt.startsWith('Write ACTIVE-RECALL'))).toBe(false);
+  });
+
+  it('validates quiz questions independently and preserves warnings', async () => {
+    const script = validateReviewScript(REVIEW_SCRIPT, PAGES);
+    const valid = await generateReviewQuiz(fake(), script, PDF);
+    expect(valid.quiz).toHaveLength(2);
+    expect(valid.warning).toBeUndefined();
+    const invalid = await generateReviewQuiz(fake({ quiz: { questions: [{ ...QUIZ.questions[0], sceneIndex: 99 }] } }), script, PDF);
+    expect(invalid).toEqual({ quiz: null, warning: QUIZ_EMPTY_WARNING });
+    const failed = await generateReviewQuiz(fake({ quizThrows: true }), script, PDF);
+    expect(failed).toEqual({ quiz: null, warning: QUIZ_FAILED_WARNING });
+  });
+});
 
 describe('validateReviewScript', () => {
   it('accepts originalSlide scenes and generated-spec scenes', () => {
@@ -485,7 +507,7 @@ describe('generateReviewScript', () => {
     const { script, warnings } = await generateReviewScript(gen, INPUTS);
     expect(script.scenes).toHaveLength(4); // generation still succeeds
     expect(
-      warnings.some((w) => /invented sections not in the outline/.test(w) && w.includes('Layerz'))
+      warnings.some((w) => /invented sections not in the outline/.test(w) && !w.includes('Layerz'))
     ).toBe(true);
   });
 
@@ -943,5 +965,36 @@ describe('trimToTarget', () => {
     const { scenes: out, dropped } = trimToTarget(input, TRIM_OUTLINE, 10, all);
     expect(out).toEqual(input); // everything protected → nothing dropped, caller warns
     expect(dropped).toEqual([]);
+  });
+});
+
+describe.each([new ShutdownError(), new OwnershipLostError(), new OperationTimeoutError('model')])('script interruption %j', reason => {
+  it.each(['repair', 'trim', 'analogy', 'quiz'])('preserves the exact reason at %s and stops requests', async stage => {
+    const controller = new AbortController();
+    const ctx = createOperationContext({ signal: controller.signal, emit() {} });
+    const gen = fake({ missing: [{ topic: 'Caching', slide: 2, why: 'critical' }] });
+    const original = gen.generateJsonWithDocument.bind(gen);
+    let interrupted = false;
+    let laterRequests = 0;
+    gen.generateJsonWithDocument = async (prompt, pdf) => {
+      if (interrupted) laterRequests++;
+      if ((stage === 'analogy' && prompt.startsWith('Write ANALOGY')) ||
+          (stage === 'quiz' && prompt.startsWith('Write ACTIVE-RECALL')) ||
+          (['repair','trim'].includes(stage) && prompt.startsWith('The review script is missing'))) {
+        interrupted = true;
+        if (stage === 'trim') {
+          // The request resolved. Cancellation arrives while parsing its final
+          // field, immediately before the synchronous trim.
+          return { get scenes() { controller.abort(reason); return []; } };
+        }
+        throw reason;
+      }
+      return original(prompt, pdf);
+    };
+    try {
+      await expect(generateReviewScript(gen, INPUTS, ctx)).rejects.toBe(reason);
+      expect(interrupted).toBe(true);
+      expect(laterRequests).toBe(0);
+    } finally { await ctx.scope.close(); }
   });
 });

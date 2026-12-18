@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { parseDbDate, formatElapsed, minutesSince, formatStaleness, humanizeError } from '@/lib/job-display';
 
 describe('parseDbDate', () => {
@@ -120,4 +120,169 @@ describe('humanizeError', () => {
     expect(humanizeError(undefined)).toBe(generic);
     expect(humanizeError('   ')).toBe(generic);
   });
+});
+
+describe('durable job activity', () => {
+  it('keeps queued automatic retries active and stops polling only at a terminal result', async () => {
+    const { isJobActive, jobStatusLabel, jobActivityMessage } = await import('@/lib/job-display');
+    for (const status of ['UPLOADED', 'QUEUED', 'PARSING_INPUTS', 'SCRIPT_GENERATION', 'AUDIO_SYNTHESIS', 'VIDEO_RENDER'] as const) {
+      expect(isJobActive(status)).toBe(true);
+    }
+    expect(jobStatusLabel({ status: 'QUEUED', activity: 'queued', progress: 0 })).toBe('Queued');
+    expect(jobStatusLabel({ status: 'QUEUED', activity: 'retrying', progress: 72 })).toBe('Retrying automatically');
+    expect(jobActivityMessage('retrying')).toMatch(/automatically/i);
+    expect(isJobActive('FAILED')).toBe(false);
+    expect(isJobActive('COMPLETED')).toBe(false);
+    expect(jobStatusLabel({ status: 'FAILED', activity: 'failed', progress: 72 })).toBe('Failed');
+    // A manual retry must reactivate polling after the previous terminal state.
+    expect(isJobActive('QUEUED')).toBe(true);
+  });
+
+  it('uses current ownership rather than old progress timestamps to identify recovery', async () => {
+    const { getJobActivity, jobActivityMessage } = await import('@/lib/job-display');
+    const now = 100_000;
+    const processing = { status: 'AUDIO_SYNTHESIS' as const, currentStep: 'Synthesizing',
+      runToken: 'live', leaseUntilMs: now + 1 };
+    expect(getJobActivity(processing, now)).toBe('processing');
+    expect(jobActivityMessage('processing')).toBeNull();
+    expect(getJobActivity({ ...processing, leaseUntilMs: now }, now)).toBe('recovering');
+    expect(getJobActivity({ ...processing, runToken: undefined, leaseUntilMs: undefined }, now)).toBe('recovering');
+    expect(jobActivityMessage('recovering')).toMatch(/recovery/i);
+    expect(getJobActivity({ status: 'QUEUED', currentStep: 'Queued' }, now)).toBe('queued');
+    expect(getJobActivity({ status: 'QUEUED', currentStep: 'Queued for retry' }, now)).toBe('retrying');
+    expect(getJobActivity({ status: 'QUEUED', currentStep: 'Queued', runToken: 'live', leaseUntilMs: now + 1 }, now)).toBe('processing');
+  });
+});
+
+describe('job card controls and status', () => {
+  it.each([
+    ['QUEUED', 'queued', 'Queued', false],
+    ['QUEUED', 'retrying', 'Retrying automatically', false],
+    ['AUDIO_SYNTHESIS', 'processing', '45%', false],
+    ['FAILED', 'failed', 'Failed', true],
+    ['COMPLETED', 'completed', 'Done', true],
+  ] as const)('renders %s/%s with terminal-only delete controls', async (status, activity, label, deletable) => {
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { default: JobCard } = await import('@/app/components/JobCard');
+    const job = { id: 'card', status, activity, progress: 45, currentStep: '',
+      originalFilename: 'lecture.pdf', lectureContext: { audienceLevel: 'undergraduate' as const },
+      mode: 'standard' as const, retryCount: 0, createdAt: '2026-11-05 00:00:00',
+      updatedAt: '2026-11-05 00:00:00', thumbUrl: null, originalDuration: undefined, outputDuration: undefined,
+      errorStage: undefined, errorMessage: undefined, completedAt: undefined, warnings: undefined,
+      targetWords: undefined, targetRationale: undefined };
+    const markup = renderToStaticMarkup(createElement(JobCard, { job, deleting: false, confirming: false,
+      onRequestDelete() {}, onConfirmDelete() {}, onCancelDelete() {} }));
+    expect(markup).toContain(label);
+    expect(markup.includes('aria-label="Delete lecture.pdf"')).toBe(deletable);
+  });
+});
+
+describe('active card after manual retry', () => {
+  it('keeps its review link focusable when an old delete confirmation is still set', async () => {
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { default: JobCard } = await import('@/app/components/JobCard');
+    const job = { id: 'retry-card', status: 'QUEUED' as const, activity: 'queued' as const,
+      progress: 0, currentStep: 'Queued', originalFilename: 'lecture.pdf',
+      lectureContext: { audienceLevel: 'undergraduate' as const }, mode: 'standard' as const,
+      retryCount: 1, createdAt: '2026-11-05 00:00:00', updatedAt: '2026-11-05 00:00:00', thumbUrl: null, originalDuration: undefined, outputDuration: undefined,
+      errorStage: undefined, errorMessage: undefined, completedAt: undefined, warnings: undefined,
+      targetWords: undefined, targetRationale: undefined };
+    const markup = renderToStaticMarkup(createElement(JobCard, { job, deleting: false, confirming: true,
+      onRequestDelete() {}, onConfirmDelete() {}, onCancelDelete() {} }));
+    expect(markup).not.toContain('tabindex="-1"');
+    expect(markup).not.toContain('Delete lecture.pdf');
+  });
+});
+
+
+describe('accepted retry with a failed status refresh', () => {
+  it.each(['http', 'network'] as const)('resumes polling after a successful PATCH and an immediate %s failure', async failure => {
+    const { applyRetryAndRefresh, pollActiveJob } = await import('@/lib/job-polling');
+    type Payload = { job: { status: import('@/lib/types').JobStage }; outputUrl: string | null };
+    const queued: Payload = { job: { status: 'QUEUED' }, outputUrl: null };
+    const completed: Payload = { job: { status: 'COMPLETED' }, outputUrl: '/outputs/job/video.mp4' };
+    let data: Payload = { job: { status: 'FAILED' }, outputUrl: null };
+    let statusRef = data.job.status;
+    let loadError: string | null = null;
+    const fetchStatus = vi.fn<() => Promise<Response>>();
+    if (failure === 'http') fetchStatus.mockResolvedValueOnce(new Response('unavailable', { status: 503 }));
+    else fetchStatus.mockRejectedValueOnce(new Error('offline'));
+    fetchStatus.mockResolvedValueOnce(new Response(JSON.stringify(completed)));
+    const accept = (body: Payload) => { data = body; statusRef = body.job.status; };
+    const load = async () => {
+      try {
+        const response = await fetchStatus();
+        if (!response.ok) throw new Error('unavailable');
+        accept(await response.json());
+        loadError = null;
+      } catch { loadError = 'Temporary refresh failure'; }
+    };
+    let stopPolling = () => {};
+    vi.useFakeTimers();
+    try {
+      stopPolling = pollActiveJob(() => statusRef, load);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(fetchStatus).not.toHaveBeenCalled();
+      await applyRetryAndRefresh<Payload>(new Response(JSON.stringify(queued)), accept, async () => {
+        // These must already reflect PATCH acceptance before the fallible GET.
+        expect(statusRef).toBe('QUEUED');
+        expect(data).toEqual(queued);
+        // Mirrors the page effect restarting when accepted data changes status.
+        stopPolling();
+        stopPolling = pollActiveJob(() => statusRef, load);
+        await load();
+      });
+      expect(data).toEqual(queued);
+      expect(loadError).toBe('Temporary refresh failure');
+      expect(fetchStatus).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(fetchStatus).toHaveBeenCalledTimes(2);
+      expect(data).toEqual(completed);
+      expect(statusRef).toBe('COMPLETED');
+      expect(loadError).toBeNull();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fetchStatus).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { stopPolling(); vi.useRealTimers(); }
+  });
+});
+
+it('throttles validation display across streams and fences late, replaced and expired writers', async () => {
+  const db = await import('@/lib/db');
+  const { createValidationReporter } = await import('@/lib/processing/run-progress');
+  const { createOperationContext } = await import('@/lib/processing/operation');
+  const { OwnershipLostError } = await import('@/lib/processing/errors');
+  const job = db.createJob('validation.pdf');
+  const dispatch = db.markInputsReady(job.id, { slidesPath: '/validation.pdf' });
+  const claim = db.claimRun(job.id, dispatch.generation, 'first', Date.now());
+  if (claim.status !== 'claimed') throw Error('claim failed');
+  const context = createOperationContext({ emit() {} });
+  const clock = vi.spyOn(performance, 'now');
+  const validationUpdateTimes: number[] = [];
+  const report = createValidationReporter(claim.run, context);
+  try {
+    let old = '';
+    for (const t of [0, 990, 999, 1000, 1550, 2050]) {
+      clock.mockReturnValue(t);
+      report({ stream: t < 1000 ? 'audio' : 'video', decodedSeconds: t/1000, expectedSeconds: 60 });
+      const step = db.getJob(job.id)!.currentStep;
+      if (step !== old) { validationUpdateTimes.push(t); old = step; }
+    }
+    expect(validationUpdateTimes).toEqual([0,1000,2050]);
+    expect(validationUpdateTimes.every((t,i,a) => i === 0 || t - a[i - 1] >= 1000)).toBe(true);
+    expect(old).toMatch(/video.*2.*60/i);
+    db.getDatabase().prepare('UPDATE jobs SET lease_until_ms=0 WHERE id=?').run(job.id);
+    clock.mockReturnValue(4000);
+    const update = () => report({ stream: 'audio', decodedSeconds: 55, expectedSeconds: 60 });
+    expect(update).toThrow(OwnershipLostError);
+    expect(db.claimRun(job.id, dispatch.generation, 'next', Date.now()).status).toBe('claimed');
+    expect(update).toThrow(OwnershipLostError);
+    const staleOwnerProgressWrites = Number(db.getJob(job.id)!.currentStep !== old);
+    expect(staleOwnerProgressWrites).toBe(0);
+    await context.scope.close();
+    expect(update).not.toThrow();
+    expect(db.getJob(job.id)!.currentStep).toBe(old);
+  } finally { clock.mockRestore(); await context.scope.close(); }
 });

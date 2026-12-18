@@ -5,6 +5,7 @@ import Database from 'better-sqlite3';
 import { initializeDatabase } from './schema';
 
 let db: Database.Database | null = null;
+type SqlParameters = Record<string, string | number | bigint | Buffer | null>;
 
 /**
  * Get the database instance (singleton)
@@ -37,7 +38,7 @@ export function transaction<T>(fn: () => T): T {
 /**
  * Execute a prepared statement with error handling
  */
-export function safeRun(sql: string, params: any = {}): Database.RunResult {
+export function safeRun(sql: string, params: SqlParameters = {}): Database.RunResult {
   const database = getDatabase();
   try {
     const stmt = database.prepare(sql);
@@ -51,7 +52,7 @@ export function safeRun(sql: string, params: any = {}): Database.RunResult {
 /**
  * Execute a query and return all results
  */
-export function safeAll<T>(sql: string, params: any = {}): T[] {
+export function safeAll<T>(sql: string, params: SqlParameters = {}): T[] {
   const database = getDatabase();
   try {
     const stmt = database.prepare(sql);
@@ -65,7 +66,7 @@ export function safeAll<T>(sql: string, params: any = {}): T[] {
 /**
  * Execute a query and return first result
  */
-export function safeGet<T>(sql: string, params: any = {}): T | undefined {
+export function safeGet<T>(sql: string, params: SqlParameters = {}): T | undefined {
   const database = getDatabase();
   try {
     const stmt = database.prepare(sql);

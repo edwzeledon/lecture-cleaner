@@ -1,31 +1,94 @@
 import fs from 'fs';
 import path from 'path';
+import { createHash, randomUUID } from 'crypto';
+import { validatePng } from '@/lib/processing/png-validate';
 import {
-  createJob, getJob, updateJobProgress, updateJobPaths, updateJobDuration,
-  failJob, completeJob, saveArtifact, setJobWarnings, setJobTarget,
-  createSegmentsFromTranscript, getSegments, getSegmentCount,
+  createJob, getJob, updateJobPaths,
+  failJob, completeRun, saveArtifact,
+  getSegments, markInputsReady,
+  updateRunProgress, updateRunMetadata, replaceRunTranscript, withRunOwnership, readArtifactSelection, type Run as DatabaseRun, type OutputPackage,
 } from '@/lib/db';
+import { InputError, ConfigurationError, isInterruption, OwnershipLostError, OperationTimeoutError, ShutdownError } from '@/lib/processing/errors';
 import { parseZoomTranscript } from '@/lib/transcript';
-import { renderPdfToPngs, extractPdfText, convertPptxToPdf } from '@/lib/slides/pdf';
+import { createOperationContext, runOperation, throwIfInterrupted, type OperationContext, type OperationLimits, type OperationEvent } from './operation';
+import { emitEvent, eventFields } from './operation-events';
+import { withLocalWork, type FileCheckpoint } from './local-work';
+import { safeDiagnostic, writeDiagnostic } from './diagnostics';
+import type { CommandHost } from './command-types';
+import { createValidationReporter } from './run-progress';
+import { ensureDeckBundle, deckPagePath, type DeckBundle } from './deck-bundle';
+import { enqueueDispatch } from '@/lib/queue/dispatch';
+import { convertPptxToPdf } from '@/lib/slides/pdf';
 import { renderGeneratedSlide } from '@/lib/slides/generate';
-import { generateReviewScript } from '@/lib/script/generate';
+import { generateFinalReviewScript, generateReviewQuiz } from '@/lib/script/generate';
+import { artifactFingerprint, getSelectedArtifact, publishArtifact, selectUnavailableQuiz, hashFile, type SelectedArtifact } from '@/lib/processing/artifact-store';
+import { validateAudio, validateVideo } from '@/lib/processing/media-validate';
 import { validateReviewScript } from '@/lib/script/schema';
 import {
-  createGeminiClient, HardQuotaExhaustedError, ImageGenerator, JsonGenerator,
+  createGeminiClient, GeminiClient, HardQuotaExhaustedError, ImageGenerator, JsonGenerator,
   ANALOGY_IMAGE_STYLE, REVIEW_SYSTEM_PROMPT,
 } from '@/lib/gemini';
 import { EdgeTtsEngine } from '@/lib/tts/edgeTts';
 import { TtsEngine } from '@/lib/tts/types';
 import {
-  renderScene, concatScenes, buildChapterMetadata, addChapters, validateRender, makeThumbnail,
+  renderScene, concatScenes, buildChapterMetadata, addChapters, makeThumbnail, SCENE_RENDER_SETTINGS, THUMBNAIL_WIDTH,
   leadInMsFor,
 } from '@/lib/render/video';
-import { getVideoDuration } from '@/lib/ffmpeg';
 import { jobsDataDir, outputsDir } from '@/lib/paths';
 import {
   Job, JobStage, LectureContext, LectureScript, QuizManifest, ReviewMode, Scene,
-  SceneManifest, SceneManifestEntry,
+  SceneManifest, SceneManifestEntry, TranscriptSegment,
 } from '@/lib/types';
+
+export type ProcessingRun = DatabaseRun & { signal?: AbortSignal; attempt?: number };
+type Run = DatabaseRun & { ctx: OperationContext; stop: AbortController };
+interface ParsedInputs {
+  deck: DeckBundle;
+  transcript: { bytes: Buffer; segments: TranscriptSegment[] } | null;
+}
+
+function sceneRun(run: Run, scene: number): Run {
+  return { ...run, ctx: { ...run.ctx, identity: { ...run.ctx.identity, scene } } };
+}
+
+// SQLite is synchronous. Check the deadline at admission and measure the full
+// transaction. Once it commits, its durable result determines the span outcome.
+function completeOutput(run: Run, output: OutputPackage): void {
+  const { ctx } = run;
+  throwIfInterrupted(ctx);
+  const start = performance.now();
+  const deadline = start + ctx.limits['db-completion'];
+  const span = { ...eventFields(ctx.identity, {}, ctx.operationId), operationId: randomUUID(), operation: 'db-completion' as const };
+  emitEvent(ctx.emit, { ...span, phase: 'start', monotonicMs: start });
+  let outcome: OperationEvent['outcome'] = 'success';
+  let cancelledAtMs: number | undefined;
+  try {
+    throwIfInterrupted(ctx);
+    if (performance.now() >= deadline) throw new OperationTimeoutError('db-completion');
+    if (!completeRun(run, output)) throw new OwnershipLostError('Run lost ownership');
+  } catch (error) {
+    if (isInterruption(error)) {
+      cancelledAtMs = performance.now();
+      if (error instanceof OperationTimeoutError) outcome = 'timeout';
+      else if (error instanceof ShutdownError) outcome = 'shutdown';
+      else outcome = 'ownership-lost';
+    } else outcome = 'error';
+    throw error;
+  } finally {
+    const now = performance.now();
+    emitEvent(ctx.emit, { ...span, phase: 'end', monotonicMs: now, durationMs: now - start, outcome,
+      ...(cancelledAtMs !== undefined && { cancelledAtMs, cleanupMs: 0 }) });
+  }
+}
+
+// Do not expose parser messages, provider responses, or file paths to the queue/API.
+function publicFailure(error: unknown): Error {
+  if (isInterruption(error)) return error;
+  const { message } = safeDiagnostic(error);
+  if (error instanceof InputError) return new InputError(message);
+  if (error instanceof ConfigurationError) return new ConfigurationError(message);
+  return new Error(message);
+}
 
 export interface JobInputs {
   slides: { name: string; content: Buffer };
@@ -36,9 +99,14 @@ export interface JobInputs {
 }
 
 export interface OrchestratorDeps {
+  operationLimits?: Partial<OperationLimits>;
+  operationEvents?: (event: OperationEvent) => void;
+  commandHost?: CommandHost;
   generator?: JsonGenerator | null;
   imageGenerator?: ImageGenerator | null;
   tts?: TtsEngine;
+  /** Optional fault-injection observer for tests, after validation and before selection. */
+  checkpoint?: FileCheckpoint;
 }
 
 /** Pushed once per job when the image quota is hard-exhausted (never clears on retry). */
@@ -74,13 +142,12 @@ export class ProcessingOrchestrator {
   /** Persist input files and create the job row. Does NOT start processing. */
   async prepareJob(inputs: JobInputs): Promise<string> {
     if (inputs.slides.content.length > MAX_DECK_BYTES) {
-      throw new Error('Slide deck exceeds the 32MB limit. Export a smaller PDF and re-upload.');
+      throw new InputError('Slide deck exceeds the 32MB limit. Export a smaller PDF and re-upload.');
     }
     const job = createJob(inputs.slides.name || 'slides.pdf', inputs.lectureContext, inputs.mode ?? 'standard');
     const d = this.dirs(job.id);
-    for (const dir of Object.values(d)) fs.mkdirSync(dir, { recursive: true });
-
     try {
+      for (const dir of Object.values(d)) fs.mkdirSync(dir, { recursive: true });
       const isPptx = /\.pptx$/i.test(inputs.slides.name || '');
       const rawPath = path.join(d.inputs, isPptx ? 'slides.pptx' : 'slides.pdf');
       fs.writeFileSync(rawPath, inputs.slides.content);
@@ -103,36 +170,74 @@ export class ProcessingOrchestrator {
       return job.id;
     } catch (err) {
       // Never leave an orphaned UPLOADED row (e.g. PPTX conversion without soffice).
-      failJob(job.id, err instanceof Error ? err.message : String(err), 'UPLOADED');
-      throw err;
+      // Preparation precedes dispatch and has no run lease. Even a conversion
+      // deadline must leave the generation-zero upload in a retrievable terminal state.
+      failJob(job.id, safeDiagnostic(err).message, 'UPLOADED');
+      throw publicFailure(err);
     }
   }
 
-  /** prepareJob + fire-and-forget processing (API entry point). */
+  /** Persist and schedule a durable dispatch. Resolves when scheduling finishes. */
   async startJob(inputs: JobInputs): Promise<string> {
     const jobId = await this.prepareJob(inputs);
-    void this.processJob(jobId);
+    await this.processJob(jobId);
     return jobId;
   }
 
+  /** Schedule the existing generation. A queue worker owns execution. */
   async resumeJob(jobId: string): Promise<void> {
-    if (!getJob(jobId)) throw new Error(`Job ${jobId} not found`);
-    void this.processJob(jobId);
+    await this.processJob(jobId);
   }
 
-  /** Run all remaining stages. Each stage skips itself if its outputs already exist. */
+  /** Compatibility callers await scheduling. SQLite retains deferred dispatches for reconciliation. */
   async processJob(jobId: string): Promise<void> {
-    try {
-      await this.runParsing(jobId);
-      await this.runScriptGeneration(jobId);
-      await this.runAnalogyImages(jobId);
-      await this.runAudioSynthesis(jobId);
-      await this.runVideoRender(jobId);
-    } catch (err) {
-      const stage = (getJob(jobId)?.status ?? 'UPLOADED') as JobStage;
-      failJob(jobId, err instanceof Error ? err.message : String(err), stage);
-      console.error(`[orchestrator] job ${jobId} failed at ${stage}:`, err);
+    const job = this.mustGet(jobId);
+    if (job.status === 'COMPLETED' || job.status === 'FAILED') return;
+    if (job.status === 'UPLOADED' && !job.slidesPath && !job.transcriptPath) return;
+    let generation = job.queueGeneration;
+    if (job.status === 'UPLOADED') {
+      try { generation = markInputsReady(jobId, job).generation; }
+      catch (error) {
+        if (isInterruption(error)) throw error;
+        const current = this.mustGet(jobId);
+        if (current.queueGeneration === 0) throw error;
+        generation = current.queueGeneration;
+      }
     }
+    await enqueueDispatch({ jobId, generation });
+  }
+
+  /** Internal claimed-worker entry point. The run root has no lecture-wide deadline. */
+  async processRun(claim: ProcessingRun): Promise<void> {
+    const { jobId, generation, token, signal, attempt } = claim;
+    const stop = new AbortController();
+    const ctx = createOperationContext({ signal: signal ? AbortSignal.any([signal, stop.signal]) : stop.signal,
+      identity: { jobId, generation, attempt },
+      limits: this.deps.operationLimits, emit: this.deps.operationEvents, commandHost: this.deps.commandHost });
+    const run = { jobId, generation, token, ctx, stop };
+    try {
+      this.owned(run, () => {});
+      const inputs = await this.runParsing(run);
+      const { deck } = inputs;
+      await this.runScriptGeneration(run, inputs);
+      await this.runAnalogyImages(run, deck);
+      await this.runAudioSynthesis(run, deck);
+      await this.runVideoRender(run, deck);
+    } catch (error) {
+      if (isInterruption(error)) throw error;
+      throwIfInterrupted(ctx);
+      throw publicFailure(error);
+    } finally { await ctx.scope.close(); }
+  }
+
+  private progress(run: Run, stage: JobStage, progress: number, step: string): void {
+    throwIfInterrupted(run.ctx);
+    if (!updateRunProgress(run, stage, progress, step)) throw new OwnershipLostError('Run lost ownership');
+  }
+
+  private owned(run: Run, fn: () => void): void {
+    throwIfInterrupted(run.ctx);
+    if (!withRunOwnership(run, fn)) throw new OwnershipLostError('Run lost ownership');
   }
 
   private mustGet(jobId: string): Job {
@@ -141,58 +246,86 @@ export class ProcessingOrchestrator {
     return job;
   }
 
-  private slideTextsPath(jobId: string): string {
-    return path.join(this.dirs(jobId).slides, 'slide_texts.json');
+  private loadScript(job: Job, deck: DeckBundle): LectureScript {
+    if (!job.scriptPath) throw new Error('Selected script missing');
+    return validateReviewScript(JSON.parse(fs.readFileSync(job.scriptPath, 'utf8')), deck.manifest.pageCount);
   }
 
-  private loadScript(job: Job): LectureScript {
-    if (!job.scriptPath || !fs.existsSync(job.scriptPath)) {
-      throw new Error('script.json missing — cannot continue');
+  private async checkpoint(key: string, file: string, ctx: OperationContext): Promise<void> {
+    const observer = this.deps.checkpoint;
+    if (observer) await withLocalWork(ctx, () => observer(key, file, ctx));
+  }
+
+  private async publish(run: Run, key: string, temp: string, fingerprint: string,
+    validate: (file: string, ctx: OperationContext) => ReturnType<Parameters<typeof publishArtifact>[4]>): Promise<Extract<SelectedArtifact, { outcome: 'available' }>> {
+    this.owned(run, () => {});
+    const metadata = await runOperation(run.ctx, 'integrity', async ctx => {
+      const metadata = await withLocalWork(ctx, () => validate(temp, ctx));
+      throwIfInterrupted(ctx);
+      await this.checkpoint(key, temp, ctx);
+      throwIfInterrupted(ctx);
+      return metadata;
+    });
+    const result = await publishArtifact(run, key, temp, fingerprint, async () => metadata,
+      { context: run.ctx, afterRename: this.deps.checkpoint && ((file, ctx) => this.deps.checkpoint!(`renamed:${key}`, file, ctx)) });
+    if (result === 'lost-ownership') throw new OwnershipLostError('Run lost ownership');
+    if (result.outcome !== 'available') throw new Error(`Artifact ${key} unavailable`);
+    return result;
+  }
+
+  /** Older matching selections predate complete raster validation. */
+  private async selectedPng(run: Run, key: string, fingerprint: string) {
+    const selected = await getSelectedArtifact(run.jobId, key, fingerprint, run.ctx);
+    if (selected?.outcome !== 'available') return null;
+    try {
+      await runOperation(run.ctx, 'integrity', async () => validatePng(selected.filePath), { bytes: selected.size, reuse: 'reused' });
+      return selected;
+    } catch (error) {
+      throwIfInterrupted(run.ctx);
+      if (isInterruption(error)) throw error;
+      return null;
     }
-    const pageCount = this.sortedSlidePngs(job.id).length;
-    return validateReviewScript(JSON.parse(fs.readFileSync(job.scriptPath, 'utf-8')), pageCount);
   }
 
-  /** Rendered deck pages only (pdftoppm zero-pads, so lexical sort == page order).
-   *  Generated review slides use the gen- prefix and are deliberately excluded. */
-  private sortedSlidePngs(jobId: string): string[] {
-    const dir = this.dirs(jobId).slides;
-    if (!fs.existsSync(dir)) return [];
-    return fs
-      .readdirSync(dir)
-      .filter((f) => f.startsWith('slide') && f.endsWith('.png'))
-      .sort()
-      .map((f) => path.join(dir, f));
-  }
-
-  private genSlidePath(jobId: string, sceneIndex: number): string {
-    return path.join(this.dirs(jobId).slides, `gen-${String(sceneIndex).padStart(3, '0')}.png`);
-  }
-
-  private analogySlidePath(jobId: string, sceneIndex: number): string {
-    return path.join(this.dirs(jobId).slides, `analogy-${String(sceneIndex).padStart(3, '0')}.png`);
-  }
-
-  /** Analogy illustration (or its text fallback) for analogy scenes; deck page for
-   *  originalSlide scenes; generated review slide otherwise. */
-  private scenePng(jobId: string, scene: Scene, sceneIndex: number, slidePngs: string[]): string {
+  /** Resolve the scene image from validated selections, never from an existing working file. */
+  private async sceneImage(run: Run, scene: Scene, index: number, deck: DeckBundle) {
     if (scene.kind === 'analogy') {
-      return this.analogySlidePath(jobId, sceneIndex);
+      const selected = await this.selectedPng(run, `slide/${index}`, this.analogyFingerprint(scene));
+      if (selected?.outcome !== 'available') throw new Error('Selected analogy slide unavailable');
+      return selected;
     }
-    if (scene.originalSlide) {
-      return slidePngs[Math.min(scene.originalSlide - 1, slidePngs.length - 1)];
+    const selection = scene.originalSlide ? null : readArtifactSelection(run.jobId, `generated_slide_${index}`);
+    const generated = selection ? await this.selectedPng(run, `generated_slide_${index}`, selection.fingerprint) : null;
+    const sourcePath = scene.originalSlide ? deckPagePath(deck, scene.originalSlide)
+      : generated?.outcome === 'available' ? generated.filePath : null;
+    const expected = scene.originalSlide ? deck.manifest.pages.find(page => page.page === scene.originalSlide)?.sha256
+      : generated?.outcome === 'available' ? generated.sha256 : null;
+    if (!sourcePath || !expected || await hashFile(sourcePath, run.ctx) !== expected) {
+      throw new Error('Selected scene image unavailable');
     }
-    return this.genSlidePath(jobId, sceneIndex);
+    const fingerprint = artifactFingerprint(['scene-slide-v1', JSON.stringify(scene), expected]);
+    const selected = await this.selectedPng(run, `slide/${index}`, fingerprint);
+    if (selected?.outcome === 'available') return selected;
+    const temp = path.join(this.dirs(run.jobId).slides, `.slide-${randomUUID()}.png`);
+    await runOperation(run.ctx, 'publication', async () => { fs.copyFileSync(sourcePath, temp); });
+    return this.publish(run, `slide/${index}`, temp, fingerprint, async file => validatePng(file));
   }
 
-  private async withRetries<T>(attempts: number, fn: () => Promise<T>): Promise<T> {
+  private analogyFingerprint(scene: Scene): string {
+    return artifactFingerprint(['analogy-slide-v1', JSON.stringify(scene), ANALOGY_IMAGE_STYLE]);
+  }
+
+  private async withRetries<T>(run: Run, attempts: number, fn: () => Promise<T>): Promise<T> {
     let lastErr: unknown;
     for (let i = 0; i < attempts; i++) {
       try {
         return await fn();
       } catch (err) {
+        throwIfInterrupted(run.ctx);
+        if (isInterruption(err)) throw err;
+        this.owned(run, () => {});
         lastErr = err;
-        console.warn(`[orchestrator] attempt ${i + 1}/${attempts} failed:`, err);
+        writeDiagnostic('pipeline', safeDiagnostic(err));
       }
     }
     throw lastErr;
@@ -200,142 +333,134 @@ export class ProcessingOrchestrator {
 
   // ---- Stage 1: PARSING_INPUTS ------------------------------------------
 
-  private async runParsing(jobId: string): Promise<void> {
-    const job = this.mustGet(jobId);
-    let didWork = false;
-
-    // ---- Transcript block (optional input): skip if absent or already parsed ----
-    if (job.transcriptPath && getSegmentCount(jobId) === 0) {
-      updateJobProgress(jobId, 'PARSING_INPUTS', 5, 'Parsing transcript');
-      const raw = fs.readFileSync(job.transcriptPath, 'utf-8');
-      const segments = parseZoomTranscript(raw);
-      if (segments.length === 0) {
-        throw new Error(
-          'Could not parse transcript: no timestamped segments found. Supported formats: VTT, SRT, Whisper JSON, or timestamped TXT — plain prose without timestamps is not supported.'
-        );
+  private async runParsing(run: Run): Promise<ParsedInputs> {
+    const job = this.mustGet(run.jobId);
+    let transcript: ParsedInputs['transcript'] = null;
+    if (job.transcriptPath) {
+      this.progress(run, 'PARSING_INPUTS', 5, 'Parsing transcript');
+      const bytes = fs.readFileSync(job.transcriptPath);
+      const segments = parseZoomTranscript(bytes.toString('utf8'));
+      transcript = { bytes, segments };
+      if (!segments.length) throw new InputError('Could not parse transcript.');
+      const contents = (rows: typeof segments) => JSON.stringify(rows.map(({ start, end, speaker, text }) => [start, end, speaker, text]));
+      if (contents(segments) !== contents(getSegments(run.jobId))) {
+        this.owned(run, () => {
+          if (!replaceRunTranscript(run, segments)) throw new OwnershipLostError('Run lost ownership');
+          saveArtifact(run.jobId, 'transcript', job.transcriptPath!, 'PARSING_INPUTS');
+        });
       }
-      createSegmentsFromTranscript(jobId, segments);
-      updateJobDuration(jobId, segments[segments.length - 1].end);
-      saveArtifact(jobId, 'transcript', job.transcriptPath, 'PARSING_INPUTS');
-      didWork = true;
     }
-
-    // ---- Slides block (required input): run when outputs are missing ----
-    if (!job.slidesPath) throw new Error('Job has no slide deck — slides are required.');
-    const slideOutputsMissing =
-      !fs.existsSync(this.slideTextsPath(jobId)) || this.sortedSlidePngs(jobId).length === 0;
-    if (slideOutputsMissing) {
-      updateJobProgress(jobId, 'PARSING_INPUTS', 12, 'Rendering slide deck');
-      // Clear stale deck pages from a crashed attempt so re-renders never mix.
-      for (const png of this.sortedSlidePngs(jobId)) fs.rmSync(png, { force: true });
-      const pngs = await renderPdfToPngs(job.slidesPath, this.dirs(jobId).slides);
-      if (pngs.length === 0) throw new Error('Slide PDF rendered zero pages');
-      if (pngs.length > MAX_DECK_PAGES) {
-        throw new Error(`Slide deck has ${pngs.length} pages; the limit is ${MAX_DECK_PAGES}. Split the deck and re-upload.`);
-      }
-      const texts = await extractPdfText(job.slidesPath);
-      fs.writeFileSync(this.slideTextsPath(jobId), JSON.stringify(texts));
-      saveArtifact(jobId, 'slides', this.slideTextsPath(jobId), 'PARSING_INPUTS');
-      didWork = true;
-    }
-
-    if (didWork) updateJobProgress(jobId, 'PARSING_INPUTS', 20, 'Inputs parsed');
+    if (!job.slidesPath) throw new InputError('Job has no slide deck.');
+    this.progress(run, 'PARSING_INPUTS', 12, 'Checking slide deck');
+    const deck = await ensureDeckBundle(run, job.slidesPath, run.ctx, { checkpoint: this.deps.checkpoint });
+    this.progress(run, 'PARSING_INPUTS', 20, 'Inputs parsed');
+    return { deck, transcript };
   }
 
   // ---- Stage 2: SCRIPT_GENERATION ---------------------------------------
 
-  private async runScriptGeneration(jobId: string): Promise<void> {
+  private async runScriptGeneration(run: Run, { deck, transcript }: ParsedInputs): Promise<void> {
+    const jobId = run.jobId;
     const job = this.mustGet(jobId);
-    const scriptPath = path.join(this.dirs(jobId).work, 'script.json');
-    if (job.scriptPath && fs.existsSync(job.scriptPath)) return; // resume
-
-    updateJobProgress(jobId, 'SCRIPT_GENERATION', 25, 'Writing the review script');
-    const generator = this.deps.generator ?? createGeminiClient(REVIEW_SYSTEM_PROMPT);
-    if (!generator) {
-      throw new Error('GOOGLE_API_KEY is not configured — script generation requires the Gemini API.');
-    }
     const deckPdf = fs.readFileSync(job.slidesPath!);
-    const pageCount = this.sortedSlidePngs(jobId).length;
-    const segments = getSegments(jobId);
-    const notesText =
-      job.notesPath && fs.existsSync(job.notesPath) ? fs.readFileSync(job.notesPath, 'utf-8') : null;
+    const pageCount = deck.manifest.pageCount;
+    const segments = transcript?.segments ?? [];
+    if (createHash('sha256').update(deckPdf).digest('hex') !== deck.manifest.sourceSha256) {
+      throw new Error('Slide deck changed during processing.');
+    }
+    const notesBytes = job.notesPath ? fs.readFileSync(job.notesPath) : null;
+    const notesText = notesBytes?.toString('utf8') ?? null;
+    const scriptFingerprint = artifactFingerprint(['review-script-v1', deckPdf, JSON.stringify(job.lectureContext), job.mode,
+      transcript?.bytes ?? '[]', notesBytes ?? '']);
+    let selected = await getSelectedArtifact(jobId, 'script', scriptFingerprint, run.ctx);
+    let script: LectureScript;
+    let warnings: string[] = [];
+    const generator = this.deps.generator ?? createGeminiClient(REVIEW_SYSTEM_PROMPT);
+    if (!selected || selected.outcome !== 'available') {
+      this.progress(run, 'SCRIPT_GENERATION', 25, 'Writing the review script');
+      if (!generator) throw new ConfigurationError('GOOGLE_API_KEY is not configured — script generation requires the Gemini API.');
+      const result = await generateFinalReviewScript(generator, { context: job.lectureContext, deckPdf, pageCount,
+        segments: segments.length ? segments : null, notesText, mode: job.mode }, run.ctx);
+      throwIfInterrupted(run.ctx);
+      script = validateReviewScript(result.script, pageCount);
+      warnings = result.warnings;
+      if (!updateRunMetadata(run, { targetWords: result.targetWords, targetRationale: result.targetRationale, warnings })) throw new OwnershipLostError('Run lost ownership');
+    } else {
+      try { script = validateReviewScript(JSON.parse(fs.readFileSync(selected.filePath, 'utf-8')), pageCount); }
+      catch (error) {
+        throwIfInterrupted(run.ctx);
+        if (isInterruption(error)) throw error;
+        throw new Error('Selected script is invalid');
+      }
+    }
 
-    const { script, warnings, targetWords, targetRationale, quiz } = await generateReviewScript(generator, {
-      context: job.lectureContext,
-      deckPdf,
-      pageCount,
-      segments: segments.length > 0 ? segments : null,
-      notesText,
-      mode: job.mode,
-    });
-    setJobTarget(jobId, targetWords, targetRationale);
-    for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
-    if (warnings.length > 0) setJobWarnings(jobId, warnings);
-
-    updateJobProgress(jobId, 'SCRIPT_GENERATION', 38, 'Rendering review slides');
+    // The selected image for each generated scene is tied to the final scene order and bytes.
+    const scriptBytes = Buffer.from(JSON.stringify(script, null, 2));
+    const scriptHash = artifactFingerprint([scriptBytes]);
+    this.progress(run, 'SCRIPT_GENERATION', 38, 'Rendering review slides');
     for (let i = 0; i < script.scenes.length; i++) {
-      const s = script.scenes[i];
-      if (s.originalSlide) continue; // deck page displayed verbatim
-      if (s.kind === 'analogy') continue; // runAnalogyImages owns analogy-NNN.png
-      await renderGeneratedSlide(
-        s.slideTitle ?? `Part ${i + 1}`,
-        s.slideBullets ?? [],
-        this.genSlidePath(jobId, i),
-        i + 1
-      );
+      const current = sceneRun(run, i);
+      this.owned(current, () => {});
+      const scene = script.scenes[i];
+      if (scene.originalSlide || scene.kind === 'analogy') continue;
+      const key = `generated_slide_${i}`;
+      const fingerprint = artifactFingerprint(['generated-slide-v1', scriptHash, String(i)]);
+      if (await this.selectedPng(current, key, fingerprint)) continue;
+      const temp = path.join(this.dirs(jobId).slides, `.generated-${randomUUID()}.png`);
+      await renderGeneratedSlide(scene.slideTitle ?? `Part ${i + 1}`, scene.slideBullets ?? [], temp, i + 1, current.ctx);
+      await this.publish(current, key, temp, fingerprint, async file => validatePng(file));
     }
-
-    fs.writeFileSync(scriptPath, JSON.stringify(script, null, 2));
-    updateJobPaths(jobId, { scriptPath });
-    saveArtifact(jobId, 'script', scriptPath, 'SCRIPT_GENERATION');
-
-    if (quiz && quiz.length > 0) {
-      const quizManifest: QuizManifest = { version: 1, jobId, questions: quiz };
-      const quizPath = path.join(this.dirs(jobId).work, 'quiz.json');
-      fs.writeFileSync(quizPath, JSON.stringify(quizManifest, null, 2));
-      saveArtifact(jobId, 'quiz', quizPath, 'SCRIPT_GENERATION');
+    throwIfInterrupted(run.ctx);
+    if (!selected || selected.outcome !== 'available') {
+      const temp = path.join(this.dirs(jobId).work, `.script-${randomUUID()}.json`);
+      fs.writeFileSync(temp, scriptBytes);
+      const published = await this.publish(run, 'script', temp, scriptFingerprint, async file => {
+        validateReviewScript(JSON.parse(fs.readFileSync(file, 'utf-8')), pageCount);
+      });
+      selected = published;
     }
+    if (!selected || selected.outcome !== 'available') throw new Error('Script unavailable');
+    throwIfInterrupted(run.ctx);
+    if (!updateRunMetadata(run, { scriptPath: selected.filePath })) throw new OwnershipLostError('Run lost ownership');
 
-    updateJobProgress(
-      jobId, 'SCRIPT_GENERATION', 45,
-      warnings.length > 0 ? `Script ready — ${warnings[0]}` : 'Script ready'
-    );
+    const quizFingerprint = artifactFingerprint(['quiz-prompt-v1', selected.sha256, artifactFingerprint([deckPdf])]);
+    const quiz = await getSelectedArtifact(jobId, 'quiz', quizFingerprint, run.ctx);
+    if (!quiz) {
+      if (!generator) throw new ConfigurationError('GOOGLE_API_KEY is not configured — quiz generation requires the Gemini API.');
+      const result = await generateReviewQuiz(generator, script, deckPdf, run.ctx);
+      this.owned(run, () => {});
+      if (!result.quiz) {
+        if (!selectUnavailableQuiz(run, quizFingerprint, result.warning!)) throw new OwnershipLostError('Run lost ownership');
+      } else {
+        const temp = path.join(this.dirs(jobId).work, `.quiz-${randomUUID()}.json`);
+        const manifest: QuizManifest = { version: 1, jobId, questions: result.quiz };
+        fs.writeFileSync(temp, JSON.stringify(manifest, null, 2));
+        await this.publish(run, 'quiz', temp, quizFingerprint, async file => { JSON.parse(fs.readFileSync(file, 'utf-8')); });
+      }
+    }
+    this.progress(run, 'SCRIPT_GENERATION', 45, warnings.length ? `Script ready — ${warnings[0]}` : 'Script ready');
   }
 
   // ---- Stage 2b: analogy illustrations (still SCRIPT_GENERATION) ---------
 
   /** Append to the job's existing warnings — script-stage warnings must survive. */
-  private appendWarnings(jobId: string, warnings: string[]): void {
+  private appendWarnings(run: Run, warnings: string[]): void {
+    throwIfInterrupted(run.ctx);
     if (warnings.length === 0) return;
-    for (const w of warnings) console.warn(`[orchestrator] job ${jobId}: ${w}`);
-    setJobWarnings(jobId, [...(this.mustGet(jobId).warnings ?? []), ...warnings]);
+    if (!updateRunMetadata(run, { warnings })) throw new OwnershipLostError('Run lost ownership');
   }
 
-  private static fileReady(filePath: string): boolean {
-    return fs.existsSync(filePath) && fs.statSync(filePath).size > 0;
-  }
-
-  /**
-   * Illustrate each analogy scene. Pure enhancement: every failure path degrades
-   * to the styled text slide, so analogy-NNN.png always exists when this returns
-   * and no failure here can fail the job. Stays in SCRIPT_GENERATION — there is
-   * no separate JobStage for it.
-   */
-  private async runAnalogyImages(jobId: string): Promise<void> {
+  /** Analogy generation is optional; validate illustrations and publish a text fallback on failure. */
+  private async runAnalogyImages(run: Run, deck: DeckBundle): Promise<void> {
+    const jobId = run.jobId;
     const job = this.mustGet(jobId);
-    const script = this.loadScript(job);
+    const script = this.loadScript(job, deck);
     const targets = script.scenes
       .map((scene, index) => ({ scene, index }))
       .filter(({ scene }) => scene.kind === 'analogy');
     if (targets.length === 0) return;
 
-    // Quiet resume (mirrors the audio stage): no progress writes, so a resumed
-    // COMPLETED job never flips back to SCRIPT_GENERATION.
-    if (targets.every(({ index }) => ProcessingOrchestrator.fileReady(this.analogySlidePath(jobId, index)))) {
-      return;
-    }
-
-    updateJobProgress(jobId, 'SCRIPT_GENERATION', 45, 'Illustrating analogies…');
+    this.progress(run, 'SCRIPT_GENERATION', 45, 'Illustrating analogies…');
     const generator = this.deps.imageGenerator ?? createGeminiClient();
     const warnings: string[] = [];
     // Latches on hard quota / missing key: no further generateImage calls this job.
@@ -348,169 +473,217 @@ export class ProcessingOrchestrator {
     }
 
     for (const { scene, index } of targets) {
-      const out = this.analogySlidePath(jobId, index);
-      if (ProcessingOrchestrator.fileReady(out)) continue; // resume
+      const current = sceneRun(run, index);
+      this.owned(current, () => {});
+      const fingerprint = this.analogyFingerprint(scene);
+      if (await this.selectedPng(current, `slide/${index}`, fingerprint)) continue;
+      const out = path.join(this.dirs(jobId).slides, `.analogy-${randomUUID()}.png`);
+      let illustrated = false;
       if (generator && !imagesDisabled && scene.imagePrompt) {
         try {
-          const png = await generator.generateImage(`${scene.imagePrompt}\n\n${ANALOGY_IMAGE_STYLE}`);
+          const prompt = `${scene.imagePrompt}\n\n${ANALOGY_IMAGE_STYLE}`;
+          const png = generator instanceof GeminiClient
+            ? await generator.generateImage(prompt, current.ctx)
+            : await runOperation(current.ctx, 'image', child => generator.generateImage(prompt, child));
+          throwIfInterrupted(current.ctx);
           if (png.length === 0) throw new Error('image generation returned zero bytes');
           fs.mkdirSync(path.dirname(out), { recursive: true });
           fs.writeFileSync(out, png);
-          continue;
+          validatePng(out);
+          illustrated = true;
         } catch (err) {
+          throwIfInterrupted(current.ctx);
+          if (isInterruption(err)) throw err;
+          this.owned(current, () => {});
+          writeDiagnostic('pipeline', safeDiagnostic(err));
           if (err instanceof HardQuotaExhaustedError) {
             imagesDisabled = true;
             warnings.push(QUOTA_WARNING);
           } else {
-            console.warn(`[orchestrator] analogy image failed for scene ${index}:`, err);
             warnings.push(
-              `Analogy illustration failed for “${scene.sectionTitle || scene.slideTitle || `scene ${index + 1}`}” — ` +
+              `Analogy illustration failed for scene ${index + 1} — ` +
               'that scene uses a styled text slide.'
             );
           }
         }
       }
-      await renderGeneratedSlide(scene.slideTitle ?? `Part ${index + 1}`, scene.slideBullets ?? [], out, index + 1);
+      if (!illustrated) await renderGeneratedSlide(scene.slideTitle ?? `Part ${index + 1}`, scene.slideBullets ?? [], out, index + 1, current.ctx);
+      await this.publish(current, `slide/${index}`, out, fingerprint, async file => validatePng(file));
     }
 
-    this.appendWarnings(jobId, warnings);
-    saveArtifact(jobId, 'analogy_images', this.analogySlidePath(jobId, targets[0].index), 'SCRIPT_GENERATION');
+    this.appendWarnings(run, warnings);
   }
 
   // ---- Stage 3: AUDIO_SYNTHESIS -----------------------------------------
 
-  private narrationItems(script: LectureScript): { key: string; text: string }[] {
-    // v4: scenes only. Student Q&A ships as the text digest, never as video audio.
-    return script.scenes.map((s, i) => ({
-      key: `scene_${String(i).padStart(3, '0')}`,
-      text: s.narration,
-    }));
+  private audioFingerprint(scene: Scene, tts: TtsEngine): string {
+    return artifactFingerprint(['scene-audio-v1', scene.narration, tts.cacheKey ?? tts.name]);
   }
 
-  private async runAudioSynthesis(jobId: string): Promise<void> {
-    const job = this.mustGet(jobId);
-    const script = this.loadScript(job);
+  private async runAudioSynthesis(run: Run, deck: DeckBundle): Promise<void> {
+    const script = this.loadScript(this.mustGet(run.jobId), deck);
     const tts = this.deps.tts ?? new EdgeTtsEngine();
-    const items = this.narrationItems(script);
-    const audioDir = this.dirs(jobId).audio;
-
-    // Method-level resume: nothing to do → return WITHOUT progress writes so a
-    // resumed COMPLETED job never flips back to AUDIO_SYNTHESIS.
-    const allAudioReady = items.every((it) => {
-      const out = path.join(audioDir, `${it.key}.mp3`);
-      return fs.existsSync(out) && fs.statSync(out).size > 0;
-    });
-    if (allAudioReady) return;
-
-    for (let i = 0; i < items.length; i++) {
-      const out = path.join(audioDir, `${items[i].key}.mp3`);
-      if (fs.existsSync(out) && fs.statSync(out).size > 0) continue; // resume
-      updateJobProgress(
-        jobId, 'AUDIO_SYNTHESIS',
-        45 + Math.round((30 * i) / items.length),
-        `Synthesizing narration ${i + 1}/${items.length}`
-      );
-      await this.withRetries(3, () => tts.synthesize(items[i].text, out));
+    for (let i = 0; i < script.scenes.length; i++) {
+      const current = sceneRun(run, i);
+      this.owned(current, () => {});
+      const scene = script.scenes[i];
+      const fingerprint = this.audioFingerprint(scene, tts);
+      if (await getSelectedArtifact(current.jobId, `audio/${i}`, fingerprint, current.ctx)) continue;
+      this.progress(current, 'AUDIO_SYNTHESIS', 45 + Math.round(30 * i / script.scenes.length),
+        `Synthesizing narration ${i + 1}/${script.scenes.length}`);
+      await runOperation(current.ctx, 'tts', async child => {
+        const attempt = { ...current, ctx: child };
+        await this.withRetries(attempt, 3, async () => {
+          const temp = path.join(this.dirs(current.jobId).audio, `.audio-${randomUUID()}.mp3`);
+          const synthesize = (request: OperationContext) =>
+            withLocalWork(request, () => tts.synthesize(scene.narration, temp, request));
+          if (tts instanceof EdgeTtsEngine) await synthesize(child);
+          else await runOperation(child, 'tts', synthesize);
+          throwIfInterrupted(child);
+          await this.publish(attempt, `audio/${i}`, temp, fingerprint, (file, ctx) => validateAudio(file, { context: ctx }));
+        });
+      });
     }
-    saveArtifact(jobId, 'scene_audio', path.join(audioDir, `${items[0].key}.mp3`), 'AUDIO_SYNTHESIS');
-    updateJobProgress(jobId, 'AUDIO_SYNTHESIS', 75, 'Narration synthesized');
+    this.progress(run, 'AUDIO_SYNTHESIS', 75, 'Narration synthesized');
   }
 
   // ---- Stage 4: VIDEO_RENDER --------------------------------------------
 
-  private async runVideoRender(jobId: string): Promise<void> {
+  private async runVideoRender(run: Run, deck: DeckBundle): Promise<void> {
+    const jobId = run.jobId;
     const job = this.mustGet(jobId);
-    if (job.status === 'COMPLETED' && job.outputPath && fs.existsSync(job.outputPath)) return;
-    const script = this.loadScript(job);
+    const script = this.loadScript(job, deck);
     const d = this.dirs(jobId);
-    const slidePngs = this.sortedSlidePngs(jobId);
-    if (slidePngs.length === 0) throw new Error('No slide images found for rendering');
-
-    updateJobProgress(jobId, 'VIDEO_RENDER', 78, 'Rendering scenes');
-    const thumbsDir = path.join(d.outputs, 'thumbs');
-    fs.mkdirSync(thumbsDir, { recursive: true }); // also creates d.outputs
+    this.progress(run, 'VIDEO_RENDER', 78, 'Rendering scenes');
+    // Both scratch and output directories are private to this invocation, including same-token retries.
+    const scratch = fs.mkdtempSync(path.join(d.video, '.render-'));
+    const packageId = `g${run.generation}-${randomUUID()}`;
+    const temporaryPackage = path.join(d.outputs, `.package-${packageId}`);
+    const packageDir = path.join(d.outputs, packageId);
+    fs.mkdirSync(path.join(temporaryPackage, 'thumbs'), { recursive: true });
     const sceneFiles: string[] = [];
     const chapters: { title: string; start: number; end: number }[] = [];
     const manifestScenes: SceneManifestEntry[] = [];
+    const tts = this.deps.tts ?? new EdgeTtsEngine();
     let t = 0;
     let prevSectionTitle: string | null = null;
-
     const sectionIndex = new Map<string, number>();
-    for (const s of script.scenes) {
-      if (s.sectionTitle && !sectionIndex.has(s.sectionTitle)) {
-        sectionIndex.set(s.sectionTitle, sectionIndex.size + 1);
-      }
+    for (const scene of script.scenes) {
+      if (scene.sectionTitle && !sectionIndex.has(scene.sectionTitle)) sectionIndex.set(scene.sectionTitle, sectionIndex.size + 1);
     }
-
     for (let i = 0; i < script.scenes.length; i++) {
+      const current = sceneRun(run, i);
+      this.owned(current, () => {});
       const scene = script.scenes[i];
-      const png = this.scenePng(jobId, scene, i, slidePngs);
-      const audio = path.join(d.audio, `scene_${String(i).padStart(3, '0')}.mp3`);
-      const out = path.join(d.video, `scene_${String(i).padStart(3, '0')}.mp4`);
+      const slide = await this.sceneImage(current, scene, i, deck);
+      const audio = await getSelectedArtifact(jobId, `audio/${i}`, this.audioFingerprint(scene, tts), current.ctx);
+      if (audio?.outcome !== 'available' || !audio.duration) throw new Error('Selected audio unavailable');
       const leadInMs = leadInMsFor(prevSectionTitle, scene.sectionTitle);
-      if (!fs.existsSync(out)) await renderScene(png, audio, out, leadInMs);
+      const clipFingerprint = artifactFingerprint(['scene-clip-v1', JSON.stringify(scene), slide.sha256,
+        audio.sha256, audio.fingerprint, JSON.stringify(SCENE_RENDER_SETTINGS), String(leadInMs)]);
+      let clip = await getSelectedArtifact(jobId, `clip/${i}`, clipFingerprint, current.ctx);
+      if (clip?.outcome !== 'available' || !clip.duration) {
+        const temp = path.join(scratch, `scene-${i}.mp4`);
+        await renderScene(slide.filePath, audio.filePath, temp, leadInMs, current.ctx);
+        clip = await this.publish(current, `clip/${i}`, temp, clipFingerprint,
+          (file, ctx) => validateVideo(file, audio.duration! + leadInMs / 1000, { context: ctx }));
+      }
+      if (clip.outcome !== 'available' || !clip.duration) throw new Error('Selected clip unavailable');
       prevSectionTitle = scene.sectionTitle ?? null;
-      const dur = await getVideoDuration(out);
+      const duration = clip.duration;
       const label = scene.slideTitle ?? (scene.originalSlide ? `Slide ${scene.originalSlide}` : `Part ${i + 1}`);
-      chapters.push({
-        title: scene.sectionTitle ? `${sectionIndex.get(scene.sectionTitle)}. ${scene.sectionTitle} — ${label}` : label,
-        start: t,
-        end: t + dur,
-      });
+      chapters.push({ title: scene.sectionTitle ? `${sectionIndex.get(scene.sectionTitle)}. ${scene.sectionTitle} — ${label}` : label,
+        start: t, end: t + duration });
+      const thumbFingerprint = artifactFingerprint(['scene-thumbnail-v1', slide.sha256, String(THUMBNAIL_WIDTH)]);
+      let thumb = await this.selectedPng(current, `thumb/${i}`, thumbFingerprint);
+      if (thumb?.outcome !== 'available') {
+        const temp = path.join(scratch, `thumb-${i}.png`);
+        await makeThumbnail(slide.filePath, temp, THUMBNAIL_WIDTH, current.ctx);
+        thumb = await this.publish(current, `thumb/${i}`, temp, thumbFingerprint, async file => validatePng(file));
+      }
+      if (thumb.outcome !== 'available') throw new Error('Selected thumbnail unavailable');
       const thumbName = `scene-${String(i).padStart(3, '0')}.png`;
-      const thumbPath = path.join(thumbsDir, thumbName);
-      if (!fs.existsSync(thumbPath)) await makeThumbnail(png, thumbPath);
-      manifestScenes.push({
-        index: i,
-        start: t,
-        end: t + dur,
-        sectionTitle: scene.sectionTitle ?? '',
-        title: label,
-        narration: scene.narration,
-        thumbUrl: `/outputs/${jobId}/thumbs/${thumbName}`,
-        // Omitted (not undefined) for non-analogy scenes so scenes.json stays clean.
-        ...(scene.kind === 'analogy' ? { kind: 'analogy' as const } : {}),
-      });
-      t += dur;
-      sceneFiles.push(out);
-      updateJobProgress(
-        jobId, 'VIDEO_RENDER',
-        78 + Math.round((16 * (i + 1)) / script.scenes.length),
-        `Rendered scene ${i + 1}/${script.scenes.length}`
-      );
+      const thumbPath = path.join(temporaryPackage, 'thumbs', thumbName);
+      await runOperation(current.ctx, 'publication', async child => {
+        fs.copyFileSync(thumb.filePath, thumbPath);
+        await this.checkpoint(`package_thumb/${i}`, thumbPath, child);
+      }, { bytes: thumb.size });
+      manifestScenes.push({ index: i, start: t, end: t + duration, sectionTitle: scene.sectionTitle ?? '',
+        title: label, narration: scene.narration, thumbUrl: `/outputs/${jobId}/${packageId}/thumbs/${thumbName}`,
+        ...(scene.kind === 'analogy' ? { kind: 'analogy' as const } : {}) });
+      t += duration;
+      sceneFiles.push(clip.filePath);
+      this.progress(current, 'VIDEO_RENDER', 78 + Math.round(16 * (i + 1) / script.scenes.length),
+        `Rendered scene ${i + 1}/${script.scenes.length}`);
     }
-
-    updateJobProgress(jobId, 'VIDEO_RENDER', 94, 'Stitching final video');
-    const joined = path.join(d.video, 'joined.mp4');
-    await concatScenes(sceneFiles, joined, d.video);
-    const metaPath = path.join(d.video, 'chapters.txt');
-    fs.writeFileSync(metaPath, buildChapterMetadata(chapters));
-    const finalPath = path.join(d.outputs, 'condensed_lecture.mp4');
-    await addChapters(joined, metaPath, finalPath);
-    await validateRender(finalPath, t);
-
-    saveArtifact(jobId, 'final_video', finalPath, 'VIDEO_RENDER');
-
-    // Scene manifest powers the study player (timeline, narration, thumbnails).
-    const manifest: SceneManifest = { version: 1, jobId, duration: t, scenes: manifestScenes };
-    const scenesJsonPath = path.join(d.outputs, 'scenes.json');
-    fs.writeFileSync(scenesJsonPath, JSON.stringify(manifest, null, 2));
-    saveArtifact(jobId, 'scenes_manifest', scenesJsonPath, 'VIDEO_RENDER');
-
-    // Quiz manifest is optional (degrades to a warning in SCRIPT_GENERATION) —
-    // copy it to the outputs dir only when SCRIPT_GENERATION actually wrote one.
-    const quizWorkPath = path.join(d.work, 'quiz.json');
-    if (fs.existsSync(quizWorkPath)) {
-      fs.copyFileSync(quizWorkPath, path.join(d.outputs, 'quiz.json'));
-    }
-
-    let qaDigestPath: string | null = null;
-    if (script.qa.length > 0) {
-      qaDigestPath = path.join(d.outputs, 'qa_digest.md');
-      fs.writeFileSync(qaDigestPath, this.buildQaDigest(job, script));
-      saveArtifact(jobId, 'qa_digest', qaDigestPath, 'VIDEO_RENDER');
-    }
-    completeJob(jobId, finalPath, qaDigestPath, t);
+    this.progress(run, 'VIDEO_RENDER', 94, 'Stitching video');
+    const joined = path.join(scratch, 'joined.mp4');
+    await concatScenes(sceneFiles, joined, scratch, run.ctx);
+    this.progress(run, 'VIDEO_RENDER', 94, 'Adding chapters');
+    const metadata = path.join(scratch, 'chapters.txt');
+    fs.writeFileSync(metadata, buildChapterMetadata(chapters));
+    const finalVideo = path.join(temporaryPackage, 'condensed_lecture.mp4');
+    await addChapters(joined, metadata, finalVideo, run.ctx);
+    this.progress(run, 'VIDEO_RENDER', 94, 'Validating video');
+    await runOperation(run.ctx, 'final-validation', child => {
+      const report = createValidationReporter(run, child);
+      return validateVideo(finalVideo, t, { context: child, onProgress(progress) {
+        try { report(progress); }
+        catch (error) {
+          // The guarded line reader sanitizes callback errors. Latch a typed
+          // reason before that boundary, so it survives cleanup and later shutdown.
+          if (isInterruption(error)) run.stop.abort(error);
+          throw error;
+        }
+      } });
+    }, { mediaSeconds: t });
+    this.progress(run, 'VIDEO_RENDER', 94, 'Publishing output');
+    const artifacts = await runOperation(run.ctx, 'publication', async ctx => {
+      await this.checkpoint('package_video', finalVideo, ctx);
+      throwIfInterrupted(ctx);
+      const manifest: SceneManifest = { version: 1, jobId, duration: t, scenes: manifestScenes };
+      fs.writeFileSync(path.join(temporaryPackage, 'scenes.json'), JSON.stringify(manifest, null, 2));
+      await this.checkpoint('package_manifest', path.join(temporaryPackage, 'scenes.json'), ctx);
+      throwIfInterrupted(ctx);
+      const members = [ { key: 'final_video', name: 'condensed_lecture.mp4' }, { key: 'scenes_manifest', name: 'scenes.json' },
+        ...manifestScenes.map(scene => ({ key: `output_thumb/${scene.index}`, name: `thumbs/scene-${String(scene.index).padStart(3, '0')}.png` })) ];
+      const quizSelection = readArtifactSelection(jobId, 'quiz');
+      if (!quizSelection) throw new Error('Quiz selection missing');
+      const quiz = await getSelectedArtifact(jobId, 'quiz', quizSelection.fingerprint, ctx);
+      throwIfInterrupted(ctx);
+      if (!quiz) throw new Error('Selected quiz unavailable');
+      if (quiz.outcome === 'available') {
+        await runOperation(ctx, 'publication', async () => {
+          fs.copyFileSync(quiz.filePath, path.join(temporaryPackage, 'quiz.json'));
+        }, { bytes: quiz.size });
+        throwIfInterrupted(ctx);
+        await this.checkpoint('package_quiz', path.join(temporaryPackage, 'quiz.json'), ctx);
+        throwIfInterrupted(ctx);
+        members.push({ key: 'output_quiz', name: 'quiz.json' });
+      }
+      if (script.qa.length) {
+        fs.writeFileSync(path.join(temporaryPackage, 'qa_digest.md'), this.buildQaDigest(job, script));
+        await this.checkpoint('package_qa_digest', path.join(temporaryPackage, 'qa_digest.md'), ctx);
+        throwIfInterrupted(ctx);
+        members.push({ key: 'qa_digest', name: 'qa_digest.md' });
+      }
+      // Rename the closed, validated package before selection. A crash leaves an unselected orphan.
+      await runOperation(ctx, 'publication', async () => { fs.renameSync(temporaryPackage, packageDir); });
+      throwIfInterrupted(ctx);
+      const artifacts: Extract<SelectedArtifact, { outcome: 'available' }>[] = [];
+      for (const member of members) {
+        const filePath = path.join(packageDir, member.name);
+        const sha256 = await hashFile(filePath, ctx);
+        artifacts.push({ jobId, logicalKey: member.key, outcome: 'available', filePath, sha256,
+          size: fs.statSync(filePath).size, fingerprint: artifactFingerprint(['output-package-v1', packageId, sha256]),
+          producerToken: run.token, generation: run.generation, ...(member.key === 'final_video' ? { duration: t } : {}) });
+      }
+      await this.checkpoint('final_package', packageDir, ctx);
+      throwIfInterrupted(ctx);
+      return artifacts;
+    });
+    completeOutput(run, { artifacts, duration: t });
+    // Selected clips/thumbnails live in immutable subdirectories of scratch; retain them for retries.
   }
 
   private buildQaDigest(job: Job, script: LectureScript): string {

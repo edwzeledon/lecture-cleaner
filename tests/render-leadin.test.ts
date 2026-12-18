@@ -1,26 +1,14 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { EventEmitter } from 'events';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { createOperationContext } from '@/lib/processing/operation';
 
-// renderScene shells out to `ffmpeg` via child_process.spawn (lib/render/video.ts's
-// internal runFFmpeg). We mock spawn here to assert on the exact arg array without
-// running real ffmpeg. This file is separate from tests/render.test.ts, which exercises
-// renderScene against real ffmpeg and must not have child_process mocked out from under it.
-const spawnCalls: string[][] = [];
-
-vi.mock('child_process', () => ({
-  spawn: vi.fn((_cmd: string, args: string[]) => {
+const spawnCalls: (readonly string[])[] = [];
+const context = createOperationContext({ emit() {}, commandHost: {
+  async run(_, args) {
     spawnCalls.push(args);
-    const proc = new EventEmitter() as EventEmitter & { stderr: EventEmitter };
-    proc.stderr = new EventEmitter();
-    setImmediate(() => proc.emit('close', 0));
-    return proc;
-  }),
-}));
-
-vi.mock('fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('fs')>();
-  return { ...actual, mkdirSync: vi.fn() };
-});
+    return { stdout: '', stderr: '', stderrTruncated: false };
+  },
+  async drain() {}, async forceStop() {},
+} });
 
 import { renderScene, leadInMsFor, SECTION_LEAD_IN_MS, SLIDE_LEAD_IN_MS } from '@/lib/render/video';
 
@@ -56,7 +44,7 @@ describe('renderScene adelay wiring', () => {
   });
 
   it('inserts adelay adjacent to the other output opts, immediately before -shortest', async () => {
-    await renderScene('/img.png', '/audio.mp3', '/out.mp4', 1500);
+    await renderScene('/img.png', '/audio.mp3', '/out.mp4', 1500, context);
     expect(spawnCalls).toHaveLength(1);
     const args = spawnCalls[0];
 
@@ -74,7 +62,7 @@ describe('renderScene adelay wiring', () => {
   });
 
   it('uses the SLIDE_LEAD_IN_MS value verbatim in the adelay filter', async () => {
-    await renderScene('/img.png', '/audio.mp3', '/out.mp4', SLIDE_LEAD_IN_MS);
+    await renderScene('/img.png', '/audio.mp3', '/out.mp4', SLIDE_LEAD_IN_MS, context);
     const args = spawnCalls[0];
     const afIndex = args.indexOf('-af');
     expect(afIndex).toBeGreaterThan(-1);
@@ -82,7 +70,7 @@ describe('renderScene adelay wiring', () => {
   });
 
   it('omits -af entirely when leadInMs is 0', async () => {
-    await renderScene('/img.png', '/audio.mp3', '/out.mp4', 0);
+    await renderScene('/img.png', '/audio.mp3', '/out.mp4', 0, context);
     const args = spawnCalls[0];
     expect(args).not.toContain('-af');
     // still ends with -shortest then the -y/output pair

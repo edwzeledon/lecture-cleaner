@@ -1,71 +1,91 @@
-import { spawn } from 'child_process';
-import fs from 'fs';
-import path from 'path';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { InputError, ConfigurationError } from '@/lib/processing/errors';
+import { checkExecutable, runAdapterCommand, runLocalAdapter, withPrivateDirectory } from '@/lib/processing/local-adapter';
+import { throwIfInterrupted, type OperationContext } from '@/lib/processing/operation';
 
-function run(cmd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args);
-    let stdout = '';
-    let stderr = '';
-    proc.stdout.on('data', (d) => (stdout += d.toString()));
-    proc.stderr.on('data', (d) => (stderr += d.toString()));
-    proc.on('error', (err: NodeJS.ErrnoException) => {
-      if (err.code === 'ENOENT') {
-        reject(new Error(`${cmd} is not installed. Install poppler (brew install poppler / apt install poppler-utils) and retry.`));
-      } else {
-        reject(err);
-      }
-    });
-    proc.on('close', (code) => {
-      if (code === 0) resolve({ stdout, stderr });
-      else reject(new Error(`${cmd} exited with code ${code}: ${stderr.slice(0, 500)}`));
-    });
+// Match the upload and deck rendering limits. Extracted text can be larger
+// than the compressed PDF, so check its file size separately before reading.
+const MAX_DECK_BYTES = 32 * 1024 * 1024;
+const MAX_DECK_PAGES = 100;
+
+export function checkPopplerInstalled(context?: OperationContext): Promise<boolean> {
+  return runLocalAdapter(context, 'dependency', async ctx => {
+    for (const executable of ['pdftoppm', 'pdfinfo', 'pdftotext']) {
+      if (!await checkExecutable(executable, ['-v'], ctx)) return false;
+    }
+    return true;
   });
 }
 
-export async function checkPopplerInstalled(): Promise<boolean> {
-  try {
-    await run('pdftoppm', ['-v']);
-    return true;
-  } catch {
-    return false;
-  }
+export function getPdfPageCount(pdfPath: string, context?: OperationContext): Promise<number> {
+  return runLocalAdapter(context, 'probe', async ctx => {
+    const { stdout } = await runAdapterCommand('pdfinfo', [pdfPath], ctx);
+    // pdfinfo also prints user-supplied metadata, which may contain newlines.
+    const fields = [...stdout.matchAll(/^Pages:[ \t]*(\d+)[ \t]*\r?$/gm)];
+    const pages = fields.length === 1 ? Number(fields[0][1]) : NaN;
+    if (!Number.isSafeInteger(pages) || pages < 1) throw new InputError('Invalid PDF page count.');
+    return pages;
+  });
 }
 
 /** Render every page of a PDF to PNG. Returns sorted absolute paths. */
-export async function renderPdfToPngs(pdfPath: string, outDir: string): Promise<string[]> {
-  fs.mkdirSync(outDir, { recursive: true });
-  await run('pdftoppm', ['-png', '-r', '150', pdfPath, path.join(outDir, 'slide')]);
-  return fs
-    .readdirSync(outDir)
-    .filter((f) => f.startsWith('slide') && f.endsWith('.png'))
-    .sort() // pdftoppm zero-pads page numbers, so lexical sort == page order
-    .map((f) => path.join(outDir, f));
+export function renderPdfToPngs(pdfPath: string, outDir: string, context?: OperationContext): Promise<string[]> {
+  return runLocalAdapter(context, 'pdf', async ctx => {
+    await fs.mkdir(outDir, { recursive: true });
+    await runAdapterCommand('pdftoppm', ['-png', '-r', '150', pdfPath, path.join(outDir, 'slide')], ctx);
+    return (await fs.readdir(outDir))
+      .filter(f => f.startsWith('slide') && f.endsWith('.png'))
+      .sort() // pdftoppm zero-pads page numbers, so lexical sort == page order
+      .map(f => path.join(outDir, f));
+  });
 }
 
 /** Split raw pdftotext output into per-page strings (pages are separated by \f). */
 export function splitPdfTextPages(raw: string): string[] {
-  const pages = raw.split('\f').map((p) => p.trim());
-  if (pages.length > 0 && pages[pages.length - 1] === '') pages.pop(); // trailing \f
+  const pages = raw.split('\f').map(p => p.trim());
+  if (pages.length > 0 && pages[pages.length - 1] === '') pages.pop();
   return pages;
 }
 
-export async function extractPdfText(pdfPath: string): Promise<string[]> {
-  const { stdout } = await run('pdftotext', ['-layout', pdfPath, '-']);
-  return splitPdfTextPages(stdout);
+export function extractPdfText(pdfPath: string, context?: OperationContext): Promise<string[]> {
+  return runLocalAdapter(context, 'pdf', ctx => withPrivateDirectory('lecture-pdf-text-', ctx, async directory => {
+    if ((await fs.stat(pdfPath)).size > MAX_DECK_BYTES) throw new InputError('Slide deck exceeds the 32MB limit.');
+    const output = path.join(directory, 'pages.txt');
+    await runAdapterCommand('pdftotext', ['-layout', pdfPath, output], ctx);
+    if ((await fs.stat(output)).size > MAX_DECK_BYTES) throw new InputError('Extracted PDF text exceeds the 32MB limit.');
+    throwIfInterrupted(ctx);
+    const raw = await fs.readFile(output, 'utf8');
+    throwIfInterrupted(ctx);
+    // Bound split allocation even if a malformed file is all form feeds.
+    let pages = 0;
+    for (let i = raw.indexOf('\f'); i !== -1; i = raw.indexOf('\f', i + 1)) {
+      if (++pages > MAX_DECK_PAGES) throw new InputError('Slide deck exceeds the 100-page limit.');
+    }
+    const text = splitPdfTextPages(raw);
+    if (text.length > MAX_DECK_PAGES) throw new InputError('Slide deck exceeds the 100-page limit.');
+    return text;
+  }));
 }
 
-/** Convert a PPTX to PDF via LibreOffice. Throws a user-actionable error if unavailable. */
-export async function convertPptxToPdf(pptxPath: string, outDir: string): Promise<string> {
-  fs.mkdirSync(outDir, { recursive: true });
-  try {
-    await run('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', outDir, pptxPath]);
-  } catch {
-    throw new Error(
-      'PPTX conversion requires LibreOffice (soffice), which was not found. Export your slides to PDF and re-upload.'
-    );
-  }
-  const pdf = path.join(outDir, path.basename(pptxPath).replace(/\.pptx$/i, '.pdf'));
-  if (!fs.existsSync(pdf)) throw new Error('PPTX conversion produced no PDF');
-  return pdf;
+/** Convert a PPTX using a private LibreOffice profile, independent of GUI/other conversions. */
+export function convertPptxToPdf(pptxPath: string, outDir: string, context?: OperationContext): Promise<string> {
+  return runLocalAdapter(context, 'pdf', ctx => withPrivateDirectory('lecture-soffice-', ctx, async profile => {
+    await fs.mkdir(outDir, { recursive: true });
+    try {
+      await runAdapterCommand('soffice', [
+        '-env:UserInstallation=' + pathToFileURL(profile).href, '--headless', '--convert-to', 'pdf', '--outdir', outDir, pptxPath,
+      ], ctx);
+    } catch (error) {
+      throwIfInterrupted(ctx);
+      if (error instanceof ConfigurationError) {
+        throw new ConfigurationError('PPTX conversion requires LibreOffice (soffice). Export your slides to PDF and re-upload.');
+      }
+      throw error;
+    }
+    const pdf = path.join(outDir, path.basename(pptxPath).replace(/\.pptx$/i, '.pdf'));
+    await fs.access(pdf);
+    return pdf;
+  }));
 }

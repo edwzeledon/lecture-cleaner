@@ -1,4 +1,7 @@
 import { GoogleGenAI, createPartFromUri } from '@google/genai';
+import { isInterruption } from '@/lib/processing/errors';
+import { safeDiagnostic } from '@/lib/processing/diagnostics';
+import { abortableDelay, createOperationContext, runOperation, throwIfInterrupted, type OperationContext } from '@/lib/processing/operation';
 import type { File as GeminiFile, Part } from '@google/genai';
 
 /**
@@ -7,13 +10,13 @@ import type { File as GeminiFile, Part } from '@google/genai';
  * so the model can SEE each page (Gemini Files API).
  */
 export interface JsonGenerator {
-  generateJson(prompt: string): Promise<unknown>;
-  generateJsonWithDocument(prompt: string, pdf: Buffer): Promise<unknown>;
+  generateJson(prompt: string, context?: OperationContext): Promise<unknown>;
+  generateJsonWithDocument(prompt: string, pdf: Buffer, context?: OperationContext): Promise<unknown>;
 }
 
 /** Provider-neutral image generation interface (dependency-injected like JsonGenerator). */
 export interface ImageGenerator {
-  generateImage(prompt: string): Promise<Buffer>;
+  generateImage(prompt: string, context?: OperationContext): Promise<Buffer>;
 }
 
 export interface GeminiConfig {
@@ -83,8 +86,27 @@ export function extractImageBytes(response: ImageResponseLike): Buffer {
 const FILE_ACTIVE_TIMEOUT_MS = 60_000;
 const FILE_POLL_INTERVAL_MS = 2_000;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+function transportConfig(ctx: OperationContext) {
+  throwIfInterrupted(ctx);
+  // All transport calls run inside a bounded model or image operation.
+  return { abortSignal: ctx.signal, httpOptions: { timeout: Math.max(1, Math.ceil(ctx.deadlineMs! - performance.now())) } };
+}
+
+async function providerOperation<T>(
+  context: OperationContext | undefined, name: 'model' | 'image', work: (ctx: OperationContext) => Promise<T>,
+): Promise<T> {
+  const root = context ?? createOperationContext();
+  try {
+    // runOperation observes late remote rejection. Transport continuations check
+    // interruption before retrying, parsing or publishing a cache entry.
+    return await runOperation(root, name, work);
+  } catch (error) {
+    if (isInterruption(error) || error instanceof HardQuotaExhaustedError) throw error;
+    // SDK errors, including nested causes, stay private to the retry classifier.
+    throw new Error(safeDiagnostic(error).message);
+  } finally {
+    if (!context) await root.scope.close();
+  }
 }
 
 /** Strip markdown fences and parse a model JSON reply. Exported for tests. */
@@ -96,7 +118,7 @@ export function extractJson(text: string): unknown {
   try {
     return JSON.parse(cleaned);
   } catch {
-    throw new Error(`Model returned invalid JSON: ${cleaned.slice(0, 200)}`);
+    throw new Error('Model returned invalid JSON.');
   }
 }
 
@@ -126,80 +148,92 @@ export class GeminiClient implements JsonGenerator, ImageGenerator {
     this.retryDelayMs = config.retryDelayMs ?? DEFAULTS.retryDelayMs;
   }
 
-  async generateJson(prompt: string): Promise<unknown> {
-    return this.request(prompt);
+  generateJson(prompt: string, context?: OperationContext): Promise<unknown> {
+    return providerOperation(context, 'model', ctx => this.request(prompt, ctx));
   }
 
-  async generateJsonWithDocument(prompt: string, pdf: Buffer): Promise<unknown> {
-    const file = await this.getOrUploadFile(pdf);
-    if (!file.uri || !file.mimeType) {
-      throw new Error('Gemini file upload did not return a uri/mimeType');
-    }
-    const contents: (string | Part)[] = [prompt, createPartFromUri(file.uri, file.mimeType)];
-    return this.request(contents);
-  }
-
-  async generateImage(prompt: string): Promise<Buffer> {
-    return this.withRetry(
-      async () => {
-        const response = await this.ai.models.generateContent({
-          model: this.imageModel,
-          contents: prompt,
-          config: {
-            // gemini-2.5-flash-image (and the wider native image-gen family) reject
-            // IMAGE-only responseModalities — TEXT must be requested alongside IMAGE
-            // or the call 400s. extractImageBytes already skips text parts to find
-            // the image, so no downstream change is needed.
-            responseModalities: ['TEXT', 'IMAGE'],
-            imageConfig: { aspectRatio: '16:9' },
-          },
-        });
-        return extractImageBytes(response);
-      },
-      // Free-tier quota-zero on an image model never clears on retry — burning
-      // the full 5x15s ladder per scene would cost ~5 minutes for nothing.
-      { failFastOnHardQuota: true }
-    );
-  }
-
-  private async getOrUploadFile(pdf: Buffer): Promise<GeminiFile> {
-    if (this.lastUploadBuffer === pdf && this.lastUploadFile) {
-      return this.lastUploadFile;
-    }
-    const uploaded = await this.ai.files.upload({
-      file: new Blob([Uint8Array.from(pdf)], { type: 'application/pdf' }),
-      config: { mimeType: 'application/pdf' },
+  generateJsonWithDocument(prompt: string, pdf: Buffer, context?: OperationContext): Promise<unknown> {
+    return providerOperation(context, 'model', async ctx => {
+      const file = await this.getOrUploadFile(pdf, ctx);
+      throwIfInterrupted(ctx);
+      if (!file.uri || !file.mimeType) throw new Error('Gemini file upload did not return a uri/mimeType');
+      return this.request([prompt, createPartFromUri(file.uri, file.mimeType)], ctx);
     });
-    const active = await this.waitUntilActive(uploaded);
+  }
+
+  generateImage(prompt: string, context?: OperationContext): Promise<Buffer> {
+    return providerOperation(context, 'image', ctx => this.withRetry(ctx, async () => {
+      const response = await this.ai.models.generateContent({
+        model: this.imageModel,
+        contents: prompt,
+        config: {
+          ...transportConfig(ctx),
+          // Native image generation requires TEXT alongside IMAGE.
+          responseModalities: ['TEXT', 'IMAGE'],
+          imageConfig: { aspectRatio: '16:9' },
+        },
+      });
+      throwIfInterrupted(ctx);
+      return extractImageBytes(response);
+    }, { failFastOnHardQuota: true }));
+  }
+
+  private async getOrUploadFile(pdf: Buffer, ctx: OperationContext): Promise<GeminiFile> {
+    throwIfInterrupted(ctx);
+    if (this.lastUploadBuffer === pdf && this.lastUploadFile) return this.lastUploadFile;
+
+    const blob = new Blob([Uint8Array.from(pdf)], { type: 'application/pdf' });
+    const config = transportConfig(ctx);
+    const uploaded = await this.ai.files.upload({
+      file: blob,
+      config: {
+        ...config, mimeType: blob.type,
+        // @google/genai 2.13 replaces its resumable session options wholesale
+        // when httpOptions is supplied. Preserve the SDK's Blob start handshake.
+        httpOptions: {
+          ...config.httpOptions, apiVersion: '',
+          headers: {
+            'Content-Type': 'application/json', 'X-Goog-Upload-Protocol': 'resumable',
+            'X-Goog-Upload-Command': 'start', 'X-Goog-Upload-Header-Content-Length': String(blob.size),
+            'X-Goog-Upload-Header-Content-Type': blob.type,
+          },
+        },
+      },
+    });
+    throwIfInterrupted(ctx);
+    const active = await this.waitUntilActive(uploaded, ctx);
+    throwIfInterrupted(ctx);
     this.lastUploadBuffer = pdf;
     this.lastUploadFile = active;
     return active;
   }
 
   /** Poll files.get until state is ACTIVE; throw immediately on FAILED. */
-  private async waitUntilActive(file: GeminiFile): Promise<GeminiFile> {
-    const deadline = Date.now() + FILE_ACTIVE_TIMEOUT_MS;
+  private async waitUntilActive(file: GeminiFile, ctx: OperationContext): Promise<GeminiFile> {
+    const deadline = performance.now() + FILE_ACTIVE_TIMEOUT_MS;
     let current = file;
     while (current.state !== 'ACTIVE') {
       if (current.state === 'FAILED') {
-        throw new Error(`Gemini file upload failed: ${current.error?.message ?? 'unknown error'}`);
+        throw new Error('Gemini file upload failed.');
       }
-      if (Date.now() >= deadline) {
+      if (performance.now() >= deadline) {
         throw new Error('Timed out waiting for the uploaded PDF to become ACTIVE in the Gemini Files API');
       }
-      await sleep(FILE_POLL_INTERVAL_MS);
+      await abortableDelay(FILE_POLL_INTERVAL_MS, ctx);
       if (!current.name) throw new Error('Gemini file upload did not return a name to poll');
-      current = await this.ai.files.get({ name: current.name });
+      current = await this.ai.files.get({ name: current.name, config: transportConfig(ctx) });
+      throwIfInterrupted(ctx);
     }
     return current;
   }
 
-  private async request(contents: string | (string | Part)[]): Promise<unknown> {
-    return this.withRetry(async () => {
+  private async request(contents: string | (string | Part)[], ctx: OperationContext): Promise<unknown> {
+    return this.withRetry(ctx, async () => {
       const response = await this.ai.models.generateContent({
         model: this.model,
         contents,
         config: {
+          ...transportConfig(ctx),
           systemInstruction: this.system,
           temperature: 0.1,
           topP: 0.95,
@@ -207,7 +241,13 @@ export class GeminiClient implements JsonGenerator, ImageGenerator {
           responseMimeType: 'application/json',
         },
       });
-      return extractJson(response.text ?? '');
+      throwIfInterrupted(ctx);
+      // The SDK's response.text getter logs unrecognized provider field names.
+      let text = '';
+      for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+        if (part.thought !== true && typeof part.text === 'string') text += part.text;
+      }
+      return extractJson(text);
     });
   }
 
@@ -217,25 +257,28 @@ export class GeminiClient implements JsonGenerator, ImageGenerator {
    * set by generateImage — generateJson*'s behavior is unchanged from before
    * this helper existed.
    */
-  private async withRetry<T>(fn: () => Promise<T>, opts?: { failFastOnHardQuota?: boolean }): Promise<T> {
+  private async withRetry<T>(ctx: OperationContext, fn: () => Promise<T>, opts?: { failFastOnHardQuota?: boolean }): Promise<T> {
     let lastError: Error = new Error('Gemini call never attempted');
     for (let attempt = 0; attempt < this.maxRetries; attempt++) {
+      throwIfInterrupted(ctx);
       try {
         return await fn();
       } catch (err) {
+        throwIfInterrupted(ctx);
+        if (isInterruption(err)) throw err;
         lastError = err instanceof Error ? err : new Error(String(err));
         if (opts?.failFastOnHardQuota && isHardQuotaExhausted(lastError.message)) {
-          throw new HardQuotaExhaustedError(lastError.message);
+          throw new HardQuotaExhaustedError('Gemini image quota is exhausted.');
         }
         const msg = lastError.message.toLowerCase();
         const rateLimited = msg.includes('429') || msg.includes('rate') || msg.includes('quota');
         const transient =
           rateLimited ||
           ['network', 'timeout', 'fetch', '503', '500', 'connection', 'json'].some((s) => msg.includes(s));
-        if (!transient) throw lastError;
+        if (!transient || attempt + 1 === this.maxRetries) throw lastError;
         const delay = rateLimited ? this.retryDelayMs * 2 ** attempt : this.retryDelayMs;
-        console.warn(`[gemini] attempt ${attempt + 1}/${this.maxRetries} failed (${lastError.message}); retrying in ${delay}ms`);
-        await sleep(delay);
+        console.warn(`[gemini] attempt ${attempt + 1}/${this.maxRetries} failed (${safeDiagnostic(lastError).code}); retrying in ${delay}ms`);
+        await abortableDelay(delay, ctx);
       }
     }
     throw lastError;

@@ -1,20 +1,13 @@
-import { spawn } from 'child_process';
+import type { OperationContext } from '@/lib/processing/operation';
+import { runAdapterCommand, runLocalAdapter, withPrivateDirectory } from '@/lib/processing/local-adapter';
 import fs from 'fs';
 import path from 'path';
 import { getVideoDuration } from '@/lib/ffmpeg';
 
-function runFFmpeg(args: string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const proc = spawn('ffmpeg', args);
-    let stderr = '';
-    proc.stderr.on('data', (d) => (stderr += d.toString()));
-    proc.on('error', reject);
-    proc.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-500)}`));
-    });
-  });
-}
+// Changing encoder behavior requires changing these settings or the revision.
+export const SCENE_RENDER_SETTINGS = { revision: 1, width: 1280, height: 720, fps: 30,
+  videoCodec: 'libx264', preset: 'fast', audioCodec: 'aac', audioBitrate: '160k', sampleRate: 44100, channels: 2 };
+export const THUMBNAIL_WIDTH = 320;
 
 export const SECTION_LEAD_IN_MS = 1500;
 export const SLIDE_LEAD_IN_MS = 500;
@@ -34,37 +27,43 @@ export async function renderScene(
   imagePath: string,
   audioPath: string,
   outputPath: string,
-  leadInMs: number
+  leadInMs: number,
+  context?: OperationContext,
 ): Promise<void> {
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  const args = [
-    '-loop', '1', '-i', imagePath,
-    '-i', audioPath,
-    '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'fast',
-    '-c:a', 'aac', '-b:a', '160k', '-ar', '44100', '-ac', '2',
-    '-pix_fmt', 'yuv420p', '-r', '30',
-    '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:white',
-  ];
-  if (leadInMs !== 0) {
-    args.push('-af', `adelay=${leadInMs}:all=1`);
-  }
-  args.push('-shortest', '-y', outputPath);
-  await runFFmpeg(args);
+  return runLocalAdapter(context, 'scene-render', async ctx => {
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    const args = [
+      '-loop', '1', '-i', imagePath,
+      '-i', audioPath,
+      '-c:v', SCENE_RENDER_SETTINGS.videoCodec, '-tune', 'stillimage', '-preset', SCENE_RENDER_SETTINGS.preset,
+      '-c:a', SCENE_RENDER_SETTINGS.audioCodec, '-b:a', SCENE_RENDER_SETTINGS.audioBitrate,
+      '-ar', String(SCENE_RENDER_SETTINGS.sampleRate), '-ac', String(SCENE_RENDER_SETTINGS.channels),
+      '-pix_fmt', 'yuv420p', '-r', String(SCENE_RENDER_SETTINGS.fps),
+      '-vf', `scale=${SCENE_RENDER_SETTINGS.width}:${SCENE_RENDER_SETTINGS.height}:force_original_aspect_ratio=decrease,pad=${SCENE_RENDER_SETTINGS.width}:${SCENE_RENDER_SETTINGS.height}:(ow-iw)/2:(oh-ih)/2:white`,
+    ];
+    if (leadInMs !== 0) {
+      args.push('-af', `adelay=${leadInMs}:all=1`);
+    }
+    args.push('-shortest', '-y', outputPath);
+    await runAdapterCommand('ffmpeg', args, ctx);
+  });
 }
 
 /** Concatenate identically-encoded scene files losslessly via the concat demuxer. */
-export async function concatScenes(sceneFiles: string[], outputPath: string, workDir: string): Promise<void> {
-  const listPath = path.join(workDir, 'concat_list.txt');
-  fs.writeFileSync(
-    listPath,
-    sceneFiles
-      .map((f) => {
-        const p = path.resolve(f).replace(/'/g, "'\\''");
-        return `file '${p}'`;
-      })
-      .join('\n')
-  );
-  await runFFmpeg(['-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', '-y', outputPath]);
+export async function concatScenes(sceneFiles: string[], outputPath: string, workDir: string, context?: OperationContext): Promise<void> {
+  return runLocalAdapter(context, 'stitch', ctx => withPrivateDirectory('.concat-', ctx, async directory => {
+    const listPath = path.join(directory, 'concat_list.txt');
+    fs.writeFileSync(
+      listPath,
+      sceneFiles
+        .map((f) => {
+          const p = path.resolve(f).replace(/'/g, "'\\''");
+          return `file '${p}'`;
+        })
+        .join('\n')
+    );
+    await runAdapterCommand('ffmpeg', ['-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', '-y', outputPath], ctx);
+  }, workDir));
 }
 
 function escapeMetadata(value: string): string {
@@ -81,18 +80,20 @@ export function buildChapterMetadata(chapters: { title: string; start: number; e
   return `;FFMETADATA1\n${blocks.join('\n')}\n`;
 }
 
-export async function addChapters(inputPath: string, metadataPath: string, outputPath: string): Promise<void> {
-  await runFFmpeg([
-    '-i', inputPath, '-i', metadataPath,
-    '-map_metadata', '1', '-codec', 'copy',
-    '-y', outputPath,
-  ]);
+export async function addChapters(inputPath: string, metadataPath: string, outputPath: string, context?: OperationContext): Promise<void> {
+  return runLocalAdapter(context, 'chapters', async ctx => {
+    await runAdapterCommand('ffmpeg', [
+      '-i', inputPath, '-i', metadataPath,
+      '-map_metadata', '1', '-codec', 'copy',
+      '-y', outputPath,
+    ], ctx);
+  });
 }
 
 /** Sanity-check the final render: duration must match the sum of scene audio durations. */
-export async function validateRender(outputPath: string, expectedDuration: number, toleranceSec = 2): Promise<void> {
-  if (!fs.existsSync(outputPath)) throw new Error(`Render output missing: ${outputPath}`);
-  const actual = await getVideoDuration(outputPath);
+export async function validateRender(outputPath: string, expectedDuration: number, toleranceSec = 2, context?: OperationContext): Promise<void> {
+  if (!fs.existsSync(outputPath)) throw new Error('Render output missing.');
+  const actual = await getVideoDuration(outputPath, context);
   if (Math.abs(actual - expectedDuration) > toleranceSec) {
     throw new Error(
       `Render duration mismatch: expected ~${expectedDuration.toFixed(1)}s, got ${actual.toFixed(1)}s`
@@ -101,11 +102,13 @@ export async function validateRender(outputPath: string, expectedDuration: numbe
 }
 
 /** Downscale a slide image to a thumbnail for browser preview. */
-export async function makeThumbnail(imagePath: string, outputPath: string, width = 320): Promise<void> {
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  await runFFmpeg([
-    '-i', imagePath,
-    '-vf', `scale=${width}:-2`,
-    '-y', outputPath,
-  ]);
+export async function makeThumbnail(imagePath: string, outputPath: string, width = THUMBNAIL_WIDTH, context?: OperationContext): Promise<void> {
+  return runLocalAdapter(context, 'slide-render', async ctx => {
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    await runAdapterCommand('ffmpeg', [
+      '-i', imagePath,
+      '-vf', `scale=${width}:-2`,
+      '-y', outputPath,
+    ], ctx);
+  });
 }

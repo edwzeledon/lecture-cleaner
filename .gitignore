@@ -55,3 +55,6 @@ QUICK_START.md
 
 # python bytecode
 __pycache__/
+
+# local performance reports and benchmark evidence
+/docs/performance/

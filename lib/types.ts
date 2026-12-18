@@ -2,12 +2,16 @@
 
 export type JobStage =
   | 'UPLOADED'
+  | 'QUEUED'
   | 'PARSING_INPUTS'
   | 'SCRIPT_GENERATION'
   | 'AUDIO_SYNTHESIS'
   | 'VIDEO_RENDER'
   | 'COMPLETED'
   | 'FAILED';
+
+/** Public activity derived from SQLite status and current run ownership. */
+export type JobActivity = 'uploading' | 'queued' | 'retrying' | 'processing' | 'recovering' | 'completed' | 'failed';
 
 export type AudienceLevel = 'high_school' | 'undergraduate' | 'graduate' | 'professional';
 
@@ -77,6 +81,9 @@ export interface Job {
   errorMessage?: string;
   errorStage?: string;
   retryCount: number;
+  queueGeneration: number;
+  runToken?: string;
+  leaseUntilMs?: number;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;

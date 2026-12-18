@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isJobActive } from '@/lib/job-display';
 import type { PublicJob } from '@/lib/db';
 import JobCard from './JobCard';
 import { Skeleton } from './skeleton';
@@ -84,7 +85,7 @@ export default function JobsRail() {
   // Keyed on the boolean (not the jobs array) so the interval isn't torn
   // down and rebuilt on every single poll tick, only when the condition
   // actually flips.
-  const hasActive = jobs.some((job) => job.status !== 'COMPLETED' && job.status !== 'FAILED');
+  const hasActive = jobs.some((job) => isJobActive(job.status));
   useEffect(() => {
     if (!hasActive) return;
     const interval = setInterval(fetchJobs, 5000);
@@ -101,7 +102,7 @@ export default function JobsRail() {
   // from one stray Enter. The heading is stable, non-destructive, and names
   // the region the user is still in.
   useEffect(() => {
-    if (!confirmingId || jobs.some((job) => job.id === confirmingId)) return;
+    if (!confirmingId || jobs.some((job) => job.id === confirmingId && !isJobActive(job.status))) return;
     setConfirmingId(null);
     const active = document.activeElement;
     if (!active || active === document.body) headingRef.current?.focus();

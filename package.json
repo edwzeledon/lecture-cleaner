@@ -8,12 +8,17 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
+    "test:worker": "vitest run --config vitest.worker.config.ts",
     "db:reset": "rm -f data/lecture-cleaner.db && npm run dev",
-    "wpm:report": "tsx scripts/wpm-report.ts"
+    "worker": "tsx scripts/worker.ts",
+    "wpm:report": "tsx scripts/wpm-report.ts",
+    "local": "tsx scripts/local.ts"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",
     "better-sqlite3": "^11.10.0",
+    "bullmq": "^5.81.5",
+    "ioredis": "^5.11.1",
     "next": "^16.1.6",
     "react": "19.2.3",
     "react-dom": "19.2.3",

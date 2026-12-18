@@ -398,14 +398,18 @@ function isDuplicate(
 /**
  * Normalize JSON transcript (custom or Zoom JSON export)
  */
-function normalizeJsonTranscript(entries: any[]): TranscriptSegment[] {
+function normalizeJsonTranscript(values: unknown[]): TranscriptSegment[] {
+  const entries = values.filter((value): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value));
   return entries
     .map((entry, index) => {
+      const speaker = entry.speaker || entry.name;
+      const text = entry.text || entry.content;
       const segment: TranscriptSegment = {
-        speaker: normalizeSpeaker(entry.speaker || entry.name || 'Unknown'),
+        speaker: normalizeSpeaker(typeof speaker === 'string' ? speaker : 'Unknown'),
         start: parseTimestamp(entry.start || entry.timestamp || 0),
         end: parseTimestamp(entry.end || entry.timestamp || 0),
-        text: (entry.text || entry.content || '').trim(),
+        text: typeof text === 'string' ? text.trim() : '',
       };
 
       // If end is 0 or missing, estimate from next segment
@@ -498,7 +502,7 @@ function vttTimeToSeconds(timestamp: string): number {
 /**
  * Parse various timestamp formats to seconds
  */
-function parseTimestamp(value: any): number {
+function parseTimestamp(value: unknown): number {
   if (typeof value === 'number') {
     return value;
   }
