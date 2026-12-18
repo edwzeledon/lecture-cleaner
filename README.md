@@ -1,66 +1,75 @@
-# LectureCleaner
+# LectureCleaner — Turn Lecture Slides into a Narrated Study Review
 
-LectureCleaner turns a slide deck into a short narrated review you can actually
-watch before an exam. Feed it your **slides** (PDF/PPTX — required) and,
-optionally, a **transcript** (Zoom/YouTube captions — VTT, SRT, TXT, or Whisper
-JSON) and your **notes**, and it produces:
+LectureCleaner turns a slide deck into a narrated review video you can watch before an exam. Upload your slides, optionally add a transcript and notes, and get a focused explanation with chapters, a searchable narration transcript, and, when available, active-recall questions. The goal is simple: make it easier to revisit what matters without replaying an entire lecture.
 
-- **`condensed_lecture.mp4`** — a narrated-slides video that reviews what the
-  deck teaches. Pick one of **two modes** at upload time — these are editorial
-  stances, not fixed durations:
-  - **Quick** — exam-critical material only: core definitions, central
-    theorems/algorithms, and the single best worked example per concept.
-  - **Standard** (the default) — exam-critical material plus important
-    supporting explanations and examples.
+## Inspiration
 
-  Within that stance, the model itself decides how long the review needs to
-  be: the outline call proposes a total narration word count for *this*
-  deck's actual content (never padding toward a maximum), guard-clamped to
-  350–1,600 words for Quick or 1,000–4,000 for Standard, plus a one-sentence
-  rationale shown on the results page alongside the target duration
-  (narration runs at a measured ~115 words/minute). If the finished script
-  overshoots that target by more than 10%, a trim pass drops scenes from the
-  lowest-priority sections (starting from the end of each) until it fits —
-  the roadmap, the checklist, audit-repaired scenes, and the last scene of
-  every section are never dropped. Length is advisory throughout: if a script
-  still runs over after trimming, the job records a **warning** rather than
-  failing or truncating narration. Every video opens with a **roadmap** slide
-  that previews the sections and closes with a **key-takeaways checklist**;
-  the embedded video chapters read as a table of contents (`1. Overview — …`,
-  `2. …`).
-- **A Q&A digest** — when (and only when) a transcript is uploaded, student
-  questions and the professor's answers are pulled out into a `qa_digest.md`
-  text summary with original timestamps. Q&A is **digest-only**: it is never
-  narrated and there is no Q&A chapter in the video.
+Lecture recordings can be long, hard to navigate, or unavailable to download. Slides are easier to work with, but they often leave out the explanation that makes a concept click. I wanted to turn those materials into something useful for studying: a review that follows the course content, explains the important ideas, and lets you jump straight to the topic you need.
 
-The slides are the source of truth; a transcript, when provided, sharpens the
-narration and anchors each scene to the moment it was taught.
+The project began by cutting lecture recordings, then evolved into generating a new review from the slides themselves. A transcript adds context when one is available; the slides remain the source of truth.
 
-## The App
+## What it does
 
-![LectureCleaner upload screen showing a drag-and-drop interface for slides and transcript files](docs/screenshots/upload.png)
+- **Slides-to-Video Reviews:** Upload a PDF or PPTX deck and receive a downloadable `condensed_lecture.mp4` with synthesized narration, original slide visuals, and generated explanation slides.
+- **Quick and Standard Modes:** Quick focuses on exam-critical definitions, algorithms, and worked examples. Standard includes supporting explanations. The outline chooses a word target based on the deck's content; these modes are editorial choices rather than fixed video lengths.
+- **Structured Explanations:** Reviews open with a roadmap, organize material into named sections, and finish with a key-takeaways checklist. A coverage audit looks for missing exam-critical concepts and can add repair scenes.
+- **Interactive Study Player:** Navigate chapters, search the review's narration transcript, and seek directly to a scene. Quiz checkpoints and a review deck support active recall when quiz data is available.
+- **Transcript-Based Q&A:** Optional VTT, SRT, TXT, or Whisper JSON transcripts add teaching context. Student questions and instructor answers appear in a separate timestamped Q&A digest when present; they are not narrated into the review.
+- **Resumable Local Processing:** A background worker processes one lecture at a time. Valid intermediate artifacts can be reused after an interruption or retry, and the results page shows progress, warnings, and retry controls.
 
-![Results page showing the finished condensed_lecture.mp4 alongside metadata and download links](docs/screenshots/results.png)
+![Current LectureCleaner upload screen with deck upload, fine-tune options, and saved reviews](docs/screenshots/upload.jpg)
 
-The app ships in light and dark modes (preview [dark mode](docs/screenshots/upload-dark.png)). Generated video slides share the same design identity; see [slide-roadmap.png](docs/screenshots/slide-roadmap.png) for an example of the opening roadmap slide the renderer produces.
+![Current study player showing a completed cache-coherence review, chapter navigation, and transcript search](docs/screenshots/results.jpg)
 
-## Prerequisites
+The screenshots show the current dark theme; the app also supports light mode. Generated review slides follow the same visual identity; see the [opening roadmap slide](docs/screenshots/slide-roadmap.png).
 
-- **Node.js 22** (tested with 22.13.1)
-- **ffmpeg and ffprobe** — video/audio composition and validation
-- **Poppler** (`pdftoppm`, `pdfinfo`, and `pdftotext`) — slide PDF rendering, inspection, and text extraction
-- **python3** with `pip3 install edge-tts pillow` — narration synthesis and
-  generated-slide rendering
-- A **`GOOGLE_API_KEY`** (Gemini) in `.env.local` — required for script
-  generation. The free tier is enough; a job makes one Files-API deck upload
-  plus 3–4 Gemini generation calls (outline + script + audit always; repair
-  only when the audit finds a gap — the post-repair length trim is local and
-  deterministic, no extra call).
+## How I built it
 
-See [`docs/SETUP.md`](docs/SETUP.md) for OS-specific install commands and
-troubleshooting.
+- **Next.js 16 + React 19 + TypeScript:** The App Router provides the upload interface, job API routes, progress views, and interactive study player.
+- **Google Gemini:** Multimodal document calls read the slide deck, plan an outline, write narration, and audit coverage. Script generation defaults to `gemini-2.5-flash`, configurable through `GEMINI_MODEL`.
+- **BullMQ + Redis:** A separate worker handles queued processing, retries, and stalled-job recovery. Queue delivery is coordinated with SQLite job generations and ownership checks.
+- **SQLite + Local Artifact Storage:** Job state, processing selections, and completion records live locally. Artifact fingerprints, streamed SHA-256 checks, and immutable publication help keep resumed work consistent.
+- **FFmpeg, Poppler, Python, and Pillow:** Poppler renders and inspects PDFs; Pillow creates review slides; edge-tts synthesizes narration; FFmpeg composes scenes, embeds chapters, and validates the finished media. LibreOffice converts PPTX inputs when installed.
+- **Tailwind CSS 4 + Vitest:** Responsive styling supports the study interface. Unit, integration, and worker tests cover script generation, artifact reuse, media correctness, queue recovery, and process lifecycle behavior.
 
-## Quickstart
+## Challenges I ran into
+
+- **Condensing Without Losing the Teaching:** A shorter script still needs definitions, examples, and a coherent explanation. Outline-first generation, a coverage audit, and priority-based trimming help preserve the most important content without cutting narration mid-scene.
+- **Recovering Interrupted Work Safely:** Retrying a job must reuse valid work while preventing stale attempts from publishing results. This required coordinating queue delivery, SQLite ownership, artifact selection, and subprocess cleanup.
+- **Verifying Real Media:** A file that exists is not necessarily a complete video. Validation checks audio and video evidence, duration, and container timing before accepting artifacts or marking a review complete.
+- **Balancing Reliability and Speed:** Guarded subprocesses and stronger validation add processing time. Sequential benchmarks separate rendering and finalization costs from live AI latency so the reliability tradeoffs stay visible.
+
+## Accomplishments that I'm proud of
+
+- **A Complete Study Workflow:** A slide deck becomes a narrated video with chapter navigation, searchable narration, optional quiz checkpoints, and downloadable outputs in one local app.
+- **Content-Aware Review Length:** The model plans a word budget for the actual deck. Deterministic trimming protects the roadmap, checklist, repaired concepts, and at least one scene per section; remaining overruns produce warnings rather than truncated narration.
+- **Recovery That Reuses Verified Work:** Processing can resume from valid selected artifacts, with explicit ownership and cleanup rules for ordinary shutdown and interrupted jobs.
+- **Measured Engineering Tradeoffs:** Synthetic benchmarks documented the added recovery and validation costs. Correctness and lifecycle checks ran on macOS and Linux, with missing evidence and unresolved acceptance gates recorded rather than treated as passes.
+
+## What I learned
+
+- **Multimodal AI Needs Structure:** Separating outline, script, audit, and repair makes generation easier to inspect. Validating model output and treating advisory failures as warnings keeps the pipeline predictable.
+- **Queue Delivery Is Only Part of Recovery:** Safe retries also depend on database ownership, artifact integrity, and the lifecycle of the external tools doing the work.
+- **Media Correctness Goes Beyond Duration:** Container metadata, audio timing, and decoded stream evidence can disagree. Reuse needs the same care as fresh output validation.
+- **Benchmarks Need Clear Boundaries:** Frozen-provider tests isolate local processing costs, but they cannot establish live-provider latency or full real-world speed. Failed baseline runs cannot support a fair speed comparison.
+
+## What's next for LectureCleaner
+
+- **Real-Lecture Performance Testing:** Compare representative decks with live providers and report processing time by stage alongside output quality.
+- **Close Remaining Recovery Acceptance Gaps:** Resolve the historical job-API HTML 404 evidence gap and complete the outstanding platform checks before calling Phase 1 fully accepted.
+- **Stronger Durability:** Explore power-loss durability and durable process tracking as separately scoped work beyond the current process-interruption recovery guarantees.
+
+## Run locally
+
+Prerequisites:
+
+- **Node.js 22** (tested with 22.13.1).
+- **Docker with Compose**, with its daemon running, for the default local Redis service.
+- **FFmpeg and ffprobe** for media composition and validation.
+- **Poppler** with `pdftoppm`, `pdfinfo`, and `pdftotext`.
+- **Python 3** with `edge-tts` and `pillow` installed. Set `PYTHON` if your interpreter is not available as `python3`.
+- A **Gemini API key** in `GOOGLE_API_KEY`. Script generation and speech synthesis use external services; uploaded materials and generated artifacts are stored locally.
+- **LibreOffice**, only if you want to upload PPTX files directly.
 
 ```bash
 npm install
@@ -69,11 +78,10 @@ cp .env.example .env.local
 npm run local
 ```
 
-Open [http://localhost:3000](http://localhost:3000), upload a slide deck
-(transcript and notes optional), and watch the job progress through the
-pipeline stages to a finished video.
+Open the URL printed by the launcher, normally [http://127.0.0.1:3000](http://127.0.0.1:3000). Upload a slide deck; a transcript and notes are optional. The supported deployment processes one lecture at a time with sequential scenes.
 
-## Foreground local services
+<details>
+<summary>Local services, configuration, and recovery limits</summary>
 
 `npm run local` loads development environment settings, checks local prerequisites,
 initializes SQLite, and starts Next dev plus a worker in this terminal. It prints
@@ -146,18 +154,19 @@ fallback, not proof that old OS workloads stopped or that a later launch cannot
 overlap them. There is no durable process registry, installation-wide pause,
 automatic restart loop or Phase 2 durability implementation.
 
-## Recovery verification
+</details>
 
-[Phase 1 verification](docs/verification/phase1-recovery.md) records the requirement map, final offline/process/build evidence and platform limits. The Opus header/container-clock correction is covered by strict media tests on both supported platforms. The user accepted the two measured local performance costs on 2026-11-11; [performance evidence](docs/performance/phase1-recovery.md) preserves their exact scope. A Linux job-API HTML 404 and independent whole-branch review remain open, so this is not blanket Phase 1 acceptance. Deterministic fake-provider tests and the installed-adapter audit do not prove live provider availability.
+## Verification and documentation
 
-## Learn more
+[Phase 1 verification](docs/verification/phase1-recovery.md) records the recovery requirements, test evidence, and remaining acceptance limits. [Performance evidence](docs/performance/phase1-recovery.md) records the synthetic benchmark protocol and the narrowly accepted costs: approximately 5.9 seconds extra for short fresh processing and 1.1 seconds extra for lecture-length fixed-clip finalization. These are separate intervals, not a full real-lecture slowdown estimate.
 
-- [`docs/SETUP.md`](docs/SETUP.md) — installing dependencies, environment
-  variables, and troubleshooting.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — pipeline stages, module
-  map, and resume semantics.
+Phase 1 acceptance remains open. Historical failure evidence, unavailable Linux managed-Docker checks, and live provider availability and latency are not established by passing deterministic tests. If all supervisors disappear or cleanup cannot be verified, recovery remains forced or unverified, and a later launch may overlap surviving work.
 
-## About v2 and v3
+- [Setup guide](docs/SETUP.md) — OS-specific installation, environment variables, and troubleshooting. The foreground launcher instructions above describe this branch's standard startup.
+- [Architecture](docs/ARCHITECTURE.md) — pipeline stages, module map, and resume semantics.
+
+<details>
+<summary>Earlier versions</summary>
 
 This is LectureCleaner **v4**: slides in (transcript optional), a short
 narrated review video out (quick or standard length). Earlier approaches live
@@ -172,3 +181,5 @@ in git history:
   Zoom recordings that can't be downloaded; its code lives before the pivot
   commit (`177182d chore: prune v2 cutting pipeline, review UI, and python
   scripts`).
+
+</details>
