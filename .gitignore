@@ -58,3 +58,6 @@ __pycache__/
 
 # local performance reports and benchmark evidence
 /docs/performance/
+
+# local Superpowers execution documents
+/.superpowers/
