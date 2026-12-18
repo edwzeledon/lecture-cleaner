@@ -61,3 +61,6 @@ __pycache__/
 
 # local Superpowers execution documents
 /.superpowers/
+
+# local verification reports
+/docs/verification/

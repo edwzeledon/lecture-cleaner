@@ -158,7 +158,7 @@ automatic restart loop or Phase 2 durability implementation.
 
 ## Verification and documentation
 
-[Phase 1 verification](docs/verification/phase1-recovery.md) records the recovery requirements, test evidence, and remaining acceptance limits.
+Detailed recovery verification records are maintained locally and excluded from version control.
 
 Phase 1 acceptance remains open. Historical failure evidence, unavailable Linux managed-Docker checks, and live provider availability and latency are not established by passing deterministic tests. If all supervisors disappear or cleanup cannot be verified, recovery remains forced or unverified, and a later launch may overlap surviving work.
 
